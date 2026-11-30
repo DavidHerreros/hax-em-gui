@@ -47,7 +47,7 @@
             </select>
           </label>
           <label>points <input id="ptsalpha" type="range" min="0" max="1" step="0.05" value="1" title="Point opacity (0 = hide, to see the density)" /></label>
-          <span id="kwrap" class="kwrap" style="display:none"><label>k <input id="k" type="range" min="2" max="12" value="5" /></label><span id="kval" class="muted">5</span></span>
+          <span id="kwrap" class="kwrap" style="display:none"><label>k <input id="k" type="range" min="2" max="100" value="5" /></label><span id="kval" class="muted">5</span></span>
           <span id="denswrap" class="kwrap" style="display:none">
             <button id="densBtn" class="btn" aria-expanded="false" aria-controls="densPop" title="Density render style and parameters">⬡ Density · <span id="densBtnStyle">shells</span> ▾</button>
           <!-- Density settings. One panel behind one toolbar button, because the toolbar has
@@ -170,7 +170,7 @@
             <label title="Restrict clicking &amp; lasso to points in the checked layers"><input type="checkbox" id="pickRestrict" /> pick only</label>
           </div>
           <div class="cluster-row">
-            <label>k <input id="clusterK" type="number" min="2" max="20" value="5" /></label>
+            <label>k <input id="clusterK" type="number" min="2" max="100" value="5" /></label>
             <button id="clusterBtn" class="btn small" title="Cluster the latent space into k layers + a centroid layer. K-Means runs on the latent coordinates, not on the PCA/UMAP projection — switching embedding changes the view, never the clusters.">Cluster</button>
             <button id="clusterSeedBtn" class="btn small" title="Use your shift-clicked states as the initial cluster centers (k = their count)">Seed</button>
           </div>

@@ -174,10 +174,11 @@ class Landscape:
             return hit
         try:
             init = data[seeds] if len(seeds) >= 2 else None
-            labels = self._fit_labels(data, len(seeds) if init is not None else int(max(2, min(20, k))),
+            labels = self._fit_labels(data, len(seeds) if init is not None else int(max(2, min(100, k, self.n))),
                                       init=init).astype(int)
         except Exception:  # noqa: BLE001 - degenerate fallback: one cluster
             labels = np.zeros(self.n, dtype=int)
+        labels = np.unique(labels, return_inverse=True)[1].reshape(-1)  # contiguous ids if a cluster came back empty
         uniq = np.unique(labels)
         # decodable centroids: mean of the full (decode) latents per cluster
         centroids = np.stack([self.decode[labels == c].mean(0) for c in uniq]).astype(np.float32)
@@ -312,7 +313,7 @@ class Landscape:
         return seq
 
     def clusters(self, k: int) -> np.ndarray:
-        k = int(max(1, min(20, k)))
+        k = int(max(1, min(100, k, self.n)))
         if k not in self._clusters:
             try:
                 labels = self._fit_labels(self.latents, k)

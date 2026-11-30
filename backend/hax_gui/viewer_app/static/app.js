@@ -2938,7 +2938,7 @@ function clusterFromPicks() {
 }
 async function computeClusters(seeds) {
   const seeded = Array.isArray(seeds) && seeds.length >= 2;
-  const k = Math.max(2, Math.min(20, +$("clusterK").value || 5));
+  const k = Math.max(2, Math.min(100, +$("clusterK").value || 5));
   const q = seeded ? `seeds=${seeds.join(",")}` : `k=${k}`;
   const url = `./api/kmeans?${q}`;
   const label = seeded ? `seeded KMeans (${seeds.length} picks)` : `KMeans (k=${k})`;

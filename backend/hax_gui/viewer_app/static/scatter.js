@@ -14,6 +14,13 @@ const PALETTE = [
   "#22d3ee", "#fb923c", "#4ade80", "#e879f9", "#facc15", "#38bdf8",
   "#fca5a5", "#a3e635", "#c084fc", "#2dd4bf", "#fdba74", "#93c5fd",
 ];
+// Past the hand-picked colours, golden-angle hues keep up to 100 clusters apart.
+const hslHex = (h, s, l) => {
+  const a = s * Math.min(l, 1 - l);
+  const f = (n) => { const k = (n + h / 30) % 12; return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))).toString(16).padStart(2, "0"); };
+  return `#${f(0)}${f(8)}${f(4)}`;
+};
+for (let i = 0; PALETTE.length < 100; i++) PALETTE.push(hslHex((i * 137.508) % 360, i % 2 ? 0.65 : 0.85, i % 3 === 1 ? 0.72 : 0.6));
 export const clusterColor = (l) => PALETTE[((l % PALETTE.length) + PALETTE.length) % PALETTE.length];
 
 // Above this many points, Canvas2D path ops stop being viable and we rasterise instead.
