@@ -10,6 +10,7 @@ import { api, subscribeLog } from "../api.js";
 import { navigate, reload } from "../router.js";
 import { store } from "../store.js";
 import { errorBox, formatSize } from "./ui.js";
+import { errText } from "../toast.js";
 import { badge, staleBadge, jobDisplayName, fmtEta, jobTime, jobDuration, gpuLabel, copyJobToProject, announceJobRename, onJobRenamed } from "./jobs.js";
 import { openContextMenu } from "./contextMenu.js";
 import { jobLabelChips } from "./labels.js";
@@ -347,10 +348,16 @@ export function jobDetailPanel(id) {
     if (dur) row("Duration", dur);
     row("Device", gpuLabel(job.gpu) || "not set");
     if (job.produces && job.produces.length) row("Produces", h("span", { class: "jd-chips" }, ...job.produces.map((k) => h("span", { class: "jd-chip" }, k))));
-    if ((job.program || "").startsWith("custom.")) {
-      // a program the assistant wrote: its outputs are wirable only once they passed the checks
+    if (/^(custom|builtin|tool)\./.test(job.program || "")) {
+      // a sandboxed program (the assistant's, a built-in or a saved tool): outputs are wirable once they passed the checks
       const checks = h("span", { class: "muted small" }, "…");
-      row("Custom program", h("span", { class: "badge-custom" }, "custom · unverified method"), " ", checks);
+      const [what, tag] = job.program.startsWith("builtin.") ? ["Built-in operation", "built-in"]
+        : job.program.startsWith("tool.") ? ["Saved tool", "saved tool · unverified method"] : ["Custom program", "custom · unverified method"];
+      const save = job.program.startsWith("custom.") ? h("button", { class: "btn small", style: { marginLeft: "8px" },
+        title: "Copy this approved program to your saved tools, usable in every project (Settings → Assistant → Scripts)",
+        onclick: (e) => api.saveCustomTool(job.program).then((t) => { e.target.textContent = `Saved as ${t.name}`; e.target.disabled = true; })
+          .catch((err) => { e.target.textContent = errText(err); }) }, "Save as tool") : null;
+      row(what, h("span", { class: "badge-custom" }, tag), save, " ", checks);
       api.customOutputs(job.id).then((c) => {
         const outs = Object.entries((c.results && c.results.outputs) || {});
         clear(checks);

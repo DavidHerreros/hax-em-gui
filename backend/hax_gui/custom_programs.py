@@ -5,6 +5,10 @@ A custom program is a script or shell command the chat model wrote and the user 
 never changes meaning (versions are immutable) and is safe in URLs, folder names and the database. Its form
 schema, its wirable inputs and outputs and its command are made here from its declaration; it runs only through
 the sandboxed launcher ``python -m hax_assistant.custom.run``, on this machine.
+
+Two more kinds share all of this: built-in metadata operations shipped with the assistant (``builtin.<slug>``:
+listed in every project, not gated by the scripts switch since no model wrote them) and saved tools, versions
+the user copied to the GUI's library (``tool.<slug>.v<N>``: listed in every project while scripts are on).
 """
 
 from __future__ import annotations
@@ -19,9 +23,12 @@ from pathlib import Path
 from typing import Any
 
 from . import projects, settings_store
+from .config import settings
 
 PREFIX = "custom."
+BUILTIN_PREFIX, TOOL_PREFIX = "builtin.", "tool."
 CATEGORY = "Custom"
+BUILTIN_CATEGORY, TOOL_CATEGORY = "Metadata tools", "Saved tools"
 _cache: dict[str, Any] = {}           # approved versions never change
 
 
@@ -30,7 +37,8 @@ class CustomError(ValueError):
 
 
 def is_custom(name: Any) -> bool:
-    return isinstance(name, str) and name.startswith(PREFIX)
+    """A program of the sandboxed launcher: a project's custom program, a built-in operation or a saved tool."""
+    return isinstance(name, str) and name.startswith((PREFIX, BUILTIN_PREFIX, TOOL_PREFIX))
 
 
 def _pkg():
@@ -48,11 +56,16 @@ def program(name: str):
     if name in _cache:
         return _cache[name]
     pkg = _pkg()
-    try:
-        root = settings_store.projects_root()
-    except OSError:
-        root = None
-    prog = pkg.by_name(root, name) if pkg is not None and root is not None else None
+    if pkg is not None and name.startswith(BUILTIN_PREFIX):
+        prog = pkg.builtin(name)
+    elif pkg is not None and name.startswith(TOOL_PREFIX):
+        return pkg.tool_by_name(settings.data_dir, name)          # read and checked every time: not cached
+    else:
+        try:
+            root = settings_store.projects_root()
+        except OSError:
+            root = None
+        prog = pkg.by_name(root, name) if pkg is not None and root is not None else None
     if prog is None or not prog.approved:
         return None
     _cache[name] = prog
@@ -91,11 +104,12 @@ def schema(name: str) -> dict[str, Any] | None:
             "title": d["title"], "fields": fields,
             "custom": {"slug": prog.slug, "version": prog.version, "kind": d["kind"], "needs": d["needs"],
                        "outputs": d["outputs"], "approved": prog.approval.get("approved"),
-                       "network": bool(prog.approval.get("network"))}}
+                       "network": bool(prog.approval.get("network")), "origin": prog.origin}}
 
 
 def catalog(project_id: str | None) -> list[dict[str, Any]]:
-    """The project's custom programs (the latest approved version of each, hidden ones left out)."""
+    """The built-in operations, the saved tools (while scripts are on) and the project's custom programs (the
+    latest approved version of each, hidden ones left out)."""
     pkg = _pkg()
     if pkg is None or not project_id:
         return []
@@ -105,13 +119,15 @@ def catalog(project_id: str | None) -> list[dict[str, Any]]:
         return []
     if folder is None:
         return []
+    tools = pkg.tool_listing(settings.data_dir) if settings_store.scripts()["scripts_enabled"] else []
     out = []
-    for prog in pkg.listing(folder):
+    for prog, category in ([(p, BUILTIN_CATEGORY) for p in pkg.builtins()] + [(p, TOOL_CATEGORY) for p in tools]
+                           + [(p, CATEGORY) for p in pkg.listing(folder)]):
         d = prog.decl
-        out.append({"name": prog.name, "title": d["title"], "description": d["description"], "category": CATEGORY,
+        out.append({"name": prog.name, "title": d["title"], "description": d["description"], "category": category,
                     "field_count": len(d["inputs"]) + len(d["params"]) + 1, "moded": False,
                     "latents_decoder": False, "custom": True, "version": prog.version, "slug": prog.slug,
-                    "outputs": [{"name": o["name"], "type": o["type"]} for o in d["outputs"]]})
+                    "origin": prog.origin, "outputs": [{"name": o["name"], "type": o["type"]} for o in d["outputs"]]})
     return out
 
 
@@ -122,6 +138,11 @@ def bindable(name: str) -> dict[str, str]:
         return {}
     wirable = set(prog_kinds())
     return {i["name"]: i["type"] for i in prog.decl["inputs"] if i["type"] in wirable}
+
+
+def output_names(name: str, kind: str) -> list[str]:
+    prog = program(name)
+    return [o["name"] for o in prog.decl["outputs"] if o["type"] == kind] if prog else []
 
 
 def produces(name: str) -> list[str]:
@@ -205,21 +226,35 @@ def gpu_label(g: dict[str, Any]) -> str:
     return f"GPU {g['index']} · {g['name']} · {free} · {g['jobs']} GUI job(s) on it"
 
 
-def launcher_prefix(name: str, gpu: Any = None) -> list[str]:
-    """The argv before the program's own flags (``--gpu`` only for the GPU the user picked, see job_gpu);
-    CustomError says why it cannot run here."""
+def _usable(name: str):
+    """The program, if it may run now: scripts on (a built-in needs only the sandbox); CustomError otherwise."""
     prog = program(name)
     if prog is None:
         raise CustomError(f"unknown or unapproved custom program '{name}'")
-    s = settings_store.scripts()
-    if not s["scripts_enabled"]:
+    if prog.origin == "builtin":
+        sb = sandbox_status()
+        if not sb["available"]:
+            raise CustomError(f"built-in operations run only in the sandbox, which this machine lacks: {sb['reason']}")
+    elif not settings_store.scripts()["scripts_enabled"]:
         raise CustomError("custom programs are switched off (Settings → Assistant → Scripts)")
+    return prog
+
+
+def launcher_prefix(name: str, gpu: Any = None, job_dir: Any = None) -> list[str]:
+    """The argv before the program's own flags (``--gpu`` only for the GPU the user picked, see job_gpu);
+    CustomError says why it cannot run here. A built-in or a saved tool is told its project: the job folder's."""
+    prog = _usable(name)
+    s = settings_store.scripts()
     from . import slurm
     if slurm.enabled():
         raise CustomError("custom programs run only on this machine, in its sandbox; this GUI runs its jobs "
                           "through Slurm")
     chosen = job_gpu(name, gpu)
-    return ([sys.executable, "-m", "hax_assistant.custom.run", str(prog.dir)]
+    ref = name if prog.origin == "builtin" else str(prog.dir)
+    if prog.origin != "project" and not job_dir:
+        raise CustomError(f"{name} needs the job folder to know its project")
+    return ([sys.executable, "-m", "hax_assistant.custom.run", ref]
+            + (["--project-dir", str(Path(str(job_dir)).parent)] if prog.origin != "project" else [])
             + (["--network_allowed"] if s["scripts_network"] else [])
             + (["--allow_degraded"] if s["scripts_allow_degraded"] else [])
             + (["--gpu", chosen] if chosen is not None else []))
@@ -228,11 +263,7 @@ def launcher_prefix(name: str, gpu: Any = None) -> list[str]:
 def check_new_job(name: str, args: dict[str, Any]) -> None:
     """CustomError unless ``args`` are a plain run of this approved program: its own inputs and params only (the
     job manager sets the output folder), no option-like values, and scripts are switched on."""
-    prog = program(name)
-    if prog is None:
-        raise CustomError(f"unknown or unapproved custom program '{name}'")
-    if not settings_store.scripts()["scripts_enabled"]:
-        raise CustomError("custom programs are switched off (Settings → Assistant → Scripts)")
+    prog = _usable(name)
     own = {i["name"] for i in prog.decl["inputs"]} | {p["name"] for p in prog.decl["params"]}
     bad = [k for k, v in (args or {}).items() if k not in own
            or any(str(x).lstrip().startswith("-") and not _number(x) for x in (v if isinstance(v, list) else [v]))]
@@ -279,16 +310,22 @@ def sandbox_status() -> dict[str, Any]:
             "missing": sandbox.missing(policy, caps) if caps.available else []}
 
 
+BUILTIN_NOTE = ("Built-in metadata operations (builtin.metadata_split, _filter, _sample, _merge; see "
+                "list_custom_programs) split, filter, sample and merge particle sets: launch them with launch_job or "
+                "as workflow steps, like hax programs. Prefer a built-in operation, then a saved tool (tool.*), then a "
+                "new script.")
+
+
 def scripts_note() -> str:
     """What the chat model must know about custom scripts in this GUI."""
     s = settings_store.scripts()
     if not s["scripts_enabled"]:
         return ("Custom scripts are OFF in this GUI: you cannot write or run scripts or shell commands. When hax "
                 "lacks something, say so and tell the user they can switch scripts on in Settings → Assistant → "
-                "Scripts.")
+                "Scripts. " + BUILTIN_NOTE.replace(", then a saved tool (tool.*), then a new script", ""))
     mode = ("one approval covers up to 3 revisions after a failed run, as long as the inputs, outputs, needs and "
             "network stay the same" if s["scripts_approval"] == "task" else "every run needs the user's click")
-    return ("Custom scripts are ON: when no hax program does what is needed, propose a Python script "
+    return (BUILTIN_NOTE + " Custom scripts are ON: when no hax program does what is needed, propose a Python script "
             "(propose_script) or one shell command (propose_command); the user approves it on a card, then it runs "
             "in a sandbox as a job of the project and becomes a program of it, wirable to other jobs. Approval: "
             f"{mode}. Network for scripts: {'allowed when a script declares it' if s['scripts_network'] else 'off'}. "
@@ -302,8 +339,11 @@ def scripts_note() -> str:
 # The input paths of every run of a version the user approved (on the chat's card, by confirming a chat launch,
 # or by launching it from the job form) are kept beside that version, in <version>/approved_inputs.json (paths
 # resolved, never removed). A chat launch whose inputs all lie in its project or in that list, and that has no
-# network, follows the autonomy level; any other needs the user's click at every level.
+# network, follows the autonomy level; any other needs the user's click at every level. A built-in or a saved
+# tool serves every project, so its list is the project's own:
+# <project>/custom_programs/.approved_inputs/<program name>.json (no job can write there).
 APPROVED_INPUTS = "approved_inputs.json"
+SHARED_APPROVED = ".approved_inputs"
 
 
 def _values(prog, args: dict[str, Any]) -> list[str]:
@@ -314,23 +354,37 @@ def _values(prog, args: dict[str, Any]) -> list[str]:
     return out
 
 
-def approved_inputs(prog) -> set[str]:
+def _approved_file(prog, project_dir) -> Path | None:
+    if prog.origin == "project":
+        return prog.dir / APPROVED_INPUTS
+    return Path(project_dir) / _pkg().store.ROOT / SHARED_APPROVED / f"{prog.name}.json" if project_dir else None
+
+
+def approved_inputs(prog, project_dir=None) -> set[str]:
+    path = _approved_file(prog, project_dir)
+    if path is None:
+        return set()
     try:
-        with _pkg().files.open_text(prog.dir / APPROVED_INPUTS) as f:
+        with _pkg().files.open_text(path) as f:
             data = json.load(f)
     except (OSError, ValueError):
         return set()
     return {p for p in data.get("paths", []) if isinstance(p, str)} if isinstance(data, dict) else set()
 
 
-def remember_inputs(prog, args: dict[str, Any]) -> None:
-    """Add the input paths of a run the user approved to its version's approved paths."""
-    paths = approved_inputs(prog) | {os.path.realpath(p) for p in _values(prog, args)}
-    tmp = prog.dir / f".{APPROVED_INPUTS}.{os.getpid()}.{threading.get_ident()}.tmp"
+def remember_inputs(prog, args: dict[str, Any], project_dir=None) -> None:
+    """Add the input paths of a run the user approved to its version's approved paths (a built-in's or a saved
+    tool's: to that project's list for it)."""
+    path = _approved_file(prog, project_dir)
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    paths = approved_inputs(prog, project_dir) | {os.path.realpath(p) for p in _values(prog, args)}
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
     with os.fdopen(fd, "w") as f:
         json.dump({"paths": sorted(paths)}, f, indent=1)
-    os.replace(tmp, prog.dir / APPROVED_INPUTS)
+    os.replace(tmp, path)
 
 
 def needs_click(name: str, args: dict[str, Any], project_dir) -> dict[str, Any] | None:
@@ -343,7 +397,7 @@ def needs_click(name: str, args: dict[str, Any], project_dir) -> dict[str, Any] 
     network = bool(s["scripts_network"] and prog.approval.get("network") and prog.decl["needs"]["network"])
     gpu = gpu_wanted(name)                      # which GPU, if any, is always the user's choice
     project = os.path.realpath(project_dir) + os.sep
-    approved = approved_inputs(prog)
+    approved = approved_inputs(prog, project_dir)
     outside = [p for p in _values(prog, args)
                if not os.path.realpath(p).startswith(project) and os.path.realpath(p) not in approved]
     if not network and not outside and not gpu:
@@ -357,7 +411,7 @@ def needs_click(name: str, args: dict[str, Any], project_dir) -> dict[str, Any] 
 
 
 def click_text(check: dict[str, Any]) -> str:
-    return ("\nThis custom program asks you every time it reads data you have not approved for it, uses the "
+    return ("\nThis sandboxed program asks you every time it reads data you have not approved for it, uses the "
             f"network or may use a GPU.\nIt will read: {', '.join(check['reads'])}\nnetwork: "
             f"{'on' if check['network'] else 'off'}"
             + (f"\nIt asks for a GPU: {check['gpu_reason']} Choose which GPU, or none (it runs on the CPU); its GPU "

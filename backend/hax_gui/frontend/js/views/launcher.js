@@ -16,7 +16,7 @@ import { paramForm } from "./paramForm.js";
 import { bindingControl } from "./inputBinding.js";
 import { confirmJobCascade } from "./cascadeModal.js";
 
-const CATEGORY_ORDER = ["Preprocessing", "Networks", "Post-processing", "Metrics", "Viewers", "Other", "Custom"];
+const CATEGORY_ORDER = ["Preprocessing", "Networks", "Post-processing", "Metrics", "Viewers", "Other", "Metadata tools", "Saved tools", "Custom"];
 
 // Per-program page on the docs site (mkdocs: docs/programs/<name>.md → /programs/<name>/).
 // Programs without a page yet land on the programs index rather than a 404.

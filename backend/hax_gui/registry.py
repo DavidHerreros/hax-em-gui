@@ -31,7 +31,7 @@ _CATEGORY_BY_PREFIX = [
 # Preprocessing leads: it is the first thing you run on a project.
 # Keep in sync with CATEGORY_ORDER in frontend/js/views/{launcher,workflows}.js.
 _CATEGORY_ORDER = ["Preprocessing", "Networks", "Post-processing", "Metrics", "Viewers", "Other",
-                   custom_programs.CATEGORY]
+                   custom_programs.BUILTIN_CATEGORY, custom_programs.TOOL_CATEGORY, custom_programs.CATEGORY]
 
 
 def _category(module_path: str) -> str:

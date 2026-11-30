@@ -1,6 +1,6 @@
 """Custom scripts: the user's switches (Settings → Assistant → Scripts), the approval card's decisions, a
-project's custom programs and a custom job's output checks. Only these routes change the scripts settings or
-approve a script; no assistant tool can."""
+project's custom programs, the saved tools and a custom job's output checks. Only these routes change the scripts
+settings, approve a script, or save or hide a tool; no assistant tool can."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from .. import assistant_scripts, custom_programs, projects, settings_store
+from ..config import settings
 from ..jobs import manager
 from .shared import auth, project_or_404
 
@@ -130,3 +131,50 @@ def custom_outputs(job_id: str) -> dict[str, Any]:
     prog = custom_programs.program(job["program"])
     return {"custom": True, "results": rec, "title": prog.decl["title"] if prog else None,
             "description": prog.decl["description"] if prog else None}
+
+
+# ── saved tools: the user's library of approved programs, for every project ──
+class SaveTool(BaseModel):
+    program: str
+
+
+def _tool(t, pkg) -> dict[str, Any]:
+    rec = pkg.tool_record(t)
+    return {"name": t.name, "slug": t.slug, "version": t.version, "title": t.decl["title"],
+            "description": t.decl["description"], "kind": t.decl["kind"],
+            "hidden": pkg.tool_hidden(settings.data_dir, t.slug), "source": rec.get("source"),
+            "saved": rec.get("saved"), "sha256": rec.get("sha256"), "inputs": t.decl["inputs"],
+            "params": t.decl["params"], "outputs": t.decl["outputs"], "needs": t.decl["needs"],
+            "network": bool(t.approval.get("network")), "gpu": bool(t.approval.get("gpu")), "code": t.code}
+
+
+@router.post("/api/assistant/custom-tools", dependencies=[Depends(auth)])
+def save_custom_tool(body: SaveTool) -> dict[str, Any]:
+    """The user's click (“Save as tool”): copy an approved version of a project's custom program, as it is stored
+    and with its approval, to the tool library as the next version of that tool."""
+    pkg = custom_programs._pkg()
+    prog = custom_programs.program(body.program)
+    if pkg is None or prog is None or prog.origin != "project":
+        raise HTTPException(404, "not an approved custom program of a project")
+    try:
+        return _tool(pkg.save_tool(settings.data_dir, prog), pkg)
+    except (ValueError, OSError) as e:
+        raise HTTPException(409, str(e)) from None
+
+
+@router.get("/api/assistant/custom-tools", dependencies=[Depends(auth)])
+def custom_tools() -> list[dict[str, Any]]:
+    pkg = custom_programs._pkg()
+    return [_tool(t, pkg) for t in pkg.tool_listing(settings.data_dir, include_hidden=True)] if pkg else []
+
+
+@router.post("/api/assistant/custom-tools/{slug}/hidden", dependencies=[Depends(auth)])
+def hide_custom_tool(slug: str, body: Hidden) -> dict[str, Any]:
+    """Hide a saved tool from every project's lists (nothing is removed; jobs that used it keep working), or show
+    it again."""
+    pkg = custom_programs._pkg()
+    try:
+        pkg.store.set_tool_hidden(settings.data_dir, slug, body.hidden)
+    except (AttributeError, ValueError) as e:
+        raise HTTPException(404, str(e)) from None
+    return {"slug": slug, "hidden": body.hidden}

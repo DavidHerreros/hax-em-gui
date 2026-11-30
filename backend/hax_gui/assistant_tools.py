@@ -432,7 +432,7 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         except (ProjectNotFound, adapters.AdapterError) as exc:
             return {"status": "not_created", "reason": str(exc)}
         if check:
-            custom_programs.remember_inputs(custom_programs.program(program), args)
+            custom_programs.remember_inputs(custom_programs.program(program), args, origin)
         assistant_monitor.link(job["id"], chat_id)
         asyncio.run_coroutine_threadsafe(_adopt(job["id"], origin, program in WATCHED and args.get("mode") == "train"), loop)
         try:
@@ -568,7 +568,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         except assistant_workflows.CreateError as exc:
             return {"status": "not_created", "reason": exc.detail}
         for _, n, _ in clicked:
-            custom_programs.remember_inputs(custom_programs.program(n["program"]), n.get("args") or {})
+            custom_programs.remember_inputs(custom_programs.program(n["program"]), n.get("args") or {},
+                                            projects.dir_for(made["project_id"]))
         return {"status": "started" if made["started"] else "saved_not_started", "run_error": made.get("run_error"),
                 "project": {"id": made["project_id"], "name": (projects.get(made["project_id"]) or {}).get("name")},
                 "workflow": {"id": made["workflow_id"], "name": made["name"]},
@@ -693,7 +694,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
             return {"status": "not_relaunched", "reason": exc.detail}
         if check and done["applied"]:
             custom_programs.remember_inputs(custom_programs.program(found[0]["program"]),
-                                            {**(found[0].get("args") or {}), **(changes or {})})
+                                            {**(found[0].get("args") or {}), **(changes or {})},
+                                            projects.dir_for(found[0].get("project_id")))
         if review and done["applied"]:
             review["acted"] = {"applied": True, "message": done["message"], "new_job_id": done["job"]["id"]}
         return {"status": "relaunched" if done["applied"] else "not_applied", "message": done["message"],
@@ -722,7 +724,10 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
             "type": "object", "required": ["from", "to", "field"], "properties": {
                 "from": {"type": "string", "description": "the id of the step whose output it is"},
                 "to": {"type": "string", "description": "the id of the step it feeds"},
-                "field": {"type": "string", "description": "the flag of the 'to' step it fills, e.g. reload"}}}},
+                "field": {"type": "string", "description": "the flag of the 'to' step it fills, e.g. reload"},
+                "output": {"type": "string", "description": "for a custom, built-in or saved-tool step with "
+                                                            "several outputs of that kind: which one (e.g. kept, "
+                                                            "second); default its first"}}}},
         "project": {"type": "string", "description": "one of the user's GUI projects (name or id); omit for the "
                                                      "chat's project, or a new one"},
         "gpu": {"type": "string", "description": "GPU index for every step"}}

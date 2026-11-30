@@ -73,7 +73,7 @@ def build_command(program: str, values: dict[str, Any], gpu: str | None = None) 
     argv.append(program)
     if custom_programs.is_custom(program):      # the sandboxed launcher, never hax_project_manager
         try:
-            argv = custom_programs.launcher_prefix(program, gpu)
+            argv = custom_programs.launcher_prefix(program, gpu, values.get("output_path"))
         except custom_programs.CustomError as exc:
             errors["program"] = str(exc)
 

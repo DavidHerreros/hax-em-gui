@@ -7,8 +7,10 @@ import { errText } from "../toast.js";
 
 export function ScriptsBlock() {
   const root = h("div", { id: "setting-scripts", style: { marginTop: "22px" } });
-  let s = null, ack = false, msg = null;
+  let s = null, ack = false, msg = null, tools = [];
   api.scriptsStatus().then((x) => { s = x; render(); }).catch(() => clear(root));
+  const loadTools = () => api.customTools().then((x) => { tools = x; if (s) render(); }).catch(() => {});
+  loadTools();
   return root;
 
   async function put(body) {
@@ -55,6 +57,16 @@ export function ScriptsBlock() {
       sb.gpu ? h("div", { class: "field-help", style: { marginTop: "8px" } }, `GPU: ${sb.gpu}`) : null,
       sb.available ? h("details", { style: { marginTop: "10px" } }, h("summary", { class: "muted" }, "What the sandbox enforces here"),
         h("pre", { class: "chat-code" }, sb.text || "")) : null,
+      h("h4", { class: "section", style: { fontSize: "14px", marginTop: "14px" } }, "Saved tools"),
+      h("p", { class: "field-help", style: { margin: "0 0 6px" } },
+        "Approved custom programs you saved with “Save as tool” on their job's page. They are listed in every project "
+        + "while scripts are on. Hiding one keeps it, and the jobs that used it."),
+      ...(tools.length ? tools.map((t) => h("div", { class: "row", style: { gap: "8px", alignItems: "center", opacity: t.hidden ? 0.6 : 1 } },
+        h("span", null, t.title), h("span", { class: "mono small muted" }, t.name),
+        h("span", { class: "muted small" }, `from ${t.source || "?"} · saved ${(t.saved || "").slice(0, 10)}`),
+        h("button", { class: "btn small", style: { marginLeft: "auto" },
+          onclick: () => api.hideCustomTool(t.slug, !t.hidden).then(loadTools).catch((e) => { msg = errText(e); render(); }) },
+          t.hidden ? "Show" : "Hide"))) : [h("p", { class: "muted small" }, "None yet.")]),
       msg ? h("div", { class: "asst-status err" }, msg) : null]);
   }
 }

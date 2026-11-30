@@ -219,7 +219,7 @@ async def create_project_job(project_id: str, body: JobCreate) -> dict[str, Any]
         await _queue_cascade(project_id, deps, rerun)
         prog = custom_programs.program(body.program)
         if prog is not None:                  # the user launched it: its inputs are approved for this program
-            custom_programs.remember_inputs(prog, created.get("args") or {})
+            custom_programs.remember_inputs(prog, created.get("args") or {}, projects.dir_for(project_id))
     return created
 
 

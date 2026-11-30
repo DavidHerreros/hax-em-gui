@@ -20,7 +20,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from . import adapters, db, projects, registry
+from . import adapters, custom_programs, db, projects, registry
 from .command import strip_obsolete
 from .config import settings
 from .jobs import ACTIVE, manager as jobs
@@ -759,6 +759,8 @@ class WorkflowManager:
                 errors.append(f"input '{dst['program']}.{field}' expects '{field_kind}', not '{kind}'")
             elif kind not in adapters.produces(src["program"]):
                 errors.append(f"'{src['program']}' cannot provide '{kind}' for '{dst['program']}.{field}'")
+            elif e.get("output") and e["output"] not in custom_programs.output_names(src["program"], kind):
+                errors.append(f"'{src['program']}' has no '{kind}' output named '{e['output']}'")
         # one source per input field (a field can't be wired twice) — except
         # multi-valued inputs (e.g. FlexConsensus --input_space), which take many.
         seen: set[tuple] = set()

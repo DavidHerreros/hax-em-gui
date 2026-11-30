@@ -254,6 +254,11 @@ api.scriptTask = (id) => req(`/api/assistant/scripts/tasks/${encodeURIComponent(
 api.scriptDecide = (id, choice, gpu = null) =>
   req(`/api/assistant/scripts/tasks/${encodeURIComponent(id)}/decide`, { method: "POST", body: JSON.stringify({ choice, gpu }) });
 api.customOutputs = (jobId) => req(`/api/jobs/${encodeURIComponent(jobId)}/custom-outputs`);
+// Saved tools: copied from an approved custom program by the user's click, hidden (never deleted) from the lists.
+api.saveCustomTool = (program) => req("/api/assistant/custom-tools", { method: "POST", body: JSON.stringify({ program }) });
+api.customTools = () => req("/api/assistant/custom-tools");
+api.hideCustomTool = (slug, hidden) =>
+  req(`/api/assistant/custom-tools/${encodeURIComponent(slug)}/hidden`, { method: "POST", body: JSON.stringify({ hidden }) });
 api.putAssistantConfig = (data) => req("/api/assistant/config", { method: "PUT", body: JSON.stringify(data) });
 api.putAssistantKey = (base_url, key) =>
   req("/api/assistant/config/key", { method: "PUT", body: JSON.stringify({ base_url, key }) });

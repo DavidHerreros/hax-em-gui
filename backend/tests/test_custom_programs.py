@@ -173,6 +173,9 @@ def test_no_tool_or_assistant_path_changes_the_scripts_settings_or_approves():
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "decide" \
                     and "assistant_scripts" in ast.unparse(node.func):
                 assert rel == "routes/custom.py", f"{rel}: approves a script"
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                    and node.func.attr in ("save_tool", "set_tool_hidden", "set_hidden"):
+                assert rel == "routes/custom.py", f"{rel}: saves or hides a program or a tool"
     loop, cancel = asyncio.new_event_loop(), threading.Event()
     settings_store.update({"scripts_enabled": True})
     try:
@@ -181,7 +184,8 @@ def test_no_tool_or_assistant_path_changes_the_scripts_settings_or_approves():
         settings_store.update({"scripts_enabled": False})
         loop.close()
     assert names == {"propose_script", "propose_command", "list_custom_programs", "read_custom_job"}
-    assert assistant_scripts.tools(loop, cancel, None, None) == []           # off: no script tools at all
+    off = {t.spec.name for t in assistant_scripts.tools(loop, cancel, None, None)}
+    assert off == {"list_custom_programs", "read_custom_job"}               # off: listing only, nothing proposes code
 
 
 # ── a stored program is a program ────────────────────────────────────────────

@@ -336,12 +336,15 @@ def _revise(task: dict[str, Any], job: dict[str, Any], left: int) -> None:
 
 
 # ── the chat's tools ─────────────────────────────────────────────────────────
+ORIGINS = {"builtin": "built-in operation", "tool": "saved tool", "project": "project script"}
+
+
 def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_id: str | None,
           model: str | None = None) -> list:
-    """propose_script, propose_command, list_custom_programs and read_custom_job; [] when scripts are off.
-    None of them runs code: only the user's click does (or a revision that click covers)."""
-    if not settings_store.scripts()["scripts_enabled"]:
-        return []
+    """propose_script, propose_command, list_custom_programs and read_custom_job; only the last two when scripts
+    are off (built-in operations still run). None of them runs code: only the user's click does (or a revision
+    that click covers)."""
+    enabled = settings_store.scripts()["scripts_enabled"]
     from hax_assistant.agent import Tool
     from hax_assistant.custom import CONTRACT, INPUT_TYPES, OUTPUT_TYPES
     from hax_assistant.llm.base import ToolSpec
@@ -382,11 +385,16 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
         out = []
         for entry in custom_programs.catalog(where(project)):
             prog = custom_programs.program(entry["name"])
+            if prog is None or (not enabled and prog.origin != "builtin"):
+                continue
             out.append({"program": entry["name"], "title": entry["title"], "version": entry["version"],
+                        "kind": ORIGINS[prog.origin], **({"description": prog.decl["description"]}
+                                                         if prog.origin != "project" else {}),
                         "inputs": [[i["name"], i["type"]] for i in prog.decl["inputs"]],
                         "params": [[p["name"], p["type"], p.get("default")] for p in prog.decl["params"]],
                         "outputs": [[o["name"], o["type"]] for o in prog.decl["outputs"]]})
-        return {"programs": out, "how_to_run": "launch_job with the program name and its inputs/params as args"}
+        return {"programs": out, "how_to_run": "launch_job with the program name and its inputs/params as args",
+                "prefer": "a built-in operation, then a saved tool, then a new script"}
 
     def read_custom_job(ctx, job):
         j = manager.get(job)
@@ -408,6 +416,17 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
     task_arg = {"type": "string", "description": "the task id of a script you revise after a failed run; omit for a "
                                                  "new script"}
     proj = {"type": "string", "description": "the GUI project (name or id); omit for the chat's project"}
+    listing = [
+        Tool(spec("list_custom_programs", "The built-in metadata operations (split, filter, sample, merge particle "
+                                          "sets), the saved tools and the project's approved custom programs: name, "
+                                          "inputs, params, outputs. Prefer a built-in, then a saved tool, then a new "
+                                          "script. Read-only.", {"project": proj}, []), list_custom_programs),
+        Tool(spec("read_custom_job", "A custom program's job: status, the output checks and the end of its log "
+                                     "(bounded). Read-only.",
+                  {"job": {"type": "string", "description": "job id or name"}}, ["job"]), read_custom_job),
+    ]
+    if not enabled:
+        return listing
     return [
         Tool(spec("propose_script", "Propose a Python script for something hax cannot do, as a custom program of the "
                                     "project. Nothing runs: the user sees a card with the method, inputs, outputs, "
@@ -429,9 +448,4 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
                               "description": "[{name, type, value, help}]"},
                    "needs": {"type": "object"}, "task_id": task_arg, "project": proj},
                   ["name", "title", "purpose", "command"]), propose_command),
-        Tool(spec("list_custom_programs", "The project's approved custom programs: name, inputs, params, outputs. "
-                                          "Read-only.", {"project": proj}, []), list_custom_programs),
-        Tool(spec("read_custom_job", "A custom program's job: status, the output checks and the end of its log "
-                                     "(bounded). Read-only.",
-                  {"job": {"type": "string", "description": "job id or name"}}, ["job"]), read_custom_job),
-    ]
+    ] + listing

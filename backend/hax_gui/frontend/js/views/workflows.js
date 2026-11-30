@@ -90,7 +90,7 @@ const MINI_STATUS = { saved: "#a78bfa", pending: "#94a3b8", queued: "#f59e0b", r
 // program inherits the form parameters (mode aside).
 
 // Same grouping/order as the right-menu program launcher.
-const CATEGORY_ORDER = ["Preprocessing", "Networks", "Post-processing", "Metrics", "Viewers", "Other", "Custom"];
+const CATEGORY_ORDER = ["Preprocessing", "Networks", "Post-processing", "Metrics", "Viewers", "Other", "Metadata tools", "Saved tools", "Custom"];
 
 const STATUS_COLOR = {
   saved: "#a78bfa", pending: "var(--muted)", running: "var(--accent)",

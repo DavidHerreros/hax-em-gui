@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import adapters, assistant_monitor, events, projects, registry, settings_store, watch
+from . import adapters, assistant_monitor, custom_programs, events, projects, registry, settings_store, watch
 from . import assistant as assistant_bridge
 from .command import ValidationError
 from .jobs import ACTIVE, manager as jobs
@@ -78,10 +78,10 @@ def build_graph(plan: dict[str, Any]) -> dict[str, Any]:
             if kind is None or kind not in adapters.job_produces(src["program"], src["args"]):
                 errors.append(f"{s['title']}: --{flag} cannot be wired from {src['name']} in the builder")
                 continue
-            edges.append({"id": f"e{len(edges) + 1}", "from": src["id"], "to": node["id"],
-                          "field": flag, "kind": kind})
+            edges.append({"id": f"e{len(edges) + 1}", "from": src["id"], "to": node["id"], "field": flag,
+                          "kind": kind, **({"output": s["outputs"][flag]} if s.get("outputs", {}).get(flag) else {})})
             args.pop(flag, None)
-            wired[flag] = title_of[key]
+            wired[flag] = title_of[key] + (f" ({s['outputs'][flag]})" if s.get("outputs", {}).get(flag) else "")
             # As the canvas does on wiring: these come from the source run, wired or literal.
             for name in adapters.inherited_fields(program).get(flag, []):
                 args.pop(name, None)
@@ -114,6 +114,7 @@ def custom_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], gpu: 
             continue
         by_id[nid] = n
     links: dict[str, dict[str, str]] = {nid: {} for nid in by_id}
+    picks: dict[str, dict[str, str]] = {nid: {} for nid in by_id}     # a sandboxed step's named output
     for e in edges:
         src, dst, field = (str(e.get(k) or "") for k in ("from", "to", "field"))
         if src not in by_id or dst not in by_id:
@@ -132,8 +133,13 @@ def custom_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], gpu: 
                           f"(it produces {', '.join(sorted(made)) or 'nothing another step can take'})")
         elif field in links[dst]:
             errors.append(f"{dst}: --{field} is wired twice (several sources: build it in the workflow editor)")
+        elif e.get("output") and str(e["output"]) not in custom_programs.output_names(sp, inputs[field]):
+            errors.append(f"{dst}: {sp} has no {inputs[field]} output named {e['output']!r} (it has "
+                          f"{', '.join(custom_programs.output_names(sp, inputs[field])) or 'no named ones'})")
         else:
             links[dst][field] = src
+            if e.get("output"):
+                picks[dst][field] = str(e["output"])
     order, todo = [], dict(links)
     while todo:
         ready = [nid for nid, ins in todo.items() if all(s in order for s in ins.values())]
@@ -147,7 +153,8 @@ def custom_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], gpu: 
         n, args = by_id[nid], dict(by_id[nid].get("args") or {})
         title = n.get("name") or (f"{n['program']} {args['mode']}" if args.get("mode") else n["program"])
         steps.append({"index": i, "key": nid, "title": title, "program": n["program"], "args": args,
-                      "links": {f: f"step:{s}" for f, s in links[nid].items()}, "internal": False, "note": "",
+                      "links": {f: f"step:{s}" for f, s in links[nid].items()}, "outputs": picks[nid],
+                      "internal": False, "note": "",
                       "watch": n["program"] in WATCHED and args.get("mode") == "train", "reasons": {}})
     built = build_graph({"steps": steps, "gpu": gpu})
     return {"graph": built["graph"], "steps": built["steps"], "errors": errors + built["errors"]}
