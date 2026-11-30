@@ -226,7 +226,8 @@ function wireControls() {
   $("clusterSeedBtn").addEventListener("click", clusterFromPicks);
   $("saveAll").addEventListener("click", saveAllLayers);
   $("layersBtn").classList.add("active");   // rail visible by default
-  $("k").addEventListener("input", (e) => { state.k = +e.target.value; $("kval").textContent = state.k; if (state.colorBy === "cluster") applyColor(); });
+  $("k").addEventListener("input", (e) => { $("kval").textContent = e.target.value; });
+  $("k").addEventListener("change", (e) => { state.k = +e.target.value; if (state.colorBy === "cluster") applyColor(); });
   $("ptsalpha").addEventListener("input", (e) => { state.pointAlpha = +e.target.value; scatter.setPointAlpha(state.pointAlpha); if (cloud) cloud.setPointAlpha(state.pointAlpha); });
   $("pathToggle").addEventListener("click", () => { state.pathExpanded = !state.pathExpanded; updatePathLabel(); });
   let bandwidthPending = 0;
@@ -738,7 +739,9 @@ function toggleColorWraps() {
 }
 
 async function applyColor() {
+  const k = state.k;
   const labels = state.colorBy === "cluster" ? await clusterLabels() : null;
+  if (state.colorBy === "cluster" && k !== state.k) return;   // a newer k superseded this one
   applyLandscapeBg();   // dark backdrop in density mode, else the page theme
   // While the filter panel is open the marking of what would be cut takes precedence over
   // the colour mode — you are choosing a threshold, and that is the only thing you need to
@@ -2938,7 +2941,7 @@ function clusterFromPicks() {
 }
 async function computeClusters(seeds) {
   const seeded = Array.isArray(seeds) && seeds.length >= 2;
-  const k = Math.max(2, Math.min(20, +$("clusterK").value || 5));
+  const k = Math.max(2, Math.min(100, +$("clusterK").value || 5));
   const q = seeded ? `seeds=${seeds.join(",")}` : `k=${k}`;
   const url = `./api/kmeans?${q}`;
   const label = seeded ? `seeded KMeans (${seeds.length} picks)` : `KMeans (k=${k})`;
