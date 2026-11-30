@@ -10,6 +10,7 @@ from __future__ import annotations
 import shlex
 from typing import Any
 
+from . import custom_programs
 from .config import settings
 from .registry import get_schema
 
@@ -70,6 +71,11 @@ def build_command(program: str, values: dict[str, Any], gpu: str | None = None) 
     elif gpu not in (None, ""):
         argv += ["--gpu", str(gpu)]
     argv.append(program)
+    if custom_programs.is_custom(program):      # the sandboxed launcher, never hax_project_manager
+        try:
+            argv = custom_programs.launcher_prefix(program)
+        except custom_programs.CustomError as exc:
+            errors["program"] = str(exc)
 
     for name, field in fields.items():
         value = values.get(name)

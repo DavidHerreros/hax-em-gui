@@ -16,7 +16,7 @@ import { paramForm } from "./paramForm.js";
 import { bindingControl } from "./inputBinding.js";
 import { confirmJobCascade } from "./cascadeModal.js";
 
-const CATEGORY_ORDER = ["Preprocessing", "Networks", "Post-processing", "Metrics", "Viewers", "Other"];
+const CATEGORY_ORDER = ["Preprocessing", "Networks", "Post-processing", "Metrics", "Viewers", "Other", "Custom"];
 
 // Per-program page on the docs site (mkdocs: docs/programs/<name>.md → /programs/<name>/).
 // Programs without a page yet land on the programs index rather than a 404.
@@ -35,7 +35,12 @@ export function buildLauncher() {
   // subscription + retained form tree per switch).
   let renderGen = 0;
 
-  const programs = () => programsCache || (programsCache = api.programs());
+  // the active project's custom programs come with the list, so it is fetched per project
+  const programs = () => {
+    const pid = getState().activeProjectId || "";
+    if (!programsCache || programsCache.pid !== pid) programsCache = { pid, list: api.programs(pid) };
+    return programsCache.list;
+  };
 
   function render() {
     renderGen += 1;
@@ -76,7 +81,7 @@ export function buildLauncher() {
       for (const p of byCat[cat]) {
         list.appendChild(
           h("button", { class: "prog-item", onclick: () => store.selectProgram(p.name) },
-            h("span", { class: "pi-name" }, p.name),
+            h("span", { class: "pi-name" }, p.title || p.name),
             h("span", { class: "pi-desc" }, p.description))
         );
       }

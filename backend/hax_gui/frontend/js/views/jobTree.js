@@ -333,6 +333,7 @@ export function jobTree(opts = {}) {
         onclick: (e) => { e.stopPropagation(); open ? memo.collapsed.add(j.id) : memo.collapsed.delete(j.id); renderList(); } }, icon("chevronRight", 11)),
       h("i", { class: "jt-dot " + j.status + (j.stale ? " stale" : ""), title: j.stale ? "stale" : j.status }),
       h("span", { class: "jt-name" }, jobDisplayName(j)),
+      (j.program || "").startsWith("custom.") ? h("span", { class: "badge-custom", title: "A program the assistant wrote and you approved: its method is not verified" }, "custom") : null,
       (j.labels || []).length ? h("span", { class: "jt-ldots" }, ...j.labels.slice(0, 4).map((l) => h("i", { class: "jt-ldot", style: { background: l.color || "var(--faint)" }, title: l.name }))) : null,
       p ? h("span", { class: "jt-pct" }, `${Math.round(p.pct)}%`) : h("span", { class: "jt-prog mono" }, j.name ? j.program : ""),
       jobMenuButton(j, { onDeleted: () => refresh(true) }),

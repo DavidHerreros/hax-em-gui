@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from .. import adapters, projects, settings_store, usage
+from .. import adapters, custom_programs, projects, settings_store, usage
 from ..command import ValidationError
 from ..jobs import JobActive, ProjectNotFound, job_progress, manager
 from ..labels import manager as label_manager
@@ -217,6 +217,9 @@ async def create_project_job(project_id: str, body: JobCreate) -> dict[str, Any]
     # produced nothing for them to start from.
     if body.launch:
         await _queue_cascade(project_id, deps, rerun)
+        prog = custom_programs.program(body.program)
+        if prog is not None:                  # the user launched it: its inputs are approved for this program
+            custom_programs.remember_inputs(prog, created.get("args") or {})
     return created
 
 

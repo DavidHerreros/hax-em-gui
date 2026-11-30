@@ -33,8 +33,8 @@ def auth_check() -> dict[str, Any]:
     return {"ok": True}
 
 @router.get("/api/programs", dependencies=[Depends(auth)])
-def programs() -> list[dict[str, Any]]:
-    return registry.list_programs()
+def programs(project_id: str | None = None) -> list[dict[str, Any]]:
+    return registry.list_programs(project_id)
 
 
 @router.get("/api/programs/{name}", dependencies=[Depends(auth)])

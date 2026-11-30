@@ -18,7 +18,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-from . import settings_store
+from . import custom_programs, settings_store
 from .config import settings
 
 try:  # the assistant is an independent, optional package
@@ -306,11 +306,14 @@ def guard_new_job(program: str, args: dict, project_dir: str, gpu: Optional[str]
     from hax_assistant import safety
     ensure_workspace()
     try:
-        safety.require_new_job(program, args, _schema())
+        if custom_programs.is_custom(program):          # an approved custom program, run again: its own values
+            custom_programs.check_new_job(program, args)
+        else:
+            safety.require_new_job(program, args, _schema())
         safety.require_inside(project_dir, "project folder")
         if gpu not in (None, "") and not re.fullmatch(r"\d+(,\d+)*", str(gpu)):
             raise safety.SafetyError(f"{gpu!r} is not a GPU index such as 0 or 0,1.")
-    except safety.SafetyError as e:
+    except (safety.SafetyError, custom_programs.CustomError) as e:
         raise Refused(str(e)) from None
 
 
@@ -517,8 +520,10 @@ def stream_events(messages: list[dict], grounded: bool = True,
     ``interaction`` (a :class:`ChatInteraction`) lets the session ask the user.
     ``tools`` replace the free-tier tools of the same name (see assistant_tools).
     """
-    return _get().stream_events(messages, grounded=grounded, run=run, allow_actions=allow_actions,
-                                interaction=interaction, tools=tools, host_notes=scratch_note())
+    session = _get()
+    notes = scratch_note() + ("\n" + custom_programs.scripts_note() if session.tier == "free" else "")
+    return session.stream_events(messages, grounded=grounded, run=run, allow_actions=allow_actions,
+                                 interaction=interaction, tools=tools, host_notes=notes)
 
 
 def scratch_note() -> str:

@@ -1,0 +1,59 @@
+// Settings → Assistant → Scripts: may the assistant create scripts and run commands, may they use the network,
+// and how approval works. Only these switches change it; the assistant cannot. The server refuses to switch it
+// on where the sandbox is unavailable, and asks for an acknowledgement when this machine lacks some protections.
+import { h, clear, append } from "../h.js";
+import { api } from "../api.js";
+import { errText } from "../toast.js";
+
+export function ScriptsBlock() {
+  const root = h("div", { id: "setting-scripts", style: { marginTop: "22px" } });
+  let s = null, ack = false, msg = null;
+  api.scriptsStatus().then((x) => { s = x; render(); }).catch(() => clear(root));
+  return root;
+
+  async function put(body) {
+    try { s = await api.putScripts(body); msg = null; ack = false; }
+    catch (e) { msg = errText(e); }
+    render();
+  }
+  function toggle(label, checked, disabled, onchange) {
+    return h("label", { class: "row", style: { gap: "8px", alignItems: "center", opacity: disabled ? 0.55 : 1 } },
+      h("input", { type: "checkbox", checked: checked || null, disabled: disabled || null,
+        onchange: (e) => onchange(e.target.checked) }), h("span", null, label));
+  }
+  function render() {
+    clear(root);
+    const sb = s.sandbox || {};
+    const missing = sb.missing || [];
+    append(root, [
+      h("h3", { class: "section", style: { fontSize: "15px" } }, "Scripts"),
+      h("p", { class: "field-help", style: { margin: "0 0 10px" } },
+        "When hax lacks something, the assistant can write a Python script or a shell command for it. You approve "
+        + "each one on a card in the chat; it runs as a job in a sandbox that reads only the project and its inputs "
+        + "and writes only its own job folder, and it becomes a program of the project."),
+      toggle("The assistant may create scripts and run commands", s.scripts_enabled, !sb.available, (on) => {
+        if (on && missing.length && !ack) { msg = "Tick the box below to accept the missing protections first."; render(); return; }
+        put({ enabled: on, acknowledge_missing: ack });
+      }),
+      !sb.available ? h("div", { class: "asst-status err" }, `Not available here: ${sb.reason}`) : null,
+      sb.available && missing.length && !s.scripts_enabled ? h("div", { class: "asst-status warn" },
+        h("div", null, "This machine cannot apply every protection:"),
+        ...missing.map((m) => h("div", null, "• " + m)),
+        toggle("I accept these and want to switch scripts on anyway", ack, false, (v) => { ack = v; render(); })) : null,
+      s.scripts_enabled ? h("div", { style: { marginLeft: "24px", marginTop: "8px" } },
+        toggle("Scripts may use the network", s.scripts_network, false, (on) => put({ network: on })),
+        h("div", { class: "field-help" }, s.network_warning),
+        h("div", { class: "row", style: { gap: "8px", alignItems: "center", marginTop: "10px" } },
+          h("span", null, "Approval"),
+          h("select", { class: "input", style: { width: "auto" }, onchange: (e) => put({ approval: e.target.value }) },
+            h("option", { value: "task", selected: s.scripts_approval === "task" || null },
+              `per task (one click covers up to ${s.max_revisions} automatic retries with the same permissions)`),
+            h("option", { value: "execution", selected: s.scripts_approval === "execution" || null },
+              "per execution (every run asks)"))),
+        s.scripts_allow_degraded ? h("div", { class: "asst-status warn" },
+          "Switched on with protections missing on this machine (you accepted them).") : null) : null,
+      sb.available ? h("details", { style: { marginTop: "10px" } }, h("summary", { class: "muted" }, "What the sandbox enforces here"),
+        h("pre", { class: "chat-code" }, sb.text || "")) : null,
+      msg ? h("div", { class: "asst-status err" }, msg) : null]);
+  }
+}

@@ -24,7 +24,9 @@ from pathlib import Path
 from typing import Any
 
 from . import assistant as assistant_bridge
-from . import adapters, assistant_continue, assistant_monitor, assistant_workflows, projects, settings_store, watch
+from . import adapters, assistant_continue, assistant_monitor, assistant_scripts, assistant_workflows, custom_programs
+from . import projects
+from . import settings_store, watch
 from .assistant_workflows import WATCHED
 from .command import ValidationError
 from .jobs import ACTIVE, ProjectNotFound, manager
@@ -374,15 +376,29 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                 return p["id"]
         raise ValueError("say which of the user's GUI projects the job goes into (project)")
 
+    def custom_click(program, args, pid) -> dict | None:
+        """What makes a chat launch of a custom program ask the user at every autonomy level, or None."""
+        try:
+            return custom_programs.needs_click(str(program or ""), args or {}, projects.dir_for(pid) if pid else None)
+        except (ValueError, OSError):
+            return None
+
+    def job_click(a: dict) -> dict | None:
+        try:
+            return custom_click(a.get("program"), a.get("args"), job_project(a))
+        except ValueError:
+            return None
+
     def describe_job(a: dict) -> str:
         flags = " ".join(f"--{k} {v}" for k, v in (a.get("args") or {}).items())
         try:
             where = (projects.get(job_project(a)) or {}).get("name")
         except ValueError as e:
             return f"launch {a.get('program')} {flags} ({e})"
+        check = job_click(a)
         return (f"launch {a.get('program')} as a new job of your project “{where}” (its own new run folder; nothing "
                 f"that exists is changed): {flags}" + (f" on GPU {a['gpu']}" if a.get("gpu") not in (None, "") else "")
-                + then_line(a))
+                + then_line(a) + (custom_programs.click_text(check) if check else ""))
 
     def launch_job(ctx, program, args, project=None, name=None, gpu=None, then=None):
         if cancel.is_set():
@@ -400,6 +416,7 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         if decision == "propose":
             return {"status": "not_executed", "reason": "autonomy is advisory, so the assistant runs nothing: "
                                                         "launch it yourself (or switch with /autonomy ask)"}
+        check = custom_click(program, args, pid)       # it needed the user's click, and got it
         try:
             manager.precheck(program, args, gpu)
             job = on_loop(manager.create(program, args, gpu, pid, name=name or program, launch=True))
@@ -407,6 +424,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
             return {"status": "invalid", "errors": exc.errors}
         except (ProjectNotFound, adapters.AdapterError) as exc:
             return {"status": "not_created", "reason": str(exc)}
+        if check:
+            custom_programs.remember_inputs(custom_programs.program(program), args)
         assistant_monitor.link(job["id"], chat_id)
         asyncio.run_coroutine_threadsafe(_adopt(job["id"], origin, program in WATCHED and args.get("mode") == "train"), loop)
         try:
@@ -498,9 +517,20 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         lines = [f"{s['index']}. {s['title']}: " + " ".join([f"--{k} {v}" for k, v in s["args"].items()]
                                                            + [f"--{f} ← {src}" for f, src in s["wired"].items()])
                  for s in out["steps"]]
+        lines += [f"Step {sid}:" + custom_programs.click_text(c) for sid, _, c in workflow_clicks(a)]
         return (f"create and start the workflow “{a.get('name')}” in {where} (its steps run as new jobs there; "
                 "nothing that exists is changed):\n" + "\n".join(lines)
                 + (f"\nIt has errors, so it would not be created: {'; '.join(errors)}" if errors else "") + then_line(a))
+
+    def workflow_clicks(a: dict) -> list:
+        """The custom steps of a designed workflow that make its launch ask the user at every level."""
+        pid = graph_project(a.get("project"))
+        out = []
+        for n in a.get("steps") or []:
+            c = custom_click(n.get("program"), n.get("args"), pid) if pid else None
+            if c:
+                out.append((n.get("id"), n, c))
+        return out
 
     def launch_custom_workflow(ctx, name, steps, edges=None, project=None, gpu=None, then=None):
         if cancel.is_set():
@@ -511,11 +541,14 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         if errors:
             return {"status": "not_created", "errors": errors}
         auto = assistant_bridge.decide_launch() == "proceed"
+        clicked = workflow_clicks({"steps": steps, "project": project})
         try:
             made = on_loop(assistant_workflows.create_custom(out["graph"], out["steps"], graph_project(project), name,
                                                              auto=auto, chat_id=chat_id))
         except assistant_workflows.CreateError as exc:
             return {"status": "not_created", "reason": exc.detail}
+        for _, n, _ in clicked:
+            custom_programs.remember_inputs(custom_programs.program(n["program"]), n.get("args") or {})
         return {"status": "started" if made["started"] else "saved_not_started", "run_error": made.get("run_error"),
                 "project": {"id": made["project_id"], "name": (projects.get(made["project_id"]) or {}).get("name")},
                 "workflow": {"id": made["workflow_id"], "name": made["name"]},
@@ -563,9 +596,14 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
 
     def owned(verb: str):
         # under auto the assistant acts alone only on jobs it launched ("all of them": only when it launched
-        # all); in a review, only on a calibrated finding, as the watcher
+        # all); in a review, only on a calibrated finding, as the watcher; a custom program relaunched onto
+        # data it was not approved to read, or with network, always asks
         return lambda a: (not review or review["calibrated"]) and bool(chosen(a, verb)[0]) and \
-            all(safety.is_owned(j["workdir"]) for j in chosen(a, verb)[0])
+            all(safety.is_owned(j["workdir"]) for j in chosen(a, verb)[0]) and \
+            not (verb == "relaunch" and any(relaunch_click(j, a) for j in chosen(a, verb)[0]))
+
+    def relaunch_click(j: dict, a: dict) -> dict | None:
+        return custom_click(j["program"], {**(j.get("args") or {}), **(a.get("changes") or {})}, j.get("project_id"))
 
     def awaiting(proposed: dict) -> dict | None:
         # in a review an OK becomes an Apply in the chat: nothing is done now
@@ -608,7 +646,11 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         changes = ", ".join(f"--{k} {v}" for k, v in (a.get("changes") or {}).items()) or "no parameter changes"
         how = "as a new job in a new folder (the old run is kept)" if a.get("restart") == "scratch" else \
             "by resuming (left to the job's own Continue button)"
-        return f"{describe_jobs('relaunch', a)} {how}; {changes}"
+        try:
+            checks = [c for j in chosen(a, "relaunch")[0] if (c := relaunch_click(j, a))]
+        except ValueError:
+            checks = []
+        return f"{describe_jobs('relaunch', a)} {how}; {changes}" + "".join(map(custom_programs.click_text, checks))
 
     def relaunch_run(ctx, restart, changes, job=None, run_dir=None):
         if cancel.is_set():
@@ -621,10 +663,14 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         wait = awaiting({"tool": "relaunch_run", "restart": restart, "changes": dict(changes or {})})
         if wait:
             return wait
+        check = relaunch_click(found[0], {"changes": changes})
         try:
             done = on_loop(watch.relaunch(found[0], restart, changes))
         except watch.ApplyError as exc:
             return {"status": "not_relaunched", "reason": exc.detail}
+        if check and done["applied"]:
+            custom_programs.remember_inputs(custom_programs.program(found[0]["program"]),
+                                            {**(found[0].get("args") or {}), **(changes or {})})
         if review and done["applied"]:
             review["acted"] = {"applied": True, "message": done["message"], "new_job_id": done["job"]["id"]}
         return {"status": "relaunched" if done["applied"] else "not_applied", "message": done["message"],
@@ -663,7 +709,9 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                         "Takes a minute or two. job: the training, predict or decode job; omit for the attached run.",
         {"job": {"type": "string", "description": "the job: job id, job name or run folder"}}, []),
         write_report)] if report else []
-    return report_tool + [
+    # custom scripts (only when the user switched them on; never while reviewing a finding)
+    script_tools = [] if review else assistant_scripts.tools(loop, cancel, project_id, chat_id)
+    return report_tool + script_tools + [
         Tool(spec("list_jobs", "The jobs of a GUI project (default: the chat's project; all projects when it has "
                                "none), newest first: id, name, program, status, run folder, workflow step, and "
                                "whether the assistant launched it. Read-only.",
@@ -696,7 +744,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                             "is not a step: after the predict job, use select_states and launch_job.",
                   {"name": {"type": "string", "description": "workflow name"}, **graph_args, "then": then_arg},
                   ["name", "steps"]),
-             launch_custom_workflow, side_effect="launch", describe=describe_custom, owned=lambda a: True),
+             launch_custom_workflow, side_effect="launch", describe=describe_custom,
+             owned=lambda a: not workflow_clicks(a)),       # a custom step reading unapproved data asks
         Tool(spec("select_states", "Pick representative states of a run's latent space (KMeans on the predicted "
                                    "latents, ordered along the landscape's path) and save them as an .npy beside "
                                    "the latents, for decode_states_from_latents --latents_file. job: the predict "
@@ -718,7 +767,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                                                 "chat's project, or the project its paths are in"},
                    "name": {"type": "string", "description": "job name"},
                    "gpu": {"type": "string", "description": "GPU index"}, "then": then_arg}, ["program", "args"]),
-             launch_job, side_effect="launch", describe=describe_job, owned=lambda a: True),
+             launch_job, side_effect="launch", describe=describe_job,
+             owned=lambda a: not job_click(a)),           # a custom program reading unapproved data asks
         Tool(spec("stop_run", "Stop a job of the GUI (its run folder and checkpoint are kept). A project or "
                               "workflow means its running job; several are asked about.",
                   {"job": job, "run_dir": run_dir}, []),

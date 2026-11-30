@@ -18,11 +18,12 @@ router = APIRouter()
 
 # -- workflows (visual pipeline builder + DAG engine) ----------------------
 @router.get("/api/workflows/catalog", dependencies=[Depends(auth)])
-def workflow_catalog() -> list[dict[str, Any]]:
+def workflow_catalog(project_id: str | None = None) -> list[dict[str, Any]]:
     """Program palette for the canvas: each entry's bindable input fields (input
-    ports) and the artifact kinds it produces (output ports)."""
+    ports) and the artifact kinds it produces (output ports); with ``project_id`` also
+    that project's custom programs."""
     out = []
-    for p in registry.list_programs():
+    for p in registry.list_programs(project_id):
         out.append({
             **p,
             "bindable": adapters.bindable_fields(p["name"]),

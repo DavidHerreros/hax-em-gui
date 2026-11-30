@@ -27,6 +27,7 @@ import { confirmCascade, downstreamNodes, nodeAsDependent } from "./cascadeModal
 import { pickProject } from "./pickProject.js";
 import { loadProgramGroups, isModed } from "../programGroups.js";
 import { layeredLayout } from "./wfLayout.js";
+import { defaultOutput, needsChoice, outputsOfKind, inputLabel } from "./customPorts.js";
 
 const LAST_WF_KEY = "hax_gui_last_workflow";   // reopen this workflow on next visit
 const ORIENT_KEY = "hax_gui_wf_orientation";   // the orientation last chosen by the user
@@ -89,7 +90,7 @@ const MINI_STATUS = { saved: "#a78bfa", pending: "#94a3b8", queued: "#f59e0b", r
 // program inherits the form parameters (mode aside).
 
 // Same grouping/order as the right-menu program launcher.
-const CATEGORY_ORDER = ["Preprocessing", "Networks", "Post-processing", "Metrics", "Viewers", "Other"];
+const CATEGORY_ORDER = ["Preprocessing", "Networks", "Post-processing", "Metrics", "Viewers", "Other", "Custom"];
 
 const STATUS_COLOR = {
   saved: "#a78bfa", pending: "var(--muted)", running: "var(--accent)",
@@ -605,10 +606,16 @@ export function WorkflowsView() {
   });
 
   // ── data load ──
+  // The palette: the hax programs plus the custom programs of the project on the canvas.
+  let catalogPid = null;
+  async function loadCatalog(pid) {
+    catalog = await api.workflowCatalog(pid);
+    byName = Object.fromEntries(catalog.map((p) => [p.name, p]));
+    catalogPid = pid || null;
+  }
   async function boot() {
     try {
-      catalog = await api.workflowCatalog();
-      byName = Object.fromEntries(catalog.map((p) => [p.name, p]));
+      await loadCatalog(getState().activeProjectId);
     } catch (err) { mount(palette, errorBox(err)); return; }
     renderPalette(); syncActions();
     loadLabels().catch(() => {});
@@ -676,9 +683,10 @@ export function WorkflowsView() {
     for (const cat of cats) {
       paletteInner.appendChild(h("div", { class: "wf-pal-cat" }, cat));
       for (const p of byCat[cat]) {
-        const producesTag = p.produces && p.produces.length ? "out: " + (p.produces.includes("latents") ? "latents" : p.produces[0]) : "";
+        const main = p.produces && (["latents", "particles", "volume"].find((k) => p.produces.includes(k)) || p.produces[0]);
+        const producesTag = main ? "out: " + main : "";
         const item = h("button", { class: "wf-pal-item", title: p.description || p.name, draggable: "true", onclick: () => addNode(p.name) },
-          h("span", { class: "mono" }, p.name),
+          h("span", { class: "mono" }, p.title || p.name),
           producesTag ? h("span", { class: "wf-pal-out muted small" }, producesTag) : null);
         item.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/plain", p.name); e.dataTransfer.effectAllowed = "copy"; });
         paletteInner.appendChild(item);
@@ -816,7 +824,8 @@ export function WorkflowsView() {
     const inSet = new Set(src.map((n) => n.id));
     for (const e of graph.edges.slice()) {
       if (inSet.has(e.from) && inSet.has(e.to)) {
-        graph.edges.push({ id: "e" + (edgeSeq++), from: idMap.get(e.from), to: idMap.get(e.to), field: e.field, kind: e.kind });
+        graph.edges.push({ id: "e" + (edgeSeq++), from: idMap.get(e.from), to: idMap.get(e.to), field: e.field, kind: e.kind,
+                           ...(e.output ? { output: e.output } : {}) });
       }
     }
     selectedSet.clear(); for (const id of made) selectedSet.add(id);
@@ -836,10 +845,24 @@ export function WorkflowsView() {
     } else {
       graph.edges = graph.edges.filter((e) => !(e.to === toId && e.field === field));  // one source per field
     }
-    graph.edges.push({ id: "e" + (edgeSeq++), from: fromId, to: toId, field, kind });
+    // a custom program with several outputs of this kind: the wire takes one by name (the first, until chosen)
+    const srcEntry = byName[nodeById(fromId)?.program];
+    const output = defaultOutput(srcEntry, kind);
+    const edge = { id: "e" + (edgeSeq++), from: fromId, to: toId, field, kind, ...(output ? { output } : {}) };
+    graph.edges.push(edge);
     inheritParams(fromId, toId, kind);
     inheritInputs(fromId, toId, field);
     dirty = true, touchHistory(); renderNodes(); renderInspector();
+    if (needsChoice(srcEntry, kind)) chooseOutput(edge);
+  }
+  // Which of the source's outputs a wire reads, chosen from a small menu at the input it feeds.
+  function chooseOutput(edge) {
+    const anchor = nodesLayer.querySelector(`.wf-port.in[data-node="${edge.to}"][data-field="${edge.field}"]`);
+    const outs = outputsOfKind(byName[nodeById(edge.from)?.program], edge.kind);
+    if (!anchor || outs.length < 2) return;
+    openContextMenu(anchor, outs.map((name) => ({
+      label: `${name}${name === edge.output ? " ✓" : ""}`,
+      onClick: () => { edge.output = name; dirty = true, touchHistory(); renderNodes(); renderInspector(); } })));
   }
   function removeEdge(id) { graph.edges = graph.edges.filter((e) => e.id !== id); dirty = true, touchHistory(); renderNodes(); renderInspector(); }
 
@@ -869,7 +892,8 @@ export function WorkflowsView() {
     for (const name of names) {
       if (name in dst.args || wiredInto(dst, name)) continue;
       const wired = graph.edges.filter((e) => e.to === fromId && e.field === name && e.kind === bindable[name]);
-      for (const e of wired) graph.edges.push({ id: "e" + (edgeSeq++), from: e.from, to: toId, field: name, kind: e.kind });
+      for (const e of wired) graph.edges.push({ id: "e" + (edgeSeq++), from: e.from, to: toId, field: name, kind: e.kind,
+                                                ...(e.output ? { output: e.output } : {}) });
       if (!wired.length && name in src.args) dst.args[name] = src.args[name];
     }
   }
@@ -1137,9 +1161,12 @@ export function WorkflowsView() {
     ins.forEach(([field, kind], i) => {
       const wiredAll = graph.edges.filter((e) => e.to === n.id && e.field === field);
       const multi = isMultiField(n.program, field);
-      const label = field + (multi && wiredAll.length ? ` ×${wiredAll.length}` : "");
+      const label = inputLabel(field, wiredAll, multi);
+      const pick = wiredAll.find((e) => needsChoice(byName[nodeById(e.from)?.program], e.kind));
       const row = h("div", { class: "wf-port-row" + (horiz() ? " in" : " v") },
-        h("span", { class: "wf-port-label", title: `${field} (${kind})${multi ? " — accepts multiple" : ""}` }, label));
+        h("span", { class: "wf-port-label", title: `${field} (${kind})${multi ? " — accepts multiple" : ""}`
+          + (pick ? " — click to choose which output it reads" : ""),
+          onclick: pick ? (e) => { e.stopPropagation(); chooseOutput(pick); } : null }, label));
       el.appendChild(row);
       el.appendChild(portEl("in" + (wiredAll.length ? " wired" : "") + (multi ? " multi" : ""), n.x, n.y, inPort(n, i, ins.length),
         { node: n.id, field, kind }));
@@ -1806,6 +1833,7 @@ export function WorkflowsView() {
   async function openProjectById(pid) {
     flash("Opening project…", "busy");
     const opened = await api.workflowFromProject(pid);
+    if (pid !== catalogPid) { await loadCatalog(pid).catch(() => {}); renderPalette(); }
     await refreshList();
     await openWorkflow(opened.id);
     // refreshList()'s "In this project" group reads the CURRENT wf, which was still the

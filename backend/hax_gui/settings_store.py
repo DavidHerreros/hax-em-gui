@@ -108,6 +108,24 @@ def max_jobs_per_gpu() -> int:
         return 1
 
 
+SCRIPTS_DEFAULTS = {"scripts_enabled": False, "scripts_network": False, "scripts_approval": "task",
+                    "scripts_allow_degraded": False}
+SCRIPTS_APPROVAL = ("task", "execution")
+
+
+def scripts() -> dict[str, Any]:
+    """Custom scripts: whether the assistant may create and run them, with network, how approval works, and
+    whether the user accepted this machine's missing sandbox protections. Changed only by the user (routes)."""
+    data = load()
+    out = {k: data.get(k, d) for k, d in SCRIPTS_DEFAULTS.items()}
+    for k in ("scripts_enabled", "scripts_network", "scripts_allow_degraded"):
+        out[k] = out[k] is True
+    out["scripts_network"] = out["scripts_network"] and out["scripts_enabled"]
+    if out["scripts_approval"] not in SCRIPTS_APPROVAL:
+        out["scripts_approval"] = "task"
+    return out
+
+
 def source_repos() -> dict[str, str]:
     """User-configured source-clone paths per package, for the branch panel to
     manage a dev checkout that the install itself doesn't point at (e.g. a PyPI

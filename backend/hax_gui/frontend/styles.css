@@ -1813,3 +1813,9 @@ body.chat-docked .app { margin-right: min(420px, calc(100vw - 24px)); }
 .asst-radios small { display: block; color: var(--faint); font-size: 12px; }
 .asst-sub { margin: 8px 0 0 25px; }
 .asst-link { background: none; border: none; padding: 0; margin-top: 6px; color: var(--brand-300); font-size: 12px; text-decoration: underline; }
+
+/* custom script approval card: the code, collapsed per revision */
+.chat-code { max-height: 320px; overflow: auto; margin: 6px 0 0; padding: 8px 10px; border-radius: 6px;
+  background: var(--surface); font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; }
+.badge-custom { display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 10px; font-size: 11px;
+  border: 1px dashed var(--warn); color: var(--warn); }

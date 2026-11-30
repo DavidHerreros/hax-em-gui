@@ -19,6 +19,8 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from . import custom_programs
+
 
 class AdapterError(Exception):
     """A job's output could not be turned into the requested input."""
@@ -227,9 +229,27 @@ _LATENT_PRODUCERS: list[dict[str, Any]] = [
     },
 ]
 
+# Masks and half maps. A mask is one map; the two half maps of a reconstruction travel over ONE wire as a
+# pair of paths ("pair" style: `produce` returns both, for an input taking two values, nargs=2), so wiring a
+# MoDART run into a program that takes half maps is one gesture. No hax program reads half maps yet.
+for _p in ("hetsiren", "zernike3deep", "reconsiren", "reconsiren_het_only", "modart",
+           "image_gray_scale_adjustment", "volume_gray_scale_adjustment"):
+    BINDABLE_FIELDS[_p]["mask"] = "mask"
+_ARTIFACT_PRODUCERS["mask"] = [
+    # reconstruct_volume --write_mask
+    {"style": "unique_glob", "programs": {"reconstruct_volume"}, "globs": ["consensus_mask.mrc"]},
+]
+_ARTIFACT_PRODUCERS["half_maps"] = [
+    # MoDART --reconstruct_halves; reconstruct_volume --write_half_maps
+    {"style": "pair", "programs": {"modart"}, "globs": ["modart_first_half.mrc", "modart_second_half.mrc"]},
+    {"style": "pair", "programs": {"reconstruct_volume"}, "globs": ["consensus_half1.mrc", "consensus_half2.mrc"]},
+]
+
 
 def bindable_fields(program: str) -> dict[str, str]:
     """{field_name: kind} for fields of `program` that accept a job as input."""
+    if custom_programs.is_custom(program):
+        return custom_programs.bindable(program)
     return BINDABLE_FIELDS.get(program, {})
 
 
@@ -240,6 +260,8 @@ def _pretty_kind(kind: str) -> str:
         return "a preprocessed particle set"
     if kind == "volume":
         return "a volume"
+    if kind in ("mask", "half_maps"):
+        return custom_programs.kind_label(kind)
     if kind.endswith("_model"):
         return "a saved network"
     return kind
@@ -276,6 +298,8 @@ def produces(program: str) -> list[str]:
     """The artifact kinds a program's output can feed into another program's input
     (its workflow output ports): e.g. a predict run -> ``latents``; a trained
     network -> its ``*_model`` kinds."""
+    if custom_programs.is_custom(program):
+        return custom_programs.produces(program)
     kinds: set[str] = set()
     for spec in _LATENT_PRODUCERS:
         if program in spec["programs"]:
@@ -306,6 +330,10 @@ def job_produces(program: str, args: dict[str, Any] | None = None) -> list[str]:
     # a truthy value in the run's args is exactly "the checkpoint has a motion field".
     if not args.get("transport_mass"):
         kinds = [k for k in kinds if k != "transport_motion_model"]
+    # Masks and half maps are written only when asked for.
+    asked = {("modart", "half_maps"): "reconstruct_halves", ("reconstruct_volume", "half_maps"): "write_half_maps",
+             ("reconstruct_volume", "mask"): "write_mask"}
+    kinds = [k for k in kinds if args.get(asked.get((program, k), "")) or (program, k) not in asked]
     mode = args.get("mode")
     if mode == "predict":
         return [k for k in kinds if not k.endswith("_model")]
@@ -321,6 +349,8 @@ def producers_for(program: str) -> dict[str, list[str]]:
 
 
 def _match_producer(kind: str, program: str) -> dict[str, Any] | None:
+    if custom_programs.is_custom(program):        # its validated outputs, referenced in place
+        return {"style": "custom", "programs": {program}} if kind in custom_programs.produces(program) else None
     for spec in _specs_for_kind(kind):
         if program in spec["programs"]:
             return spec
@@ -392,6 +422,9 @@ def _find_artifact(workdir: Path, spec: dict[str, Any], program: str) -> Path | 
     if spec["style"] == "unique_glob":
         hits = [hit for pattern in spec["globs"] for hit in sorted(workdir.glob(pattern)) if hit.is_file()]
         return hits[0] if len(hits) == 1 else None
+    if spec["style"] == "pair":                   # both halves, or nothing; the first stands for the pair
+        pair = [workdir / g for g in spec["globs"]]
+        return pair[0] if all(p.is_file() for p in pair) else None
     for pattern in spec["globs"]:
         hit = next(iter(sorted(workdir.glob(pattern))), None)
         if hit is not None and hit.is_file():
@@ -408,6 +441,9 @@ def source_file_for(kind: str, job: dict[str, Any]) -> Path | None:
     spec = _match_producer(kind, program)
     if spec is None:
         return None
+    if spec["style"] == "custom":
+        paths = custom_programs.output_paths(kind, job)
+        return Path(paths[0]) if paths else None
     return _find_artifact(Path(workdir), spec, program)
 
 
@@ -458,6 +494,11 @@ def compatible_sources(kind: str, jobs: list[dict[str, Any]]) -> list[dict[str, 
     """Finished jobs whose output can feed a `kind` input, newest first."""
     out = []
     for job in jobs:
+        if custom_programs.is_custom(job.get("program")):    # one entry per validated output of that kind
+            out += [{"id": job["id"], "program": job["program"], "name": f"{job.get('name') or job['program']} · {name}",
+                     "created_at": job.get("created_at"), "status": job.get("status"), "stale": bool(job.get("stale")),
+                     "output": name, "file": paths[0]} for name, paths in custom_programs.outputs_of_kind(kind, job)]
+            continue
         src = source_file_for(kind, job)
         if src is not None:
             out.append({
@@ -474,7 +515,8 @@ def compatible_sources(kind: str, jobs: list[dict[str, Any]]) -> list[dict[str, 
     return out
 
 
-def produce(kind: str, source_job: dict[str, Any], dest_dir: Path, field: str) -> str:
+def produce(kind: str, source_job: dict[str, Any], dest_dir: Path, field: str,
+            output: str | None = None) -> str | list[str]:
     """Materialise the `kind` artifact from `source_job` into `dest_dir`.
 
     Returns the path of the file the consuming program should read. Raises
@@ -504,6 +546,13 @@ def produce(kind: str, source_job: dict[str, Any], dest_dir: Path, field: str) -
     # sibling path, and volumes are large binaries not worth duplicating per job.
     if spec["style"] in ("path", "unique_glob"):
         return str(src)
+    if spec["style"] == "pair":
+        return [str(src.parent / g) for g in spec["globs"]]
+    if spec["style"] == "custom":            # `output`: which of its outputs of that kind (default: the first)
+        paths = custom_programs.output_paths(kind, source_job, output)
+        if not paths:
+            raise AdapterError(f"the selected run has no checked output {output or ''} of {_pretty_kind(kind)}")
+        return paths if kind == "half_maps" else paths[0]
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     out = dest_dir / f"{field}.npy"

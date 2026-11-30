@@ -25,6 +25,7 @@ import { loadCommands, customCommands, findCommand, expandCommand, onCommandsCha
          slashMenu, openCommandEditor } from "./assistantCommands.js";
 import { setFloating } from "./assistantFloat.js";
 import { onJobEvent } from "../events.js";
+import { cardState, CHOICES } from "./scriptCardState.js";
 
 const GREETING =
   "Hi! I can help you pick programs and parameters, explain options from the docs, "
@@ -519,6 +520,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
       bubble(m.role, m.content, m.shown);
       if (m.watch) findingCard(m);
       if (m.next && !m.next.used) nextStepCard(m);
+      if (m.script) scriptCard(m);
     }
     if (active.liveError && !active.streaming) {   // a turn that failed while the chat was not on screen
       log.appendChild(h("div", { class: "chat-msg assistant" }, h("div", { class: "chat-error muted" }, `⚠ ${active.liveError}`)));
@@ -726,11 +728,63 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
       } }, icon("play", 14), " Continue"))));
   }
 
+  // ── a custom script the model proposed: the user approves, saves, rejects or stops it ──
+  // The card is the server's task (re-read on every render, so it survives chat switches and reloads).
+  function scriptCard(m) {
+    const chat = active, slot = h("div", { class: "chat-action-body" }, h("span", { class: "muted" }, "Loading…"));
+    log.appendChild(h("div", { class: "chat-msg assistant" }, h("div", { class: "chat-action" },
+      cardHead("terminal", "proposal", "Custom script", "A script from the assistant"), slot)));
+    const fill = (task) => {
+      const c = cardState(task);
+      if (!c) { slot.replaceChildren(h("span", { class: "muted" }, "Nothing to show.")); return; }
+      const row = (label, ...v) => h("div", { class: "chat-action-row" }, h("span", { class: "muted" }, label), ...v);
+      const decide = (choice) => h("button", { class: "btn small" + (choice === "approve_run" ? "" : " secondary"),
+        onclick: async (e) => {
+          e.currentTarget.disabled = true;
+          try { fill(await api.scriptDecide(task.id, choice)); } catch (err) { toastError(err, "Not done."); }
+          refreshPosted(chat.id);
+        } }, CHOICES[choice]);
+      clear(slot);
+      append(slot, [
+        h("div", null, h("strong", null, `${c.title}`), h("span", { class: "muted" }, ` · ${c.kind} · revision ${c.revision} · ${c.label}`)),
+        h("div", { class: "chat-wf-why" }, c.method),
+        row("Inputs", ...c.inputs.map((i) => h("div", null, h("code", { class: "md-code" }, i.name), ` ${i.kind}: ${i.value}`))),
+        c.params.length ? row("Params", c.params.map((p) => `${p.name}=${p.value}`).join(", ")) : null,
+        row("Outputs", ...c.outputs.map((o) => h("div", null, h("code", { class: "md-code" }, o.name), ` ${o.kind} → ${o.path}`))),
+        row("May read", ...c.reads.map((r) => h("div", null, h("code", { class: "md-code" }, r)))),
+        row("Writes only", c.writes),
+        row("Network", c.network ? "yes" : "no"),
+        row("Limits", `${c.limits.timeout_s} s, ${c.limits.memory_mb} MB memory, ${c.limits.max_output_mb} MB output`),
+        ...c.missing.map((x) => h("div", { class: "chat-action-warn" }, `⚠ Not protected here: ${x}`)),
+        ...c.notes.map((x) => h("div", { class: "chat-action-warn" }, x)),
+        c.message ? h("div", { class: "chat-wf-why" }, c.message) : null,
+        c.coveredLeft ? h("div", { class: "muted" }, `A revision after a failed run can run without asking you, ${c.coveredLeft} more time(s), while it keeps these inputs, outputs, needs and network.`) : null,
+        ...c.versions.map((v) => h("details", { open: v.open || null }, h("summary", { class: "muted" },
+          `Code, revision ${v.n}` + (v.version ? ` (stored as version ${v.version})` : "") + ` — ${v.state}`),
+          h("pre", { class: "chat-code" }, v.code))),
+        h("div", { class: "chat-action-actions" }, ...c.buttons.map(decide), c.canStop ? decide("stop") : null,
+          h("span", { class: "muted chat-action-note" }, "custom · unverified method"))]);
+    };
+    api.scriptTask(m.script.task_id).then(fill)
+      .catch((e) => slot.replaceChildren(h("span", { class: "chat-action-warn" }, "Could not load it: " + errText(e))));
+  }
+
   // ── client-side commands (never sent to the model) ────────────────────
   function notice(text) {
     log.appendChild(h("div", { class: "chat-msg assistant" },
       h("div", { class: "chat-step" }, h("span", { class: "chat-step-dot" }), h("span", null, text))));
     log.scrollTop = log.scrollHeight;
+  }
+  // `/scripts` shows the scripts settings; `/scripts task|execution` changes only the approval mode.
+  async function scriptsCommand(arg) {
+    try {
+      const want = (arg || "").trim().replace(/^approval\s+/, "");
+      if (want && !["task", "execution"].includes(want)) { notice("scripts: /scripts task | execution"); return; }
+      const s = want ? await api.putScripts({ approval: want }) : await api.scriptsStatus();
+      notice(`scripts: ${s.scripts_enabled ? "on" : "off"}; network ${s.scripts_network ? "on" : "off"}; approval per `
+        + `${s.scripts_approval}` + (s.scripts_enabled ? "" : " — switch them on in Settings → Assistant")
+        + (want ? "" : "  (change the approval with /scripts task | execution)"));
+    } catch (e) { notice(`scripts: ${errText(e)}`); }
   }
   async function autonomyCommand(level) {
     try {
@@ -1124,6 +1178,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   // True when `name` was a command and has been handled: the model never sees the line.
   function runCommand(name, arg) {
     if (name === "autonomy") autonomyCommand(arg);
+    else if (name === "scripts") scriptsCommand(arg);
     else if (name === "attach") openRunPicker();
     else if (name === "report") { if (active.attachedRun) downloadReport(); else notice("report: attach a run first (/attach)"); }
     else if (name === "float") { setFloating(!compact); if (compact) navigate("/assistant"); }

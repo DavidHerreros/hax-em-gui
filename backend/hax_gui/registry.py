@@ -16,7 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from . import adapters, groups
+from . import adapters, custom_programs, groups
 from .config import settings
 
 # Human-facing category per hax subpackage, plus display order. Matched in order,
@@ -30,7 +30,8 @@ _CATEGORY_BY_PREFIX = [
 ]
 # Preprocessing leads: it is the first thing you run on a project.
 # Keep in sync with CATEGORY_ORDER in frontend/js/views/{launcher,workflows}.js.
-_CATEGORY_ORDER = ["Preprocessing", "Networks", "Post-processing", "Metrics", "Viewers", "Other"]
+_CATEGORY_ORDER = ["Preprocessing", "Networks", "Post-processing", "Metrics", "Viewers", "Other",
+                   custom_programs.CATEGORY]
 
 
 def _category(module_path: str) -> str:
@@ -157,7 +158,7 @@ def _load() -> dict[str, Any]:
 def refresh() -> None:
     """Drop the in-memory cache (e.g. after regenerating schemas)."""
     _load.cache_clear()
-    get_schema.cache_clear()
+    _hax_schema.cache_clear()
 
 
 def all_programs() -> dict[str, Any]:
@@ -187,8 +188,16 @@ _EXTRA_FIELDS: dict[str, list[dict[str, Any]]] = {
 }
 
 
-@lru_cache(maxsize=None)
 def get_schema(name: str) -> dict[str, Any] | None:
+    """A program's form schema: a hax program's (below), or a project's custom program's, made from its
+    declaration (custom_programs)."""
+    if custom_programs.is_custom(name):
+        return custom_programs.schema(name)
+    return _hax_schema(name)
+
+
+@lru_cache(maxsize=None)
+def _hax_schema(name: str) -> dict[str, Any] | None:
     """Cached form-schema, augmented with GUI-only field defaults, extra
     (non-introspectable) fields, and the ``group``/``advanced`` annotations the
     form groups by. Returned read-only; callers must not mutate it.
@@ -235,8 +244,9 @@ def _has_train_predict_mode(schema: dict[str, Any]) -> bool:
 _NOT_A_JOB = frozenset({"display_metrics", "update"})
 
 
-def list_programs() -> list[dict[str, Any]]:
-    """Lightweight catalog entries (no fields), sorted by category then name.
+def list_programs(project_id: str | None = None) -> list[dict[str, Any]]:
+    """Lightweight catalog entries (no fields), sorted by category then name; with ``project_id`` the
+    project's custom programs follow, in their own category.
 
     Programs in :data:`_NOT_A_JOB` are omitted — this list feeds the launcher and the
     workflow palette, which offer to *run* what they show.
@@ -261,7 +271,7 @@ def list_programs() -> list[dict[str, Any]]:
             }
         )
     out.sort(key=lambda p: (_CATEGORY_ORDER.index(p["category"]) if p["category"] in _CATEGORY_ORDER else 99, p["name"]))
-    return out
+    return out + custom_programs.catalog(project_id)
 
 
 def errors() -> dict[str, str]:

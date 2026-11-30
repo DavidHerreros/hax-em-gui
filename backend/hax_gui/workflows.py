@@ -389,7 +389,8 @@ class WorkflowManager:
                 for one in (b if isinstance(b, list) else [b]):   # multi-valued inputs -> many edges
                     if one.get("job_id") in id_map:
                         edges.append({"id": f"e{eseq}", "from": id_map[one["job_id"]], "to": nid,
-                                      "field": field, "kind": one.get("kind")})
+                                      "field": field, "kind": one.get("kind"),
+                                      **({"output": one["output"]} if one.get("output") else {})})
                         eseq += 1
         return {"nodes": nodes, "edges": edges, "orientation": "horizontal"}, state
 
@@ -563,7 +564,8 @@ class WorkflowManager:
                 for one in (b if isinstance(b, list) else [b]):
                     src = node_for_job.get(one.get("job_id"))
                     if src:
-                        binding_edges.append({"from": src["id"], "to": nid, "field": field, "kind": one.get("kind")})
+                        binding_edges.append({"from": src["id"], "to": nid, "field": field, "kind": one.get("kind"),
+                                              **({"output": one["output"]} if one.get("output") else {})})
         linked_ids = {n["id"] for n in nodes if n.get("job_id")}
         user_edges = [e for e in stored.get("edges", [])
                       if e.get("from") in present and e.get("to") in present
@@ -574,7 +576,8 @@ class WorkflowManager:
             if key in seen:
                 continue
             seen.add(key); eseq += 1
-            edges.append({"id": f"e{eseq}", "from": e["from"], "to": e["to"], "field": e.get("field"), "kind": e.get("kind")})
+            edges.append({"id": f"e{eseq}", "from": e["from"], "to": e["to"], "field": e.get("field"), "kind": e.get("kind"),
+                          **({"output": e["output"]} if e.get("output") else {})})   # a custom program's named output
         graph = {"nodes": nodes, "edges": edges, "orientation": stored.get("orientation", "horizontal"),
                  "savedLayout": stored.get("savedLayout")}
         state = {}
@@ -1194,7 +1197,8 @@ class WorkflowManager:
                 args.pop(auto, None)
         bindings: dict[str, Any] = {}
         for e in deps:
-            one = {"job_id": state.get(e["from"], {}).get("job_id"), "kind": e["kind"]}
+            one = {"job_id": state.get(e["from"], {}).get("job_id"), "kind": e["kind"],
+                   **({"output": e["output"]} if e.get("output") else {})}   # a custom program's named output
             if adapters.is_multi_bindable(node["program"], e["field"]):
                 bindings.setdefault(e["field"], []).append(one)   # multi-valued input
             else:

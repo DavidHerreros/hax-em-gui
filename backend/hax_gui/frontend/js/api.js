@@ -67,7 +67,7 @@ export const api = {
       return res.status;
     } catch { return 0; }
   },
-  programs: () => req("/api/programs"),
+  programs: (projectId) => req(`/api/programs${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
   program: (name) => req(`/api/programs/${name}`),
   gpus: () => req("/api/gpus"),
   // Installed versions of the packages stamped into each job's provenance
@@ -158,7 +158,8 @@ export const api = {
       (tag ? `&tag=${encodeURIComponent(tag)}` : "")),
 
   // workflows (visual pipeline builder)
-  workflowCatalog: () => req("/api/workflows/catalog"),
+  workflowCatalog: (projectId) =>
+    req(`/api/workflows/catalog${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
   workflows: (projectId) => req(`/api/workflows${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
   workflow: (id) => req(`/api/workflows/${id}`),
   createWorkflow: (body) => req("/api/workflows", { method: "POST", body: JSON.stringify(body) }),
@@ -246,6 +247,13 @@ api.assistantStatus = () => req("/api/assistant/status");
 // Autonomy: may the assistant launch/stop/relaunch jobs (advisory | ask | auto).
 api.assistantAutonomy = () => req("/api/assistant/autonomy");
 api.assistantConfig = () => req("/api/assistant/config");
+// Custom scripts: the user's switches, the approval card's task and decisions, a custom job's output checks.
+api.scriptsStatus = () => req("/api/assistant/scripts");
+api.putScripts = (data) => req("/api/assistant/scripts", { method: "PUT", body: JSON.stringify(data) });
+api.scriptTask = (id) => req(`/api/assistant/scripts/tasks/${encodeURIComponent(id)}`);
+api.scriptDecide = (id, choice) =>
+  req(`/api/assistant/scripts/tasks/${encodeURIComponent(id)}/decide`, { method: "POST", body: JSON.stringify({ choice }) });
+api.customOutputs = (jobId) => req(`/api/jobs/${encodeURIComponent(jobId)}/custom-outputs`);
 api.putAssistantConfig = (data) => req("/api/assistant/config", { method: "PUT", body: JSON.stringify(data) });
 api.putAssistantKey = (base_url, key) =>
   req("/api/assistant/config/key", { method: "PUT", body: JSON.stringify({ base_url, key }) });

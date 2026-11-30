@@ -5,6 +5,7 @@ import { icon } from "../icons.js";
 import { api } from "../api.js";
 import { errorBox } from "./ui.js";
 import { openFilePicker } from "./filePicker.js";
+import { ScriptsBlock } from "./scriptsSettings.js";
 
 const FIELDS = ["backend", "base_url", "model", "embed_model", "embed_base_url", "docs"];
 const PROVIDERS = [["ollama", "Ollama"], ["openai", "OpenAI-compatible"]];
@@ -32,6 +33,7 @@ export function AssistantSettings() {
   let keyEdit = false, confirmRemove = false;
   let message = null, docsMsg = null;
   const keySlot = h("div");
+  const scripts = ScriptsBlock();          // kept across renders: it loads and saves on its own
 
   api.assistantConfig().then((c) => { take(c); render(); refresh(); }).catch(() => clear(root));
   return root;
@@ -57,7 +59,7 @@ export function AssistantSettings() {
         h("button", { class: "btn", onclick: save }, icon("check", 18), h("span", null, "Save")),
         h("button", { class: "btn secondary", onclick: refresh, disabled: loading }, icon("refresh", 15),
           h("span", null, loading ? "Listing…" : "Test connection"))),
-      message ? h("div", { style: { marginTop: "12px" } }, message) : null));
+      message ? h("div", { style: { marginTop: "12px" } }, message) : null, scripts));
     if (focusId) document.getElementById(focusId)?.focus({ preventScroll: true });
   }
 

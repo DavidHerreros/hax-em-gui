@@ -25,7 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from . import assistant as assistant_bridge
-from . import assistant_continue, assistant_monitor
+from . import assistant_continue, assistant_monitor, assistant_scripts
 from . import chats as chat_store
 from . import children
 from . import ollama as ollama_manager_mod
@@ -38,6 +38,7 @@ from .mrc_viewer import mrc_viewer_manager
 from .routes import (
     assistant as assistant_routes,
     assistant_commands as assistant_command_routes,
+    custom as custom_routes,
     jobs as job_routes,
     metrics as metrics_routes,
     projects as project_routes,
@@ -150,6 +151,7 @@ async def _on_startup(app: FastAPI) -> None:
     # Watching lives in memory: watch the jobs linked to a chat again, follow the assistant's workflows.
     app.state.monitor_restore = asyncio.create_task(assistant_monitor.restore())
     app.state.continue_restore = asyncio.create_task(assistant_continue.restore())   # chats waiting on a run
+    app.state.scripts_restore = asyncio.create_task(assistant_scripts.restore())     # script tasks' running jobs
     # TensorBoard/viewer children a crashed server left behind keep holding their
     # ports (and, for landscape viewers, GPU memory) — kill them now, off the loop.
     app.state.child_reap = asyncio.create_task(asyncio.to_thread(children.reap_orphans))
@@ -283,6 +285,7 @@ async def _poll_updates() -> None:
 app.include_router(system_routes.router)
 app.include_router(assistant_routes.router)
 app.include_router(assistant_command_routes.router)
+app.include_router(custom_routes.router)
 app.include_router(project_routes.router)
 app.include_router(job_routes.router)
 app.include_router(metrics_routes.router)

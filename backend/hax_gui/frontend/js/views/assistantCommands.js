@@ -8,6 +8,7 @@ import { confirmModal } from "./confirmModal.js";
 
 export const BUILTINS = [
   { name: "autonomy", description: "Advisory, ask first or auto", arg: true },
+  { name: "scripts", description: "Custom scripts: show, or set approval per task | execution", arg: true },
   { name: "attach", description: "Attach a run to the conversation" },
   { name: "report", description: "PDF report of the attached run" },
   { name: "float", description: "Keep the chat on top of the other tabs" },

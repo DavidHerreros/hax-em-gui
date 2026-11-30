@@ -784,7 +784,8 @@ class JobManager:
                     if source is None:
                         raise ValidationError({field: "a source job no longer exists"})
                     try:
-                        paths.append(adapters.produce(one.get("kind", ""), source, workdir, f"{field}_{i}"))
+                        paths.append(adapters.produce(one.get("kind", ""), source, workdir, f"{field}_{i}",
+                                                      one.get("output")))
                     except adapters.AdapterError as exc:
                         raise ValidationError({field: str(exc)})
                 values[field] = paths
@@ -793,7 +794,7 @@ class JobManager:
             if source is None:
                 raise ValidationError({field: "source job no longer exists"})
             try:
-                values[field] = adapters.produce(binding.get("kind", ""), source, workdir, field)
+                values[field] = adapters.produce(binding.get("kind", ""), source, workdir, field, binding.get("output"))
             except adapters.AdapterError as exc:
                 raise ValidationError({field: str(exc)})
         return values

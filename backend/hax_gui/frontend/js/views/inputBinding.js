@@ -13,6 +13,8 @@ export const JOB_DRAG_TYPE = "application/x-hax-job";
 // Human label for an artifact kind, used in picker copy.
 function prettyKind(kind) {
   if (kind === "latents") return "latents";
+  if (kind === "mask") return "a mask";
+  if (kind === "half_maps") return "half maps";
   if (kind && kind.endsWith("_model")) return "a saved network";
   return kind;
 }
@@ -51,7 +53,8 @@ export function bindingControl({ field, kind, producers, bindings, fieldEl, valu
         h("button", { class: "bind-chip-x", type: "button", title: "Unlink", onclick: () => setBinding(null) }, icon("x", 12))));
     } else {
       row.appendChild(h("button", { class: "bind-btn", type: "button",
-        onclick: () => openSourcePicker(kind, (src) => setBinding({ job_id: src.id, kind, label: src.name || src.program })) },
+        onclick: () => openSourcePicker(kind, (src) => setBinding({ job_id: src.id, kind, label: src.name || src.program,
+                                                                   ...(src.output ? { output: src.output } : {}) })) },
         icon("link", 13), h("span", null, "Use a job's output")));
       row.appendChild(h("span", { class: "bind-hint muted" }, "or drag a run here"));
     }

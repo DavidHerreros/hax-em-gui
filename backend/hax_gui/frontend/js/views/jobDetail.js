@@ -347,6 +347,19 @@ export function jobDetailPanel(id) {
     if (dur) row("Duration", dur);
     row("Device", gpuLabel(job.gpu) || "not set");
     if (job.produces && job.produces.length) row("Produces", h("span", { class: "jd-chips" }, ...job.produces.map((k) => h("span", { class: "jd-chip" }, k))));
+    if ((job.program || "").startsWith("custom.")) {
+      // a program the assistant wrote: its outputs are wirable only once they passed the checks
+      const checks = h("span", { class: "muted small" }, "…");
+      row("Custom program", h("span", { class: "badge-custom" }, "custom · unverified method"), " ", checks);
+      api.customOutputs(job.id).then((c) => {
+        const outs = Object.entries((c.results && c.results.outputs) || {});
+        clear(checks);
+        checks.append(...(outs.length ? outs.map(([name, r]) => h("div", { class: r.ok ? "" : "chat-action-warn" },
+          `${name}: ${r.ok ? "passed, can be wired" : "not wirable — " + r.problems.join("; ")}`
+          + (r.warnings && r.warnings.length ? ` (${r.warnings.join("; ")})` : "")))
+          : [c.results && c.results.state === "running" ? "running" : "no checked outputs"]));
+      }).catch(() => clear(checks));
+    }
     if (job.workdir) {
       renderDiskLine();
       row("Run folder", diskLine);
