@@ -290,6 +290,9 @@ async def relaunch(job: dict[str, Any], restart: str, changes: dict[str, Any]) -
 
 async def _relaunch(job: dict[str, Any], proposal: dict[str, Any], by: str, origin: str) -> dict[str, Any]:
     workdir = job["workdir"]
+    from . import custom_programs
+    if custom_programs.gpu_wanted(job["program"]):          # which GPU it gets is only ever the user's pick
+        raise ApplyError(409, "a custom program that may use a GPU is relaunched by the user, who picks the GPU")
     used, allowed = assistant_bridge.relaunch_budget(origin)
     if used >= allowed:
         raise ApplyError(409, f"relaunch budget used up ({used} of {allowed}); not relaunching")

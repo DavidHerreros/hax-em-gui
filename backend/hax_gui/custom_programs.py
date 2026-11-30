@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import sys
 import threading
@@ -167,8 +168,46 @@ def output_paths(kind: str, job: dict[str, Any], output: str | None = None) -> l
     return hits[0] if hits else None
 
 
-def launcher_prefix(name: str) -> list[str]:
-    """The argv before the program's own flags; CustomError says why it cannot run here."""
+def gpu_wanted(name: str) -> bool:
+    """The program declared a GPU and the user approved it with that request."""
+    prog = program(name)
+    return bool(prog and prog.decl["needs"]["gpu"] and prog.approval.get("gpu"))
+
+
+def job_gpu(name: str, gpu: Any) -> str | None:
+    """The GPU a job of this custom program carries: the one the user picked, for a program declared and
+    approved for a GPU; None (the CPU) for anything else, whatever was passed."""
+    if not gpu_wanted(name) or gpu in (None, "", "cpu"):
+        return None
+    if not re.fullmatch(r"\d+", str(gpu)):
+        raise CustomError(f"a custom program runs on one GPU, given by its index, not {gpu!r}")
+    return str(gpu)
+
+
+def gpu_options() -> list[dict[str, Any]]:
+    """The GPUs a user can give a script: index, name, free memory and the GUI jobs running or queued on it."""
+    from . import gpus
+    from .jobs import ACTIVE, manager
+    busy: dict[str, int] = {}
+    for j in manager.list(limit=1_000_000):
+        if j["status"] in ACTIVE | {"queued"} and j.get("gpu"):
+            busy[str(j["gpu"])] = busy.get(str(j["gpu"]), 0) + 1
+    out = []
+    for g in gpus.list_gpus():
+        free = None if g.get("memory_total_mb") is None else g["memory_total_mb"] - (g.get("memory_used_mb") or 0)
+        out.append({"index": str(g["index"]), "name": g.get("name") or "GPU", "free_mb": free,
+                    "jobs": busy.get(str(g["index"]), 0)})
+    return out
+
+
+def gpu_label(g: dict[str, Any]) -> str:
+    free = f"{g['free_mb'] / 1024:.1f} GB free" if g.get("free_mb") is not None else "free memory unknown"
+    return f"GPU {g['index']} · {g['name']} · {free} · {g['jobs']} GUI job(s) on it"
+
+
+def launcher_prefix(name: str, gpu: Any = None) -> list[str]:
+    """The argv before the program's own flags (``--gpu`` only for the GPU the user picked, see job_gpu);
+    CustomError says why it cannot run here."""
     prog = program(name)
     if prog is None:
         raise CustomError(f"unknown or unapproved custom program '{name}'")
@@ -179,11 +218,11 @@ def launcher_prefix(name: str) -> list[str]:
     if slurm.enabled():
         raise CustomError("custom programs run only on this machine, in its sandbox; this GUI runs its jobs "
                           "through Slurm")
-    if prog.decl["needs"]["gpu"]:
-        raise CustomError("this program needs a GPU, and GPU for scripts comes next: it cannot run yet")
+    chosen = job_gpu(name, gpu)
     return ([sys.executable, "-m", "hax_assistant.custom.run", str(prog.dir)]
             + (["--network_allowed"] if s["scripts_network"] else [])
-            + (["--allow_degraded"] if s["scripts_allow_degraded"] else []))
+            + (["--allow_degraded"] if s["scripts_allow_degraded"] else [])
+            + (["--gpu", chosen] if chosen is not None else []))
 
 
 def check_new_job(name: str, args: dict[str, Any]) -> None:
@@ -227,7 +266,15 @@ def sandbox_status() -> dict[str, Any]:
         return {"available": False, "reason": "the assistant package is not installed", "text": "", "missing": []}
     caps = sandbox.probe()
     policy = sandbox.Policy(read=[], write="/nonexistent")
-    return {"available": caps.available, "text": caps.describe(),
+    if not caps.gpu_devices:
+        gpu = "No GPU device was found here: scripts run on the CPU."
+    else:
+        shared = " (every GPU of this machine; only CUDA_VISIBLE_DEVICES keeps it on the one you pick)" \
+            if "/dev/dxg" in caps.gpu_devices else ""
+        gpu = (f"A script you give a GPU reaches {', '.join(caps.gpu_devices)}{shared}"
+               + (f" and the libraries in {', '.join(caps.gpu_libraries)}" if caps.gpu_libraries else "")
+               + "; its GPU memory cannot be limited. You choose whether it gets one, and which, for each run.")
+    return {"available": caps.available, "text": caps.describe(), "gpu": gpu,
             "reason": "" if caps.available else (caps.landlock_problem or "seccomp filters are not available"),
             "missing": sandbox.missing(policy, caps) if caps.available else []}
 
@@ -245,7 +292,10 @@ def scripts_note() -> str:
             "(propose_script) or one shell command (propose_command); the user approves it on a card, then it runs "
             "in a sandbox as a job of the project and becomes a program of it, wirable to other jobs. Approval: "
             f"{mode}. Network for scripts: {'allowed when a script declares it' if s['scripts_network'] else 'off'}. "
-            "No GPU for scripts yet. Never claim a script ran before its job has succeeded.")
+            "A GPU only when the CPU would be impractical: declare needs.gpu with needs.gpu_reason; the user is "
+            "asked whether it gets one and which (never pass a gpu yourself for a custom program), and may say no, "
+            "so it should work on the CPU too. Never claim a GPU was granted, or that a script ran, before its job "
+            "says so.")
 
 
 # ── data a program was approved to read ──────────────────────────────────────
@@ -291,19 +341,39 @@ def needs_click(name: str, args: dict[str, Any], project_dir) -> dict[str, Any] 
         return None
     s = settings_store.scripts()
     network = bool(s["scripts_network"] and prog.approval.get("network") and prog.decl["needs"]["network"])
+    gpu = gpu_wanted(name)                      # which GPU, if any, is always the user's choice
     project = os.path.realpath(project_dir) + os.sep
     approved = approved_inputs(prog)
     outside = [p for p in _values(prog, args)
                if not os.path.realpath(p).startswith(project) and os.path.realpath(p) not in approved]
-    if not network and not outside:
+    if not network and not outside and not gpu:
         return None
     try:
         reads = _pkg().read_paths(project_dir, prog.decl, args)
     except (ValueError, OSError):
         reads = [str(project_dir), *_values(prog, args)]
-    return {"network": network, "outside": outside, "reads": reads}
+    return {"network": network, "outside": outside, "reads": reads, "gpu": gpu,
+            "gpu_reason": prog.decl["needs"].get("gpu_reason", "")}
 
 
 def click_text(check: dict[str, Any]) -> str:
-    return ("\nThis custom program asks you every time it reads data you have not approved for it, or uses the "
-            f"network.\nIt will read: {', '.join(check['reads'])}\nnetwork: {'on' if check['network'] else 'off'}")
+    return ("\nThis custom program asks you every time it reads data you have not approved for it, uses the "
+            f"network or may use a GPU.\nIt will read: {', '.join(check['reads'])}\nnetwork: "
+            f"{'on' if check['network'] else 'off'}"
+            + (f"\nIt asks for a GPU: {check['gpu_reason']} Choose which GPU, or none (it runs on the CPU); its GPU "
+               "memory cannot be limited." if check.get("gpu") else ""))
+
+
+NO_GPU = "No GPU (run on the CPU)"
+
+
+def ask_gpu(interaction, title: str, check: dict[str, Any]) -> str | None:
+    """The user's answer to "which GPU may it use?": an index, None for the CPU; Cancelled when they decline.
+    There is no default: with one GPU the choice is still that GPU or the CPU."""
+    from hax_assistant.interaction import Cancelled, Question
+    opts = {gpu_label(g): g["index"] for g in gpu_options()}
+    answer = interaction.ask(Question("custom_gpu", f"{title}{click_text(check)}\nWhich GPU may it use?",
+                                      kind="choice", choices=[*opts, NO_GPU, "Cancel"]))
+    if answer == "Cancel":
+        raise Cancelled()
+    return opts.get(answer)

@@ -25,7 +25,7 @@ import { loadCommands, customCommands, findCommand, expandCommand, onCommandsCha
          slashMenu, openCommandEditor } from "./assistantCommands.js";
 import { setFloating } from "./assistantFloat.js";
 import { onJobEvent } from "../events.js";
-import { cardState, CHOICES } from "./scriptCardState.js";
+import { cardState, CHOICES, gpuChoice } from "./scriptCardState.js";
 
 const GREETING =
   "Hi! I can help you pick programs and parameters, explain options from the docs, "
@@ -734,16 +734,28 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     const chat = active, slot = h("div", { class: "chat-action-body" }, h("span", { class: "muted" }, "Loading…"));
     log.appendChild(h("div", { class: "chat-msg assistant" }, h("div", { class: "chat-action" },
       cardHead("terminal", "proposal", "Custom script", "A script from the assistant"), slot)));
+    let picked = null;                      // the GPU answer, only ever the user's click
     const fill = (task) => {
       const c = cardState(task);
       if (!c) { slot.replaceChildren(h("span", { class: "muted" }, "Nothing to show.")); return; }
+      const g = gpuChoice(task, picked);
       const row = (label, ...v) => h("div", { class: "chat-action-row" }, h("span", { class: "muted" }, label), ...v);
       const decide = (choice) => h("button", { class: "btn small" + (choice === "approve_run" ? "" : " secondary"),
+        disabled: choice === "approve_run" && g && !g.canApprove ? true : null,
+        title: choice === "approve_run" && g && !g.canApprove ? "Choose a GPU, or no GPU, first" : null,
         onclick: async (e) => {
           e.currentTarget.disabled = true;
-          try { fill(await api.scriptDecide(task.id, choice)); } catch (err) { toastError(err, "Not done."); }
+          try { fill(await api.scriptDecide(task.id, choice, choice === "approve_run" && g ? g.chosen : null)); }
+          catch (err) { toastError(err, "Not done."); }
           refreshPosted(chat.id);
         } }, CHOICES[choice]);
+      const gpuRows = c.gpu ? [row("GPU", h("div", null, `It asks for one: ${c.gpu.reason}`,
+          c.gpu.ranOn ? h("div", null, `Runs on ${c.gpu.ranOn}.`) : null,
+          h("div", { class: "muted" }, "A GPU's memory cannot be limited: the script can use all of it."))),
+        g ? h("div", { class: "chat-wf-choices" }, g.noneDetected ? h("div", { class: "muted" }, "No GPU was detected here: it can only run on the CPU.") : null,
+          ...g.options.map((o) => h("label", { class: "row", style: { gap: "6px" } },
+            h("input", { type: "radio", name: `gpu-${task.id}`, checked: g.chosen === o.value || null,
+              onchange: () => { picked = o.value; fill(task); } }), h("span", null, o.label)))) : null] : [];
       clear(slot);
       append(slot, [
         h("div", null, h("strong", null, `${c.title}`), h("span", { class: "muted" }, ` · ${c.kind} · revision ${c.revision} · ${c.label}`)),
@@ -753,7 +765,8 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         row("Outputs", ...c.outputs.map((o) => h("div", null, h("code", { class: "md-code" }, o.name), ` ${o.kind} → ${o.path}`))),
         row("May read", ...c.reads.map((r) => h("div", null, h("code", { class: "md-code" }, r)))),
         row("Writes only", c.writes),
-        row("Network", c.network ? "yes" : "no"),
+        row("Network", c.network ? `yes — ${c.networkReason}` : "no"),
+        ...gpuRows,
         row("Limits", `${c.limits.timeout_s} s, ${c.limits.memory_mb} MB memory, ${c.limits.max_output_mb} MB output`),
         ...c.missing.map((x) => h("div", { class: "chat-action-warn" }, `⚠ Not protected here: ${x}`)),
         ...c.notes.map((x) => h("div", { class: "chat-action-warn" }, x)),

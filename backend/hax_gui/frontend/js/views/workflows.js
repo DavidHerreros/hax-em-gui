@@ -702,7 +702,8 @@ export function WorkflowsView() {
     const x = pos ? pos.x : 60 + (graph.nodes.length % 4) * 60 + canvas.scrollLeft;
     const y = pos ? pos.y : 60 + (graph.nodes.length % 6) * 40 + canvas.scrollTop;
     const id = "n" + (nodeSeq++);
-    const node = { id, program, args: {}, gpu: "0", name: "", labels: [], x, y };
+    // a custom program starts on the CPU: its GPU is only ever one the user sets in the inspector
+    const node = { id, program, args: {}, gpu: byName[program]?.custom ? "" : "0", name: "", labels: [], x, y };
     graph.nodes.push(node);
     selectOnly(id); dirty = true, touchHistory();
     renderNodes(); renderInspector();
@@ -813,7 +814,7 @@ export function WorkflowsView() {
       graph.nodes.push({
         id, program: n.program,
         args: JSON.parse(JSON.stringify(n.args || {})),   // deep copy so edits don't bleed back
-        gpu: n.gpu || "0",
+        gpu: byName[n.program]?.custom ? (n.gpu || "") : (n.gpu || "0"),
         name,
         labels: [...(n.labels || [])],
         x: (n.x || 0) + 40, y: (n.y || 0) + 40,

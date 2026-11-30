@@ -406,6 +406,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         if review:
             return {"status": "not_executed", "reason": "a review of a finding launches nothing"}
         args, gpu = dict(args or {}), (None if gpu in (None, "") else str(gpu))
+        if custom_programs.is_custom(program):
+            gpu = None                          # never the model's choice: the user picks it below, if at all
         pid = job_project({"project": project, "args": args})
         origin = str(projects.dir_for(pid))
         try:
@@ -417,6 +419,11 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
             return {"status": "not_executed", "reason": "autonomy is advisory, so the assistant runs nothing: "
                                                         "launch it yourself (or switch with /autonomy ask)"}
         check = custom_click(program, args, pid)       # it needed the user's click, and got it
+        if check and check["gpu"]:
+            try:
+                gpu = custom_programs.ask_gpu(interaction, f"Launch {program} in your project?", check)
+            except Cancelled:
+                return {"status": "declined_by_user"}
         try:
             manager.precheck(program, args, gpu)
             job = on_loop(manager.create(program, args, gpu, pid, name=name or program, launch=True))
@@ -542,8 +549,21 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
             return {"status": "not_created", "errors": errors}
         auto = assistant_bridge.decide_launch() == "proceed"
         clicked = workflow_clicks({"steps": steps, "project": project})
+        chosen_gpu = None
+        if any(c["gpu"] for _, _, c in clicked):      # one GPU question, which also covers the other steps' reads
+            both = {"reads": sorted({r for _, _, c in clicked for r in c["reads"]}),
+                    "network": any(c["network"] for _, _, c in clicked), "gpu": True,
+                    "gpu_reason": " ".join(c["gpu_reason"] for _, _, c in clicked if c["gpu"])}
+            try:
+                chosen_gpu = custom_programs.ask_gpu(interaction, f"Start the workflow “{name}”?", both)
+            except Cancelled:
+                return {"status": "declined_by_user"}
+        graph = json.loads(json.dumps(out["graph"]))
+        for node in graph["nodes"]:                  # custom steps: the GPU the user picked, never the model's
+            if custom_programs.is_custom(node["program"]):
+                node["gpu"] = (chosen_gpu or "") if custom_programs.gpu_wanted(node["program"]) else ""
         try:
-            made = on_loop(assistant_workflows.create_custom(out["graph"], out["steps"], graph_project(project), name,
+            made = on_loop(assistant_workflows.create_custom(graph, out["steps"], graph_project(project), name,
                                                              auto=auto, chat_id=chat_id))
         except assistant_workflows.CreateError as exc:
             return {"status": "not_created", "reason": exc.detail}
@@ -663,6 +683,9 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         wait = awaiting({"tool": "relaunch_run", "restart": restart, "changes": dict(changes or {})})
         if wait:
             return wait
+        if custom_programs.gpu_wanted(found[0]["program"]):
+            return {"status": "not_relaunched", "reason": "a custom program that may use a GPU runs again only when "
+                                                         "the user launches it and picks the GPU (its job page)"}
         check = relaunch_click(found[0], {"changes": changes})
         try:
             done = on_loop(watch.relaunch(found[0], restart, changes))
@@ -745,7 +768,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                   {"name": {"type": "string", "description": "workflow name"}, **graph_args, "then": then_arg},
                   ["name", "steps"]),
              launch_custom_workflow, side_effect="launch", describe=describe_custom,
-             owned=lambda a: not workflow_clicks(a)),       # a custom step reading unapproved data asks
+             # a custom step reading unapproved data asks; one that may use a GPU asks which, in the tool itself
+             owned=lambda a: not (clicks := workflow_clicks(a)) or any(c["gpu"] for _, _, c in clicks)),
         Tool(spec("select_states", "Pick representative states of a run's latent space (KMeans on the predicted "
                                    "latents, ordered along the landscape's path) and save them as an .npy beside "
                                    "the latents, for decode_states_from_latents --latents_file. job: the predict "
@@ -768,7 +792,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                    "name": {"type": "string", "description": "job name"},
                    "gpu": {"type": "string", "description": "GPU index"}, "then": then_arg}, ["program", "args"]),
              launch_job, side_effect="launch", describe=describe_job,
-             owned=lambda a: not job_click(a)),           # a custom program reading unapproved data asks
+             # a custom program reading unapproved data asks; one that may use a GPU asks which, in the tool itself
+             owned=lambda a: not (c := job_click(a)) or c["gpu"]),
         Tool(spec("stop_run", "Stop a job of the GUI (its run folder and checkpoint are kept). A project or "
                               "workflow means its running job; several are asked about.",
                   {"job": job, "run_dir": run_dir}, []),

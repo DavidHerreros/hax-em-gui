@@ -52,6 +52,7 @@ export function ScriptsBlock() {
               "per execution (every run asks)"))),
         s.scripts_allow_degraded ? h("div", { class: "asst-status warn" },
           "Switched on with protections missing on this machine (you accepted them).") : null) : null,
+      sb.gpu ? h("div", { class: "field-help", style: { marginTop: "8px" } }, `GPU: ${sb.gpu}`) : null,
       sb.available ? h("details", { style: { marginTop: "10px" } }, h("summary", { class: "muted" }, "What the sandbox enforces here"),
         h("pre", { class: "chat-code" }, sb.text || "")) : null,
       msg ? h("div", { class: "asst-status err" }, msg) : null]);

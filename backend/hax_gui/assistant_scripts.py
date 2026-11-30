@@ -113,11 +113,10 @@ def check(project_id: str, decl: dict, code: str, values: dict, params: dict) ->
     notes = []
     if decl["needs"]["network"] and not network:
         notes.append("it asks for the network, which is off in Settings: it would run without it")
-    if decl["needs"]["gpu"]:
-        notes.append("it needs a GPU: it can be saved, but GPU for scripts comes next, so it cannot run yet")
     return {"decl": decl, "code": code, "values": values, "params": chosen, "reads": reads,
             "writes": "the output folder of its own new job folder", "network": network, "limits": limits,
-            "missing": sandbox.missing(policy), "notes": notes,
+            "missing": sandbox.missing(policy), "notes": notes, "gpu_needed": decl["needs"]["gpu"],
+            "gpu_reason": decl["needs"]["gpu_reason"], "network_reason": decl["needs"]["network_reason"],
             "permissions": custom.permissions(decl, values, network)}
 
 
@@ -148,7 +147,9 @@ def _post(task: dict[str, Any]) -> None:
 def public(task: dict[str, Any]) -> dict[str, Any]:
     """The task as the card shows it; the user's settings now, for the buttons."""
     s = settings_store.scripts()
-    return {**task, "mode": s["scripts_approval"], "enabled": s["scripts_enabled"], "max_revisions": MAX_REVISIONS}
+    return {**task, "mode": s["scripts_approval"], "enabled": s["scripts_enabled"], "max_revisions": MAX_REVISIONS,
+            "gpus": [{**g, "label": custom_programs.gpu_label(g)} for g in custom_programs.gpu_options()]
+            if any(p.get("gpu_needed") for p in task["proposals"]) else []}
 
 
 async def propose(chat_id: str | None, project_id: str, decl: dict, code: str, values: dict, params: dict,
@@ -198,7 +199,7 @@ async def _start(task: dict[str, Any], prop: dict[str, Any], how: str, run: bool
     try:
         prog = custom.save_version(folder, prop["decl"], prop["code"],
                                    {"chat_id": task["chat_id"], "model": task.get("model"), "task_id": task["id"]})
-        prog = custom.approve(prog, how, network_allowed=prop["network"])
+        prog = custom.approve(prog, how, network_allowed=prop["network"], gpu_allowed=prop.get("gpu_needed", False))
     except (custom.DeclarationError, custom.StoreError, OSError) as e:
         task.update(status="failed", message=f"It could not be stored: {e}")
         _post(task)
@@ -210,21 +211,24 @@ async def _start(task: dict[str, Any], prop: dict[str, Any], how: str, run: bool
         _post(task)
         return
     try:
-        job = await manager.create(prog.name, {**prop["values"], **prop["params"]}, None, task["project_id"],
-                                   name=f"{prop['decl']['title']} (v{prog.version})")
+        job = await manager.create(prog.name, {**prop["values"], **prop["params"]}, task.get("gpu"),
+                                   task["project_id"], name=f"{prop['decl']['title']} (v{prog.version})")
     except ValidationError as e:
         task.update(status="failed", message=f"It was saved but could not start: {e}")
         _post(task)
         return
     prop["job_id"] = job["id"]
     custom_programs.remember_inputs(prog, prop["values"])           # these runs were approved on the card
-    task.update(status="running", message=f"Running as the job “{job.get('name')}” in {job.get('workdir')}.")
+    where = f"on GPU {job['gpu']}" if job.get("gpu") else "on the CPU"
+    task.update(status="running", message=f"Running {where} as the job “{job.get('name')}” in {job.get('workdir')}.")
     _post(task)
     _spawn(_wait(task["id"], job["id"]))
 
 
-async def decide(task_id: str, choice: str) -> dict[str, Any]:
-    """The user's click on the card: approve_run, save, reject or stop."""
+async def decide(task_id: str, choice: str, gpu: str | None = None) -> dict[str, Any]:
+    """The user's click on the card: approve_run, save, reject or stop. For a proposal that asks for a GPU,
+    approve_run needs ``gpu``: the index the user picked, or "cpu"; it is kept for the revisions the approval
+    covers."""
     task = get(task_id)
     if task is None:
         raise ScriptError("no such script task")
@@ -252,6 +256,13 @@ async def decide(task_id: str, choice: str) -> dict[str, Any]:
         raise ScriptError(f"unknown choice {choice!r}")
     if not settings_store.scripts()["scripts_enabled"]:
         raise ScriptError("scripts are switched off in Settings → Assistant")
+    if choice == "approve_run" and prop.get("gpu_needed"):
+        indexes = {g["index"] for g in custom_programs.gpu_options()}
+        if gpu not in indexes | {"cpu"}:
+            raise ScriptError("it asks for a GPU: choose which GPU it may use, or no GPU (it runs on the CPU)")
+        task["gpu"] = None if gpu == "cpu" else gpu
+    elif choice == "approve_run":
+        task["gpu"] = None
     task["approved_permissions"] = prop["permissions"]
     task["approved_mode"] = settings_store.scripts()["scripts_approval"]
     await _start(task, prop, how="approved by you in the chat" if choice == "approve_run" else "saved by you",
@@ -384,8 +395,8 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
         if j is None or not custom_programs.is_custom(j.get("program")):
             raise ValueError("not a job of a custom program (list_jobs shows the jobs)")
         pkg = custom_programs._pkg()
-        return {"job": j["id"], "status": j["status"], "outputs": (pkg.read_results(j["workdir"]) or {}).get("outputs"),
-                "log_tail": log_tail(j)}
+        return {"job": j["id"], "status": j["status"], "gpu": f"GPU {j['gpu']}" if j.get("gpu") else "none (CPU)",
+                "outputs": (pkg.read_results(j["workdir"]) or {}).get("outputs"), "log_tail": log_tail(j)}
 
     kinds = ", ".join(INPUT_TYPES)
     decl_schema = {"type": "object", "description": (

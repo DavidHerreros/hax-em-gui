@@ -3,7 +3,7 @@
 //   node backend/tests/check_script_card.mjs        (exits 1 on a failed check)
 // States, the buttons each offers, the revisions a per-task approval still covers, and that a chat's cards
 // come from its posted messages (so they survive switching chats and reloading).
-import { cardState, scriptTaskIds, kindLabel } from "../hax_gui/frontend/js/views/scriptCardState.js";
+import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU } from "../hax_gui/frontend/js/views/scriptCardState.js";
 import { outputsOfKind, defaultOutput, needsChoice, inputLabel } from "../hax_gui/frontend/js/views/customPorts.js";
 
 let failed = 0;
@@ -82,6 +82,31 @@ ok(defaultOutput(one, "particles") === "even" && !needsChoice(one, "particles"),
 ok(inputLabel("md", [{ from: "n2", output: "odd" }], false) === "md ← odd", "the input row says which output it reads");
 ok(inputLabel("md", [{ from: "n1" }], false) === "md", "a hax wire keeps the plain label");
 ok(inputLabel("input_space", [{ from: "a" }, { from: "b", output: "z" }], true) === "input_space ×2 ← z", "multi-valued inputs");
+
+// GPU: the user's choice only; nothing preselected while a GPU exists; approve waits for an answer
+const gp = (extra = {}) => prop(1, "awaiting", { gpu_needed: true, gpu_reason: "a large 3-D FFT", ...extra });
+const twoGpus = [{ index: "0", label: "GPU 0 · RTX" }, { index: "1", label: "GPU 1 · A100" }];
+let g = gpuChoice(task("awaiting", [gp()], { gpus: twoGpus }), null);
+ok(g && g.options.length === 3 && g.options[2].value === NO_GPU && g.chosen === null && !g.canApprove,
+  "two GPUs: three options, none chosen, approve waits");
+g = gpuChoice(task("awaiting", [gp()], { gpus: twoGpus }), "1");
+ok(g.chosen === "1" && g.canApprove, "the user's pick enables approve");
+g = gpuChoice(task("awaiting", [gp()], { gpus: [twoGpus[0]] }), null);
+ok(g.options.length === 2 && g.chosen === null && !g.canApprove, "one GPU: still that GPU or the CPU, chosen explicitly");
+g = gpuChoice(task("awaiting", [gp()], { gpus: [twoGpus[0]] }), "7");
+ok(g.chosen === null, "a value that is not an option is no choice");
+g = gpuChoice(task("awaiting", [gp()], { gpus: [] }), null);
+ok(g.noneDetected && g.options.length === 1 && g.chosen === NO_GPU && g.canApprove, "no GPU detected: only the CPU");
+ok(gpuChoice(task("awaiting", [prop(1, "awaiting")], { gpus: twoGpus }), null) === null, "a CPU script: no GPU question");
+c = cardState(task("running", [gp({ state: "approved" })], { gpu: "1" }));
+ok(c.gpu.reason === "a large 3-D FFT" && c.gpu.ranOn === "GPU 1", "after the decision the card says which GPU");
+c = cardState(task("failed", [gp({ state: "approved" }), gp({ state: "approved" })], { gpu: "1", approved_mode: "task" }));
+ok(c.gpu.ranOn === "GPU 1" && gpuChoice(task("failed", [gp({ state: "approved" })], { gpu: "1" }), "0") === null,
+  "a covered revision keeps the GPU and asks nothing");
+c = cardState(task("running", [gp({ state: "approved" })], { gpu: null }));
+ok(c.gpu.ranOn === "the CPU (no GPU)", "'no GPU' shows as the CPU");
+ok(cardState(task("awaiting", [prop(1, "awaiting", { network: true, network_reason: "fetches a map" })])).networkReason
+  === "fetches a map", "the network line carries the model's reason");
 
 console.log(failed ? `${failed} check(s) failed` : "all checks passed");
 process.exit(failed ? 1 : 0);

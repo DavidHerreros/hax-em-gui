@@ -123,8 +123,10 @@ export function buildLauncher() {
     const bindings = {};       // { field: { job_id, kind, label } } — inputs fed from a job
     let runName = "";          // optional custom name for this run
     let recreateSsd = false;   // wipe + rebuild the shared SSD scratch before running
-    // Default to the first GPU; "cpu" forces CUDA_VISIBLE_DEVICES="" (no GPU).
-    let gpu = gpus && gpus.length ? String(gpus[0].index) : "";
+    // Default to the first GPU; "cpu" forces CUDA_VISIBLE_DEVICES="" (no GPU). A custom program gets a GPU
+    // only when it asks for one, and then the CPU until the user picks a GPU.
+    const customGpu = schema.custom ? !!(schema.custom.needs && schema.custom.needs.gpu) : null;
+    let gpu = customGpu === false ? "" : customGpu ? "cpu" : (gpus && gpus.length ? String(gpus[0].index) : "");
 
     // The job this form edits in place (same id), so Save/Run reuse it instead of
     // creating duplicates: set when editing an existing job, and also after the
@@ -221,7 +223,7 @@ export function buildLauncher() {
     body.appendChild(form.el);
 
     // run bar (reflects active project)
-    const gpuSel = gpus && gpus.length
+    const gpuSel = gpus && gpus.length && customGpu !== false
       ? h("select", { class: "input", style: { width: "auto" }, onchange: (e) => (gpu = e.target.value) },
           h("option", { value: "cpu", selected: gpu === "cpu" }, "CPU"),
           ...gpus.map((g) => h("option", { value: String(g.index), selected: String(g.index) === gpu }, `GPU ${g.index}`)))

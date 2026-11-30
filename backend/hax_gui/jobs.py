@@ -41,7 +41,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import adapters, db, events, mdpaths, projects, registry, settings_store, slurm, usage
+from . import adapters, custom_programs, db, events, mdpaths, projects, registry, settings_store, slurm, usage
 from .command import ValidationError, build_command, strip_obsolete
 from .config import settings
 
@@ -427,6 +427,11 @@ class JobManager:
         project_dir = projects.dir_for(project_id)
         if project_dir is None:
             raise ProjectNotFound(project_id)
+        if custom_programs.is_custom(program):      # a GPU only if the user picked one for a program that may use it
+            try:
+                gpu = custom_programs.job_gpu(program, gpu)
+            except custom_programs.CustomError as exc:
+                raise ValidationError({"gpu": str(exc)})
 
         # One folder per job holds its outputs + log, named after the job itself:
         # `<program>_<job_id>`. The name is *stable*, so re-running lands back in the

@@ -27,6 +27,9 @@ from hax_assistant.custom import store  # noqa: E402
 from hax_assistant.sandbox import capabilities  # noqa: E402
 
 SANDBOX = sandbox.probe().available
+GPU_NEEDS = {"gpu": True, "gpu_reason": "a large 3-D FFT is too slow on the CPU"}
+FAKE_GPUS = [{"index": 0, "name": "Fake GPU A", "memory_used_mb": 1000, "memory_total_mb": 8000, "utilization_pct": 0},
+             {"index": 1, "name": "Fake GPU B", "memory_used_mb": 0, "memory_total_mb": 24000, "utilization_pct": 0}]
 needs_sandbox = pytest.mark.skipif(not SANDBOX, reason="the sandbox is not available on this machine")
 HAX_GUI = Path(__file__).resolve().parents[1] / "hax_gui"
 
@@ -129,9 +132,9 @@ def particles(tmp_path):
     return d / "particles.xmd"
 
 
-def approved(proj, d=None, code=SPLIT):
+def approved(proj, d=None, code=SPLIT, network=False, gpu=False):
     prog = store.save_version(proj["dir"], d or decl(), code, {"chat_id": "t"})
-    return store.approve(prog, "test", network_allowed=False)
+    return store.approve(prog, "test", network_allowed=network, gpu_allowed=gpu)
 
 
 # ── settings ─────────────────────────────────────────────────────────────────
@@ -203,9 +206,13 @@ def test_schema_form_and_command(proj, scripts_on, monkeypatch):
     with pytest.raises(ValidationError, match="Slurm"):
         build_command(prog.name, {"md": "/x", "output_path": "/job"})
     monkeypatch.setattr(slurm, "enabled", lambda: False)
-    gpu = approved(proj, decl("on_gpu", needs={"gpu": True}))
-    with pytest.raises(ValidationError, match="GPU for scripts comes next"):
-        build_command(gpu.name, {"md": "/x", "output_path": "/job"})
+    gpu = approved(proj, decl("on_gpu", needs=GPU_NEEDS), gpu=True)
+    assert "--gpu" not in build_command(gpu.name, {"md": "/x", "output_path": "/job"})      # no pick: the CPU
+    assert build_command(gpu.name, {"md": "/x", "output_path": "/job"}, gpu="0")[4:6] == ["--gpu", "0"]
+    assert "--gpu" not in build_command(prog.name, {"md": "/x", "halves": ["/a", "/b"], "output_path": "/job"},
+                                        gpu="0")                                           # it asked for none
+    with pytest.raises(ValidationError, match="one GPU"):
+        build_command(gpu.name, {"md": "/x", "output_path": "/job"}, gpu="0,1")
     settings_store.update({"scripts_enabled": False})
     with pytest.raises(ValidationError, match="switched off"):
         build_command(prog.name, {"md": "/x", "output_path": "/job"})
@@ -379,10 +386,10 @@ def test_refusals_disabled_save_gpu_and_slurm(client, run, proj, scripts_on, par
     t = run(assistant_scripts.decide(tid, "save"))
     assert t["status"] == "saved" and t["proposals"][0]["job_id"] is None
     assert store.load(proj["dir"] / "custom_programs" / "saved_only" / "v1").approved
-    gpu = run(assistant_scripts.propose(cid, proj["id"], decl("needs_gpu", needs={"gpu": True}), SPLIT,
+    gpu = run(assistant_scripts.propose(cid, proj["id"], decl("needs_gpu", needs=GPU_NEEDS), SPLIT,
                                         {"md": str(particles)}, {}))
-    t = run(assistant_scripts.decide(gpu["task_id"], "approve_run"))
-    assert t["status"] == "failed" and "GPU for scripts comes next" in t["message"]
+    with pytest.raises(assistant_scripts.ScriptError, match="choose which GPU"):
+        run(assistant_scripts.decide(gpu["task_id"], "approve_run"))                 # no GPU answer: refused
     from hax_gui import slurm
     monkeypatch.setattr(slurm, "enabled", lambda: True)
     s = run(assistant_scripts.propose(cid, proj["id"], decl("on_slurm"), SPLIT, {"md": str(particles)}, {}))
@@ -477,7 +484,8 @@ def test_chat_launches_ask_for_unapproved_data_at_every_level(client, run, proj,
 
 
 def test_network_always_asks_and_approval_on_the_card_counts(client, run, proj, scripts_on, particles, inside):
-    net = store.approve(store.save_version(proj["dir"], decl("with_net", needs={"network": True}), SPLIT, {}),
+    net = store.approve(store.save_version(proj["dir"], decl("with_net", needs={"network": True, "network_reason":
+                                                                                 "fetches a map"}), SPLIT, {}),
                         "test", network_allowed=True)
     assert custom_programs.needs_click(net.name, {"md": str(inside)}, proj["dir"]) is None     # network off in Settings
     settings_store.update({"scripts_network": True})
@@ -535,3 +543,198 @@ def test_the_model_hears_about_scripts_only_with_the_tools(monkeypatch, scripts_
     s.tier = "free"
     list(bridge.stream_events([{"role": "user", "content": "hi"}]))
     assert "Custom scripts are ON" in seen["host_notes"]
+
+
+# ── GPU: only ever the user's pick (phase 3) ─────────────────────────────────
+@pytest.fixture
+def fake_gpus(monkeypatch):
+    from hax_gui import gpus
+    monkeypatch.setattr(gpus, "list_gpus", lambda: [dict(g) for g in FAKE_GPUS])
+
+
+def _settled(run, tid, statuses):
+    async def wait():
+        for _ in range(450):
+            if assistant_scripts.get(tid)["status"] in statuses:
+                return
+            await asyncio.sleep(0.2)
+        raise AssertionError(assistant_scripts.get(tid)["status"])
+    run(wait())
+
+
+@needs_sandbox
+def test_the_card_needs_a_gpu_answer_and_revisions_keep_it(client, run, proj, scripts_on, particles, fake_gpus):
+    cid = _chat()
+    tid = run(assistant_scripts.propose(cid, proj["id"], decl("gpu_task", needs=GPU_NEEDS), "import sys\nsys.exit(5)\n",
+                                        {"md": str(particles)}, {}))["task_id"]
+    t = run(client.get(f"/api/assistant/scripts/tasks/{tid}")).json()
+    assert [g["index"] for g in t["gpus"]] == ["0", "1"] and "Fake GPU B" in t["gpus"][1]["label"]
+    assert t["proposals"][0]["gpu_reason"].startswith("a large 3-D FFT")
+    for bad in (None, "7", "0,1"):
+        r = run(client.post(f"/api/assistant/scripts/tasks/{tid}/decide", json={"choice": "approve_run", "gpu": bad}))
+        assert r.status_code == 409 and "choose which GPU" in r.json()["detail"]
+    t = run(client.post(f"/api/assistant/scripts/tasks/{tid}/decide", json={"choice": "approve_run", "gpu": "1"})).json()
+    job = wait_for_status(client, run, t["proposals"][0]["job_id"], {"failed"}, timeout=90)
+    assert job["gpu"] == "1" and job["command"][4:6] == ["--gpu", "1"] and t["gpu"] == "1"
+    _settled(run, tid, {"failed"})
+    again = run(assistant_scripts.propose(cid, proj["id"], decl("gpu_task", needs=GPU_NEEDS), SPLIT,
+                                          {"md": str(particles)}, {}, tid))
+    assert again["status"] == "running"                                         # covered: no click, same GPU
+    assert manager_get(again["job_id"])["gpu"] == "1"
+    wait_for_status(client, run, again["job_id"], {"succeeded"}, timeout=90)
+    # a revision that adds a GPU to a CPU script is not covered by the earlier approval
+    cpu = run(assistant_scripts.propose(cid, proj["id"], decl("cpu_first"), "import sys\nsys.exit(5)\n",
+                                        {"md": str(particles)}, {}))["task_id"]
+    run(assistant_scripts.decide(cpu, "approve_run"))
+    _settled(run, cpu, {"failed"})
+    added = run(assistant_scripts.propose(cid, proj["id"], decl("cpu_first", needs=GPU_NEEDS), SPLIT,
+                                          {"md": str(particles)}, {}, cpu))
+    assert added["status"] == "awaiting_approval"
+    t = run(assistant_scripts.decide(cpu, "approve_run", "cpu"))                # "No GPU": it runs on the CPU
+    job = manager_get(t["proposals"][-1]["job_id"])
+    assert job["gpu"] is None and "--gpu" not in job["command"]
+    wait_for_status(client, run, job["id"], {"succeeded"}, timeout=90)
+
+
+def manager_get(job_id):
+    from hax_gui.jobs import manager
+    return manager.get(job_id)
+
+
+@needs_sandbox
+def test_jobs_carry_a_gpu_only_when_picked_for_a_gpu_program(client, run, proj, scripts_on, particles, stub):
+    from conftest import GATE
+    cpu_prog = approved(proj, decl("plain_cpu"))
+    gpu_prog = approved(proj, decl("gpu_ok", needs=GPU_NEEDS), gpu=True)
+    not_approved = approved(proj, decl("gpu_unapproved", needs=GPU_NEEDS), gpu=False)
+    GATE.write_text("")                                     # a hax job holds GPU 0
+    try:
+        held = run(client.post(f"/api/projects/{proj['id']}/jobs", json={
+            "program": "reconstruct_volume", "args": {"md": str(particles), "sr": 2.0, "ctf_type": "None"},
+            "gpu": "0", "launch": True})).json()
+        wait_for_status(client, run, held["id"], {"running"})
+        post = lambda prog, gpu: run(client.post(f"/api/projects/{proj['id']}/jobs", json={   # noqa: E731
+            "program": prog.name, "args": {"md": str(particles)}, "gpu": gpu, "launch": True})).json()
+        plain = post(cpu_prog, "0")                         # the form's default GPU: dropped, it is a CPU program
+        assert plain["gpu"] is None and plain["status"] != "queued" and "--gpu" not in plain["command"]
+        ignored = post(not_approved, "0")
+        assert ignored["gpu"] is None and "--gpu" not in ignored["command"]
+        on_gpu = post(gpu_prog, "0")
+        assert on_gpu["gpu"] == "0" and on_gpu["status"] == "queued"          # waits for GPU 0 like a hax job
+        assert wait_for_status(client, run, plain["id"], {"succeeded", "failed"}, timeout=90)["status"] == "succeeded"
+    finally:
+        GATE.unlink(missing_ok=True)
+    for j in (held, on_gpu, ignored):
+        wait_for_status(client, run, j["id"], {"succeeded", "failed", "cancelled"}, timeout=90)
+
+
+def _gpu_tool_call(run, proj, name, args, answers, level="auto"):
+    from hax_assistant import autonomy
+    from hax_assistant.agent import AgentContext, ToolRegistry
+    from hax_assistant.interaction import ScriptedInteraction
+    from hax_gui import assistant_tools
+    autonomy.set_autonomy(level)
+    inter, cancel = ScriptedInteraction(answers), threading.Event()
+
+    async def go():
+        reg = ToolRegistry()
+        for t in assistant_tools.chat_tools(asyncio.get_running_loop(), inter, cancel, proj["id"]):
+            reg.register(t)
+        return await asyncio.to_thread(reg.call, name, args, AgentContext(interaction=inter, autonomy_level=level))
+    try:
+        return json.loads(run(go())), inter.asked
+    finally:
+        autonomy.set_autonomy("advisory")
+
+
+@needs_sandbox
+def test_a_chat_launch_asks_which_gpu_and_never_uses_the_models(client, run, proj, scripts_on, inside, fake_gpus):
+    from hax_gui.custom_programs import NO_GPU, gpu_label, gpu_options
+    gpu_prog = approved(proj, decl("chat_gpu", needs=GPU_NEEDS), gpu=True)
+    cpu_prog = approved(proj, decl("chat_cpu"))
+    out, asked = _gpu_tool_call(run, proj, "launch_job", {"program": cpu_prog.name, "args": {"md": str(inside)},
+                                                         "gpu": "0"}, {})
+    assert not asked and manager_get(out["job"]["id"])["gpu"] is None              # the model's gpu: ignored
+    out, asked = _gpu_tool_call(run, proj, "launch_job", {"program": gpu_prog.name, "args": {"md": str(inside)},
+                                                         "gpu": "0"}, {})
+    assert out == {"status": "declined_by_user"} and asked[0].key == "custom_gpu"   # at auto too: nobody, no run
+    assert asked[0].choices[-2:] == [NO_GPU, "Cancel"] and "a large 3-D FFT" in asked[0].text
+    assert "memory cannot be limited" in asked[0].text
+    label_b = gpu_label(gpu_options()[1])
+    out, asked = _gpu_tool_call(run, proj, "launch_job", {"program": gpu_prog.name, "args": {"md": str(inside)},
+                                                         "gpu": "0"}, {"custom_gpu": label_b})
+    assert manager_get(out["job"]["id"])["gpu"] == "1"                              # the user's pick, not the model's
+    out, _ = _gpu_tool_call(run, proj, "launch_job", {"program": gpu_prog.name, "args": {"md": str(inside)}},
+                            {"custom_gpu": NO_GPU})
+    assert manager_get(out["job"]["id"])["gpu"] is None
+    for j in run(client.get(f"/api/projects/{proj['id']}/jobs")).json():      # the labels count running jobs
+        wait_for_status(client, run, j["id"], {"succeeded", "failed", "cancelled"}, timeout=120)
+    label_b = gpu_label(gpu_options()[1])
+    steps = [{"id": "s1", "program": gpu_prog.name, "args": {"md": str(inside)}},
+             {"id": "s2", "program": cpu_prog.name, "args": {"md": str(inside)}}]
+    out, asked = _gpu_tool_call(run, proj, "launch_custom_workflow", {"name": "two", "steps": steps, "gpu": "0"},
+                                {"custom_gpu": label_b})
+    assert out["status"] == "started" and [q.key for q in asked] == ["custom_gpu"]
+    from hax_gui.workflows import manager as wf
+    nodes = {n["program"]: n["gpu"] for n in wf.get(out["workflow"]["id"])["graph"]["nodes"]}
+    assert nodes == {gpu_prog.name: "1", cpu_prog.name: ""}
+    for j in run(client.get(f"/api/projects/{proj['id']}/jobs")).json():
+        wait_for_status(client, run, j["id"], {"succeeded", "failed", "cancelled"}, timeout=120)
+
+
+def test_relaunch_of_a_gpu_program_is_the_users(run, proj, scripts_on):
+    from hax_gui import watch
+    gpu_prog = approved(proj, decl("relaunch_gpu", needs=GPU_NEEDS), gpu=True)
+    with pytest.raises(watch.ApplyError, match="picks the GPU"):
+        run(watch._relaunch({"id": "x", "workdir": str(proj["dir"]), "program": gpu_prog.name},
+                            {"restart": "scratch", "changes": {}}, "auto", str(proj["dir"])))
+
+
+def test_status_and_note_explain_the_gpu(client, run, scripts_on):
+    s = run(client.get("/api/assistant/scripts")).json()
+    assert s["sandbox"]["gpu"] and ("memory cannot be limited" in s["sandbox"]["gpu"] or "No GPU" in s["sandbox"]["gpu"])
+    note = custom_programs.scripts_note()
+    assert "needs.gpu_reason" in note and "never pass a gpu yourself" in note and "No GPU for scripts yet" not in note
+
+
+@needs_sandbox
+def test_the_network_switch_end_to_end(client, run, proj, scripts_on, particles):
+    """Approved with network: the switch on reaches a server on this machine (never the internet); off, not."""
+    import http.server
+
+    class Hello(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"hello")
+
+        def log_message(self, *a):
+            pass
+    server = http.server.HTTPServer(("127.0.0.1", 0), Hello)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    code = textwrap.dedent('''\
+        import argparse, os, urllib.request
+        p = argparse.ArgumentParser(); p.add_argument("--md"); p.add_argument("--port"); p.add_argument("--output_path")
+        a = p.parse_args()
+        try:
+            body = urllib.request.urlopen(f"http://127.0.0.1:{a.port}/", timeout=5).read().decode()
+        except Exception as e:
+            body = f"refused {type(e).__name__}"
+        open(os.path.join(a.output_path, "got.txt"), "w").write(body)
+        ''')
+    d = decl("net_fetch", params=[{"name": "port", "type": "integer", "default": server.server_port}],
+             needs={"network": True, "network_reason": "reads a page from a server on this machine"},
+             outputs=[{"name": "got", "type": None, "path": "got.txt"}])
+    prog = approved(proj, d, code, network=True)
+    try:
+        got = {}
+        for switch in (True, False):
+            settings_store.update({"scripts_network": switch})
+            job = run(client.post(f"/api/projects/{proj['id']}/jobs", json={
+                "program": prog.name, "args": {"md": str(particles)}, "launch": True})).json()
+            assert ("--network_allowed" in job["command"]) is switch
+            job = wait_for_status(client, run, job["id"], {"succeeded", "failed"}, timeout=90)
+            got[switch] = (Path(job["workdir"]) / "output" / "got.txt").read_text()
+        assert got[True] == "hello" and got[False].startswith("refused")
+    finally:
+        server.shutdown()

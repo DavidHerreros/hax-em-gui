@@ -31,7 +31,11 @@ export function cardState(task) {
     params: Object.entries(cur.params || {}).map(([k, v]) => ({ name: k, value: String(v) })),
     outputs: d.outputs.map((o) => ({ name: o.name, kind: kindLabel(o.type),
       path: Array.isArray(o.path) ? o.path.join(" + ") : o.path })),
-    reads: cur.reads || [], writes: cur.writes, network: !!cur.network, limits: cur.limits || {},
+    reads: cur.reads || [], writes: cur.writes, network: !!cur.network, networkReason: cur.network_reason || "",
+    limits: cur.limits || {},
+    // a GPU: the model's reason, and after the decision the one the user picked (kept for covered revisions)
+    gpu: cur.gpu_needed ? { reason: cur.gpu_reason || "", ranOn: task.status === "awaiting" ? null
+      : (task.gpu != null ? `GPU ${task.gpu}` : "the CPU (no GPU)") } : null,
     missing: cur.missing || [], notes: cur.notes || [],
     buttons: awaiting ? ["approve_run", "save", "reject"] : [],
     canStop: ["running", "failed"].includes(task.status),
@@ -40,6 +44,21 @@ export function cardState(task) {
     versions: props.map((p) => ({ n: p.n, state: p.state, version: p.version || null, job: p.job_id || null,
                                   code: p.code, open: p === cur && awaiting })),
   };
+}
+
+// The GPU question of a waiting proposal that asks for one: the detected GPUs and "No GPU". Nothing is
+// preselected while a GPU exists (with one GPU the choice is still that GPU or the CPU); with none, only the CPU.
+// "Approve and run" waits for an answer; "Save without running" does not need one.
+export const NO_GPU = "cpu";
+export function gpuChoice(task, picked) {
+  const props = (task && task.proposals) || [];
+  const cur = props[props.length - 1];
+  if (!cur || !cur.gpu_needed || task.status !== "awaiting" || cur.state !== "awaiting") return null;
+  const gpus = task.gpus || [];
+  const options = [...gpus.map((g) => ({ value: String(g.index), label: g.label || `GPU ${g.index}` })),
+                   { value: NO_GPU, label: "No GPU (run on the CPU)" }];
+  const chosen = options.some((o) => o.value === picked) ? picked : (gpus.length ? null : NO_GPU);
+  return { reason: cur.gpu_reason || "", options, chosen, noneDetected: !gpus.length, canApprove: chosen != null };
 }
 
 // The script tasks a chat's history shows cards for, in order (posted by the server, so they survive switches).

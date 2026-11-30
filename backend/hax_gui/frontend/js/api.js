@@ -251,8 +251,8 @@ api.assistantConfig = () => req("/api/assistant/config");
 api.scriptsStatus = () => req("/api/assistant/scripts");
 api.putScripts = (data) => req("/api/assistant/scripts", { method: "PUT", body: JSON.stringify(data) });
 api.scriptTask = (id) => req(`/api/assistant/scripts/tasks/${encodeURIComponent(id)}`);
-api.scriptDecide = (id, choice) =>
-  req(`/api/assistant/scripts/tasks/${encodeURIComponent(id)}/decide`, { method: "POST", body: JSON.stringify({ choice }) });
+api.scriptDecide = (id, choice, gpu = null) =>
+  req(`/api/assistant/scripts/tasks/${encodeURIComponent(id)}/decide`, { method: "POST", body: JSON.stringify({ choice, gpu }) });
 api.customOutputs = (jobId) => req(`/api/jobs/${encodeURIComponent(jobId)}/custom-outputs`);
 api.putAssistantConfig = (data) => req("/api/assistant/config", { method: "PUT", body: JSON.stringify(data) });
 api.putAssistantKey = (base_url, key) =>

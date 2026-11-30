@@ -74,13 +74,14 @@ def script_task(task_id: str) -> dict[str, Any]:
 
 class Decision(BaseModel):
     choice: str
+    gpu: str | None = None          # for a script that asks for a GPU: the index picked, or "cpu"
 
 
 @router.post("/api/assistant/scripts/tasks/{task_id}/decide", dependencies=[Depends(auth)])
 async def script_decide(task_id: str, body: Decision) -> dict[str, Any]:
     """The user's click on the approval card: approve_run, save, reject or stop."""
     try:
-        return await assistant_scripts.decide(task_id, body.choice)
+        return await assistant_scripts.decide(task_id, body.choice, body.gpu)
     except assistant_scripts.ScriptError as e:
         raise HTTPException(409, str(e)) from None
 
