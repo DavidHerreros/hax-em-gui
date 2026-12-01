@@ -128,7 +128,8 @@ def test_turn_project(ready, monkeypatch):
             {"id": "j2", "program": "hetsiren", "name": None, "project_id": b["id"], "workdir": None}]
     monkeypatch.setattr(manager, "list", lambda **k: jobs)
     t = assistant_tools.turn_project
-    assert t("refine the poses in spike_turn", b["id"]) == a["id"]              # named, no word "project"
+    assert t("refine the poses in spike_turn") == a["id"]                       # named, no word "project"
+    assert t("refine the poses in spike_turn", b["id"]) == b["id"]              # ...but the chat's own project stays
     assert t(f"do it on the {b['name']} project", a["id"]) == b["id"]
     assert t("refine these", b["id"], [jobs[0]]) == a["id"]                      # the attached run's project
     assert t("compare these", b["id"], jobs) == b["id"]                          # runs of two projects: the chat's
@@ -146,11 +147,11 @@ def test_a_turn_moved_to_another_project_says_so(ready, monkeypatch):
     a, _ = projects.create("moved_from"), projects.create("moved_to")
     monkeypatch.setattr(assistant_bridge, "stream_events", lambda *x, **k: iter(()))
     with TestClient(app).websocket_connect("ws://127.0.0.1/ws/assistant/chat") as ws:
-        ws.send_json({"messages": [{"role": "user", "content": "refine the poses in moved_to"}], "turn": 1,
+        ws.send_json({"messages": [{"role": "user", "content": "refine the poses in the project moved_to"}], "turn": 1,
                       "project_id": a["id"]})
         assert "moved_to" in ws.receive_json()["status"]
         assert ws.receive_json() == {"done": True, "turn": 1}
-        ws.send_json({"messages": [{"role": "user", "content": "refine the poses"}], "turn": 2,   # its own project
+        ws.send_json({"messages": [{"role": "user", "content": "the motion seen in moved_to"}], "turn": 2,  # no "project"
                       "project_id": a["id"]})
         assert ws.receive_json() == {"done": True, "turn": 2}
 

@@ -68,6 +68,8 @@ def turn_project(text: str, chat_project: str | None = None, attached: list[dict
     names, else the one its attached runs are in, else the chat's, else the one the page's job, a
     folder in the message or a job the message names is in. None when nothing says."""
     found, _ = named_projects(text)
+    if chat_project and not re.search(r"\bprojects?\b", text or "", re.I):
+        found = []          # a chat with its own project moves only when the message says "project"
     if len(found) == 1:
         return found[0]["id"]
     homes = {j.get("project_id") for j in attached if j.get("project_id")}
