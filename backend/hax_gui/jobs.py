@@ -293,6 +293,9 @@ class JobManager:
         # Launch details of admission-queued jobs (append/notice flags only; the
         # command itself lives in the row, so a restart can still dispatch them).
         self._queue_held: dict[str, dict[str, Any]] = {}
+        # Running jobs that hold no device right now (a CPU script task's job waiting for its next version):
+        # admission does not count them. In memory: their follower marks them again after a restart.
+        self._idle: set[str] = set()
 
     # -- lifecycle ---------------------------------------------------------
     def init(self) -> None:
@@ -1059,10 +1062,19 @@ class JobManager:
         device = job.get("gpu") or ""
         # Slurm-scheduled jobs don't occupy a local GPU, so they never fill a slot
         # (matters when switching backends while cluster jobs are still running).
-        row = self._exec(
-            "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('pending','running','cancelling') "
-            "AND COALESCE(gpu,'')=? AND slurm_id IS NULL AND id != ?", (device, job_id), fetch="one")
-        return int(row["n"]) < limit
+        rows = self._exec(
+            "SELECT id FROM jobs WHERE status IN ('pending','running','cancelling') "
+            "AND COALESCE(gpu,'')=? AND slurm_id IS NULL AND id != ?", (device, job_id), fetch="all")
+        return sum(1 for r in rows if r["id"] not in self._idle) < limit
+
+    def set_idle(self, job_id: str, idle: bool) -> None:
+        """Mark a running job as holding no device (or holding it again); a freed slot goes to the queue."""
+        if idle == (job_id in self._idle):
+            return
+        (self._idle.add if idle else self._idle.discard)(job_id)
+        if idle:
+            with contextlib.suppress(RuntimeError):   # no loop: nothing can be queued either
+                asyncio.get_running_loop().create_task(self._dispatch_queued())
 
     async def _dispatch_queued(self) -> None:
         """Launch queued jobs whose device now has a free slot (FIFO)."""

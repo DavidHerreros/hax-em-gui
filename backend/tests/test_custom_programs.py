@@ -164,7 +164,8 @@ def test_settings_need_the_sandbox_and_an_acknowledgement(client, run, scripts_o
 
 
 def test_no_tool_or_assistant_path_changes_the_scripts_settings_or_approves():
-    keys = re.compile(r"scripts_(enabled|network|approval|allow_degraded|data_folders|tidy_failed)")
+    keys = re.compile(r"scripts_(enabled|network|approval|allow_degraded|data_folders|tidy_failed|budget_minutes|"
+                      r"budget_turns)")
     for f in sorted(HAX_GUI.rglob("*.py")):
         rel = f.relative_to(HAX_GUI).as_posix()
         text = f.read_text()
@@ -185,7 +186,8 @@ def test_no_tool_or_assistant_path_changes_the_scripts_settings_or_approves():
     finally:
         settings_store.update({"scripts_enabled": False})
         loop.close()
-    assert names == {"propose_script", "propose_command", "list_custom_programs", "read_custom_job", "script_tasks"}
+    assert names == {"propose_script", "propose_command", "give_up_script", "list_custom_programs", "read_custom_job",
+                     "script_tasks"}
     off = {t.spec.name for t in assistant_scripts.tools(loop, cancel, None, None)}
     assert off == {"list_custom_programs", "read_custom_job", "script_tasks"}   # off: listing only, nothing proposes code
 
@@ -329,7 +331,27 @@ def _card(cid):
 
 
 @needs_sandbox
-def test_approval_per_task_covers_unchanged_revisions(client, run, proj, scripts_on, particles):
+def _attempt_failed(run, tid, n=1):
+    async def wait():
+        for _ in range(900):
+            a = assistant_scripts.get(tid).get("attempts") or []
+            if len(a) >= n and a[n - 1]["outcome"] == "failed":
+                return
+            await asyncio.sleep(0.1)
+        raise AssertionError(assistant_scripts.get(tid))
+    run(wait())
+
+
+@pytest.fixture
+def no_model(monkeypatch):
+    """The model's revision turns are left out: the test submits the versions itself."""
+    from hax_gui import assistant as bridge
+    monkeypatch.setattr(bridge, "tier", lambda: "free")
+    monkeypatch.setattr(assistant_scripts, "_queue_revision", lambda task: None)
+
+
+def test_one_approval_covers_every_version_in_its_envelope_in_one_job(client, run, proj, scripts_on, particles,
+                                                                      no_model):
     cid = _chat()
     failing = "import sys\nprint('bug')\nsys.exit(4)\n"
     out = run(assistant_scripts.propose(cid, proj["id"], decl("task_one"), failing, {"md": str(particles)}, {}))
@@ -338,52 +360,48 @@ def test_approval_per_task_covers_unchanged_revisions(client, run, proj, scripts
     assert len(_card(cid)) == 1 and _card(cid)[0]["script"]["status"] == "awaiting"
     tid = out["task_id"]
     run(assistant_scripts.decide(tid, "approve_run"))
-    job_id = assistant_scripts.get(tid)["proposals"][0]["job_id"]
-    wait_for_status(client, run, job_id, {"failed"}, timeout=90)
-
-    async def settled(status):
-        for _ in range(300):
-            if assistant_scripts.get(tid)["status"] == status:
-                return
-            await asyncio.sleep(0.1)
-        raise AssertionError(assistant_scripts.get(tid)["status"])
-    run(settled("failed"))
+    _attempt_failed(run, tid)
+    job_id = assistant_scripts.get(tid)["job_id"]
+    assert manager_get(job_id)["status"] == "running" and "--task_loop" in manager_get(job_id)["command"]
     again = run(assistant_scripts.propose(cid, proj["id"], decl("task_one"), SPLIT, {"md": str(particles)}, {}, tid))
-    assert again["status"] == "running" and again["revision"] == 2        # no new click
-    wait_for_status(client, run, again["job_id"], {"succeeded"}, timeout=90)
-    run(settled("succeeded"))
+    assert again["status"] == "running" and again["revision"] == 2 and again["attempt"] == 2        # no new click
+    wait_for_status(client, run, job_id, {"succeeded"}, timeout=90)
+    _settled(run, tid, {"succeeded"})
     task = assistant_scripts.get(tid)
-    assert task["auto_revisions"] == 1 and [p["version"] for p in task["proposals"]] == [1, 2]
+    assert [p["version"] for p in task["proposals"]] == [1, 2] and task["job_id"] == job_id
     assert len(_card(cid)) == 1                                              # one live card per task
     v1 = proj["dir"] / "custom_programs" / "task_one" / "v1"
     assert (v1 / "script.py").read_text() == failing and store.load(v1).approved   # v1 kept as it was
+    v2 = store.load(proj["dir"] / "custom_programs" / "task_one" / "v2")
+    assert v2.approval["click"] is False and v2.approval["envelope"] == task["envelope"]
 
 
 @needs_sandbox
-def test_changed_permissions_or_per_execution_need_a_click(client, run, proj, scripts_on, particles, tmp_path):
+def test_a_changed_envelope_or_per_version_approval_needs_a_click(client, run, proj, scripts_on, particles, tmp_path,
+                                                                    no_model):
     cid = _chat()
     failing = "import sys\nsys.exit(4)\n"
     tid = run(assistant_scripts.propose(cid, proj["id"], decl("task_two"), failing, {"md": str(particles)}, {}))["task_id"]
     run(assistant_scripts.decide(tid, "approve_run"))
-    wait_for_status(client, run, assistant_scripts.get(tid)["proposals"][0]["job_id"], {"failed"}, timeout=90)
-
-    async def failed():
-        for _ in range(300):
-            if assistant_scripts.get(tid)["status"] == "failed":
-                return
-            await asyncio.sleep(0.1)
-    run(failed())
+    _attempt_failed(run, tid)
     other = particles.parent / "other.xmd"                                  # another input, in registered data
     other.write_text(particles.read_text())
     moved = run(assistant_scripts.propose(cid, proj["id"], decl("task_two"), SPLIT, {"md": str(other)}, {}, tid))
-    assert moved["status"] == "awaiting_approval" and "changes what was approved" in moved["said_to_user"]
-    settings_store.update({"scripts_approval": "execution"})
-    same = run(assistant_scripts.propose(cid, proj["id"], decl("task_two"), SPLIT, {"md": str(particles)}, {}, tid))
-    assert same["status"] == "awaiting_approval"
-    run(assistant_scripts.decide(tid, "reject"))
-    assert assistant_scripts.get(tid)["status"] == "rejected"
-    with pytest.raises(assistant_scripts.ScriptError, match="rejected"):
+    assert moved["status"] == "awaiting_approval" and f"input md (particles): {other}" in moved["said_to_user"]
+    with pytest.raises(assistant_scripts.ScriptError, match="waits for the user's click"):
         run(assistant_scripts.propose(cid, proj["id"], decl("task_two"), SPLIT, {"md": str(particles)}, {}, tid))
+    run(assistant_scripts.decide(tid, "reject", rev=2))                     # the job ends, failed, with the reason
+    t = assistant_scripts.get(tid)
+    assert t["status"] == "failed" and t["message"].startswith("You rejected the change it needed (input md")
+    wait_for_status(client, run, t["job_id"], {"failed"}, timeout=60)
+    settings_store.update({"scripts_approval": "execution"})               # per version: every version asks
+    tid2 = run(assistant_scripts.propose(cid, proj["id"], decl("task_three"), failing, {"md": str(particles)},
+                                         {}))["task_id"]
+    run(assistant_scripts.decide(tid2, "approve_run"))
+    _attempt_failed(run, tid2)
+    same = run(assistant_scripts.propose(cid, proj["id"], decl("task_three"), SPLIT, {"md": str(particles)}, {}, tid2))
+    assert same["status"] == "awaiting_approval" and "approval is asked for every version" in same["said_to_user"]
+    run(assistant_scripts.decide(tid2, "stop"))
 
 
 def test_refusals_disabled_save_gpu_and_slurm(client, run, proj, scripts_on, particles, monkeypatch):
@@ -569,7 +587,8 @@ def _settled(run, tid, statuses):
 
 
 @needs_sandbox
-def test_the_card_needs_a_gpu_answer_and_revisions_keep_it(client, run, proj, scripts_on, particles, fake_gpus):
+def test_the_card_needs_a_gpu_answer_and_every_attempt_keeps_it(client, run, proj, scripts_on, particles, fake_gpus,
+                                                                  no_model):
     cid = _chat()
     tid = run(assistant_scripts.propose(cid, proj["id"], decl("gpu_task", needs=GPU_NEEDS), "import sys\nsys.exit(5)\n",
                                         {"md": str(particles)}, {}))["task_id"]
@@ -582,24 +601,29 @@ def test_the_card_needs_a_gpu_answer_and_revisions_keep_it(client, run, proj, sc
         assert r.status_code == 409 and "choose which GPU" in r.json()["detail"]
     t = run(client.post(f"/api/assistant/scripts/tasks/{tid}/decide", json={"choice": "approve_run", "gpu": "1",
                                                                           "rev": 1})).json()
-    job = wait_for_status(client, run, t["proposals"][0]["job_id"], {"failed"}, timeout=90)
+    job = manager_get(t["job_id"])
     assert job["gpu"] == "1" and job["command"][4:6] == ["--gpu", "1"] and t["gpu"] == "1"
-    _settled(run, tid, {"failed"})
+    _attempt_failed(run, tid)
     again = run(assistant_scripts.propose(cid, proj["id"], decl("gpu_task", needs=GPU_NEEDS), SPLIT,
                                           {"md": str(particles)}, {}, tid))
-    assert again["status"] == "running"                                         # covered: no click, same GPU
-    assert manager_get(again["job_id"])["gpu"] == "1"
-    wait_for_status(client, run, again["job_id"], {"succeeded"}, timeout=90)
-    # a revision that adds a GPU to a CPU script is not covered by the earlier approval
+    assert again["status"] == "running" and again["attempt"] == 2                # the same job, the same GPU
+    wait_for_status(client, run, job["id"], {"succeeded"}, timeout=90)
+    # a CPU task's job keeps its choice: a version that now asks for a GPU still runs on the CPU there
     cpu = run(assistant_scripts.propose(cid, proj["id"], decl("cpu_first"), "import sys\nsys.exit(5)\n",
                                         {"md": str(particles)}, {}))["task_id"]
     run(assistant_scripts.decide(cpu, "approve_run"))
-    _settled(run, cpu, {"failed"})
+    _attempt_failed(run, cpu)
     added = run(assistant_scripts.propose(cid, proj["id"], decl("cpu_first", needs=GPU_NEEDS), SPLIT,
                                           {"md": str(particles)}, {}, cpu))
-    assert added["status"] == "awaiting_approval"
-    t = run(assistant_scripts.decide(cpu, "approve_run", "cpu"))                # "No GPU": it runs on the CPU
-    job = manager_get(t["proposals"][-1]["job_id"])
+    cpu_job = manager_get(assistant_scripts.get(cpu)["job_id"])
+    assert added["status"] == "running" and cpu_job["gpu"] is None and "--gpu" not in cpu_job["command"]
+    wait_for_status(client, run, cpu_job["id"], {"succeeded"}, timeout=90)
+    from hax_gui.jobs import manager
+    assert "it asked for a GPU; this run has none, so it runs on the CPU" in "\n".join(manager.tail(cpu_job["id"], 80))
+    fresh = run(assistant_scripts.propose(cid, proj["id"], decl("gpu_second", needs=GPU_NEEDS), SPLIT,
+                                          {"md": str(particles)}, {}))["task_id"]
+    t = run(assistant_scripts.decide(fresh, "approve_run", "cpu"))               # "No GPU": it runs on the CPU
+    job = manager_get(t["job_id"])
     assert job["gpu"] is None and "--gpu" not in job["command"]
     wait_for_status(client, run, job["id"], {"succeeded"}, timeout=90)
 

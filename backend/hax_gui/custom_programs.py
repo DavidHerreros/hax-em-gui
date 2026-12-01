@@ -173,7 +173,10 @@ def outputs_of_kind(kind: str, job: dict[str, Any]) -> list[tuple[str, list[str]
     rec = pkg.read_results(workdir)
     if not rec or rec.get("state") != "done" or rec.get("program") != job.get("program"):
         return []
-    folder = Path(workdir) / pkg.OUTPUT_DIR
+    where = rec.get("output_dir", pkg.OUTPUT_DIR)     # a script task's job: the folder of its passing attempt
+    if where != pkg.OUTPUT_DIR and not re.fullmatch(r"attempts/[1-9][0-9]{0,5}/" + re.escape(pkg.OUTPUT_DIR), str(where)):
+        return []
+    folder = Path(workdir) / where
     out = []
     for name, r in (rec.get("outputs") or {}).items():
         if isinstance(r, dict) and r.get("type") == kind and r.get("ok"):
@@ -240,6 +243,14 @@ def _usable(name: str):
     return prog
 
 
+_LOOP_LAUNCH: set[str] = set()      # versions being launched as a script task's one job (assistant_scripts)
+
+
+def loop_launch(name: str, on: bool) -> None:
+    """Mark ``name`` as launched for a script task's job: its launcher supervises attempts (--task_loop)."""
+    (_LOOP_LAUNCH.add if on else _LOOP_LAUNCH.discard)(name)
+
+
 def launcher_prefix(name: str, gpu: Any = None, job_dir: Any = None) -> list[str]:
     """The argv before the program's own flags (``--gpu`` only for the GPU the user picked, see job_gpu);
     CustomError says why it cannot run here. A built-in or a saved tool is told its project: the job folder's."""
@@ -257,7 +268,13 @@ def launcher_prefix(name: str, gpu: Any = None, job_dir: Any = None) -> list[str
             + (["--project-dir", str(Path(str(job_dir)).parent)] if prog.origin != "project" else [])
             + (["--network_allowed"] if s["scripts_network"] else [])
             + (["--allow_degraded"] if s["scripts_allow_degraded"] else [])
-            + (["--gpu", chosen] if chosen is not None else []))
+            + (["--gpu", chosen] if chosen is not None else [])
+            + (["--task_loop", "--wait_s", str(_loop_wait())] if name in _LOOP_LAUNCH else []))
+
+
+def _loop_wait() -> int:
+    from . import assistant_script_loop
+    return assistant_script_loop.JOB_WAIT_S
 
 
 def check_new_job(name: str, args: dict[str, Any]) -> None:
@@ -328,12 +345,17 @@ def scripts_note() -> str:
         return ("Custom scripts are OFF in this GUI: you cannot write or run scripts or shell commands. When hax "
                 "lacks something, say so and tell the user they can switch scripts on in Settings → Assistant → "
                 "Scripts. " + BUILTIN_NOTE.replace(", then a saved tool (tool.*), then a new script", ""))
-    mode = ("one approval covers up to 3 revisions after a failed run, as long as the inputs, outputs, needs and "
-            "network stay the same" if s["scripts_approval"] == "task" else "every run needs the user's click")
+    mode = ("the user's click approves the task's envelope (its inputs with their paths, outputs in kind and "
+            "number, network, GPU and limits); every next version inside it runs at once in the task's one job, so "
+            "fix or rewrite the code like a developer until an attempt works, within the budget of "
+            f"{s['scripts_budget_minutes']} minutes of run time and {s['scripts_budget_turns']} revisions; a change "
+            "of the envelope waits for the user's click" if s["scripts_approval"] == "task" else
+            "every version needs the user's click; the task keeps its one job meanwhile")
     return (BUILTIN_NOTE + " Custom scripts are ON: when no hax program does what is needed, propose a Python script "
             "(propose_script) or one shell command (propose_command); the user approves it on a card, then it runs "
-            "in a sandbox as a job of the project and becomes a program of it, wirable to other jobs. Approval: "
-            f"{mode}. Network for scripts: {'allowed when a script declares it' if s['scripts_network'] else 'off'}. "
+            "in a sandbox as the task's one job in the project and becomes a program of it, wirable to other jobs. "
+            f"Approval: {mode}. When it cannot work, say so with give_up_script instead of answering without a next "
+            f"version. Network for scripts: {'allowed when a script declares it' if s['scripts_network'] else 'off'}. "
             "A GPU only when the CPU would be impractical: declare needs.gpu with needs.gpu_reason; the user is "
             "asked whether it gets one and which (never pass a gpu yourself for a custom program), and may say no, "
             "so it should work on the CPU too. Never claim a GPU was granted, or that a script ran, before its job "

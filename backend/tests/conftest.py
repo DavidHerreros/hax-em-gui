@@ -137,6 +137,16 @@ def project(client, run):
     return r.json()
 
 
+@pytest.fixture(autouse=True)
+def _short_task_jobs(monkeypatch):
+    """A script task's job waits for its next version only briefly here, so none outlives a test for long."""
+    from hax_gui import assistant_script_loop
+    monkeypatch.setattr(assistant_script_loop, "JOB_WAIT_S", 30)
+    monkeypatch.setattr(assistant_script_loop, "HEARTBEAT_S", 3)
+    monkeypatch.setattr(assistant_script_loop, "WAIT_FOR_MODEL_S", 60)
+    monkeypatch.setattr(assistant_script_loop, "WAIT_FOR_USER_S", 60)
+
+
 @pytest.fixture()
 def md_file():
     """A (fake) metadata file: jobs launch from its folder, so it must exist."""

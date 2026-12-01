@@ -7,6 +7,8 @@ pytest's tmp folders only."""
 
 from __future__ import annotations
 
+import asyncio
+
 import numpy as np
 import pytest
 
@@ -157,7 +159,7 @@ def test_the_users_scenario_the_card_moves_to_the_end_and_the_failures_are_state
                   _propose(PER, PER_STATE + "# v3\n", states, "TASK2"),
                   "Done: one mask per decoded state is written.",
                   _propose(PER_FIX, PER_STATE, states, "TASK2"),
-                  "You are right, they failed. I proposed a correction in a card.",
+                  "They failed: the masks need a folder output. I proposed a correction in a card.",
                   ("script_tasks", {}), "Here it is, at the end of the chat.", "The three masks are written.")
     b = Browser(run, s, cid, proj["id"])
     b.say("From the states decoded in the attached job, can you create a good mask from all the decoded states?")
@@ -168,48 +170,55 @@ def test_the_users_scenario_the_card_moves_to_the_end_and_the_failures_are_state
     t2 = _tasks(cid)[1]["id"]
     _name(be, TASK2=t2)
     run(assistant_scripts.decide(t2, "approve_run"))
-    _settle(run, timeout=240)
 
-    # three failed attempts, named so; the optimistic reply has the server's failed line directly under it
-    names = [j["name"] for j in manager.list_for_project(proj["id"]) if "per decoded" in (j.get("name") or "")]
-    assert sorted(names) == [f"One mask per decoded state (v{k}, attempt {k}, failed)" for k in (1, 2, 3)]
+    async def awaiting():                         # the click is due, and the revision turn has ended
+        from hax_gui import assistant_monitor
+        for _ in range(1200):
+            if assistant_scripts.get(t2)["status"] == "awaiting" and not assistant_monitor._busy.get(cid) and \
+                    _shown(cid)[-1].get("id") == assistant_scripts.get(t2)["mid"]:
+                return
+            await asyncio.sleep(0.1)
+        t = assistant_scripts.get(t2)
+        raise AssertionError((t["status"], t.get("message"), [(a["n"], a["outcome"], a.get("reasons")) for a in t.get("attempts") or []], [m.get("content", "")[:120] for m in _shown(cid)]))
+    run(awaiting())
+
+    # three failed attempts in ONE job; the optimistic reply has the server's line for attempt 3 directly under it
+    job = manager.get(assistant_scripts.get(t2)["job_id"])
+    assert job["name"] == "One mask per decoded state (script task)" and job["status"] == "running"
+    assert [a["outcome"] for a in assistant_scripts.get(t2)["attempts"]] == ["failed"] * 3
     shown = _shown(cid)
     claim = next(i for i, m in enumerate(shown) if m.get("content") == "Done: one mask per decoded state is written.")
-    assert shown[claim + 1]["posted"] == "job_status" and shown[claim + 1]["content"] == \
-        "Job “One mask per decoded state (v3, attempt 3, failed)”: failed — see the card."
-    assert shown[claim - 1]["script"]["status"] == "failed"                     # the card, moved down to the run
+    assert shown[claim + 1]["posted"] == "job_status" and shown[claim + 1]["content"].startswith(
+        "Job “One mask per decoded state (script task)”: attempt 3 failed")
 
-    # the correction changes the outputs: it waits for a click, on a card at the end, the old places are stubs
-    b.say("None of these jobs worked. Can you check?")
-    shown = _shown(cid)
-    assert shown[-2]["content"] == "You are right, they failed. I proposed a correction in a card."
+    # the correction changes the outputs: the job waits for a click, the card is the last message
+    assert shown[-3]["content"] == "They failed: the masks need a folder output. I proposed a correction in a card."
+    assert shown[-2]["content"] == "Job “One mask per decoded state (script task)”: attempt 3 failed — see the card."
     assert shown[-1]["script"] == {"task_id": t2, "status": "awaiting", "rev": 4}
     assert len(_cards(cid, t2)) == 1                                              # one live card per task
-    stubs = [m for m in shown if (m.get("stub") or {}).get("task_id") == t2]
-    assert stubs and all(m["script"] is None and m["content"].startswith("This task continues in the card below")
-                         for m in stubs)
-    assert be.tool_result(8)["said_to_user"].startswith("a card at the end of the chat asks the user to approve "
-                                                        "revision 4 (it changes what was approved)")
+    assert all(m["script"] is None for m in shown if (m.get("stub") or {}).get("task_id") == t2)
+    said = be.tool_result(8)["said_to_user"]
+    assert said.startswith("a card at the end of the chat asks the user to approve what this version changes") \
+        and "outputs: file → folder" in said
 
     # "show me the card": the model asks the server, which shows the waiting card again at the end; nothing runs
-    jobs_before = len(manager.list_for_project(proj["id"]))
     b.say("Show me the card.")
     listed = {t["task_id"]: t for t in be.tool_result(10)["tasks"]}
-    assert listed[t1]["status"] == "succeeded" and listed[t1]["runs"][0]["status"] == "succeeded"
+    assert listed[t1]["status"] == "succeeded" and listed[t1]["attempts"][0]["outcome"] == "passed"
     assert listed[t2]["status"] == "awaiting" and listed[t2]["revision"] == 4
     assert listed[t2]["card"] == "posted again at the end of the chat"
-    assert [r["status"] for r in listed[t2]["runs"]] == ["failed"] * 3
+    assert [a["outcome"] for a in listed[t2]["attempts"]] == ["failed"] * 3
     shown = _shown(cid)
     assert shown[-1]["script"]["task_id"] == t2 and len(_cards(cid, t2)) == 1
-    assert len(manager.list_for_project(proj["id"])) == jobs_before and assistant_scripts.get(t2)["status"] == \
-        "awaiting"
+    assert assistant_scripts.get(t2)["status"] == "awaiting"
     assert _cards(cid, t1)[0]["script"]["status"] == "succeeded"                   # the first task never moved
 
-    # the user approves the correction: the folder output is created for the script, and it works
-    run(assistant_scripts.decide(t2, "approve_run"))
+    # the user approves the correction: the same job goes on, the folder output is made for it, and it works
+    run(assistant_scripts.decide(t2, "approve_run", rev=4))
     _settle(run)
     t = assistant_scripts.get(t2)
     assert t["status"] == "succeeded" and t["message"] == "It finished: masks: a folder of 3 file(s)."
+    assert manager.get(job["id"])["status"] == "succeeded" and t["job_id"] == job["id"]
     assert len(_cards(cid, t2)) == 1 and _cards(cid, t2)[0]["script"]["status"] == "succeeded"
 
 

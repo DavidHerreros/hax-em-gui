@@ -137,7 +137,8 @@ class _Nobody:
             self.notes.append(text)
 
 
-async def _turn(rec: dict[str, Any], prompt: str) -> None:
+async def _turn(rec: dict[str, Any], prompt: str) -> bool:
+    """One server-started turn in the chat; False when the model could not be run (it is said in the chat)."""
     from . import assistant_tools
     chat_id = rec["chat_id"]
     assistant_monitor.turn_started(chat_id)          # reviews and other continuations wait for it
@@ -155,10 +156,11 @@ async def _turn(rec: dict[str, Any], prompt: str) -> None:
         except Exception as exc:  # noqa: BLE001 - the user can still go on by hand
             _post(chat_id, f"The assistant could not go on by itself ({exc}). Its plan was: {rec['note']}",
                   next={"prompt": prompt, "shown": f"Continue: {rec['note']}", "used": False})
-            return
+            return False
         _post(chat_id, "\n\n".join([text.strip() or "(no reply)"] + inter.notes))
         from . import assistant_scripts
         assistant_scripts.after_turn(chat_id, started, rec.get("followed"))   # what the runs really did
+        return True
     finally:
         assistant_monitor.turn_ended(chat_id)
 

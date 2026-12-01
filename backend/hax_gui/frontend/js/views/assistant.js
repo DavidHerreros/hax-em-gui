@@ -828,7 +828,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
           try { fill(await api.scriptDecide(task.id, choice, choice === "approve_run" && g ? g.chosen : null, c.revision)); }
           catch (err) { toastError(err, "Not done."); }       // an out-of-date card: the current one is at the end
           refreshPosted(chat.id);
-        } }, CHOICES[choice]);
+        } }, c.labels[choice] || CHOICES[choice]);
       const gpuRows = c.gpu ? [row("GPU", h("div", null, `It asks for one: ${c.gpu.reason}`,
           c.gpu.ranOn ? h("div", null, `Runs on ${c.gpu.ranOn}.`) : null,
           h("div", { class: "muted" }, "A GPU's memory cannot be limited: the script can use all of it."))),
@@ -852,6 +852,16 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         ...c.missing.map((x) => h("div", { class: "chat-action-warn" }, `⚠ Not protected here: ${x}`)),
         ...c.notes.map((x) => h("div", { class: "chat-action-warn" }, x)),
         c.message ? h("div", { class: "chat-wf-why" }, c.message) : null,
+        c.changes.length ? row("What changes", ...c.changes.map((x) => h("div", { class: "chat-action-warn" }, x))) : null,
+        c.job ? row("Job", c.job) : null,
+        c.budget ? row("Budget", c.budget) : null,
+        c.attempts.length ? row("Attempts", h("div", { class: "chat-attempts" }, ...c.attempts.map((a) => h("details", { open: a.n === c.attempts.length || null },
+          h("summary", { class: a.outcome === "failed" ? "chat-action-warn" : null }, a.text),
+          a.note ? h("div", { class: "chat-wf-why" }, a.note) : null,
+          a.why ? h("div", { class: "muted" }, a.why) : null,
+          a.error ? h("pre", { class: "chat-code" }, a.error) : null,
+          a.diff ? h("details", null, h("summary", { class: "muted" }, "Changes from the version before"),
+            h("pre", { class: "chat-code" }, a.diff)) : null)))) : null,
         c.runs.length ? row("Runs", ...c.runs.map((r) => r.log
           ? h("details", null, h("summary", null, r.text), h("pre", { class: "chat-code" }, r.log)) : h("div", null, r.text))) : null,
         c.coveredLeft ? h("div", { class: "muted" }, `A revision after a failed run can run without asking you, ${c.coveredLeft} more time(s), while it keeps these inputs, outputs, needs and network.`) : null,

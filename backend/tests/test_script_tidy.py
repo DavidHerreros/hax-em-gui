@@ -30,20 +30,28 @@ def _audit(proj):
     return [x for x in lines if x.get("action") == "tidy_failed_attempt"]
 
 
-def _three_attempts(run, proj, particles, model, slug):
+def _three_attempts(run, proj, particles, slug, monkeypatch):
+    """A task from before one job per task: three versions, each run as its own job (the old path, kept for them)."""
+    monkeypatch.setattr(assistant_scripts, "_after_failure", lambda *a, **k: None)
     cid = chat_store.manager.create(proj["id"], slug)["id"]
-    d = decl(slug)
-    be, s = model(_revision(d, BROKEN, particles), "Approve it.",            # one revision turn: two attempts
-                  _revision(d, BROKEN + "# again\n", particles, "TASK"), _revision(d, SPLIT, particles, "TASK"),
-                  "Revised twice.")
-    tid = _start(run, s, be, cid, proj, d, particles)
-    _settle(run)
+    d, tid, props = decl(slug), f"old_{slug}", []
+    for n, code in enumerate((BROKEN, BROKEN + "# again\n", SPLIT), 1):
+        prop = assistant_scripts.check(proj["id"], d, code, {"md": str(particles)}, {})
+        prop.update(n=n, state="approving", created="now", program=None, job_id=None)
+        props.append(prop)
+    assistant_scripts._save({"id": tid, "chat_id": cid, "project_id": proj["id"], "status": "running", "created": "now",
+                             "approved_permissions": props[0]["permissions"], "approved_mode": "task",
+                             "auto_revisions": 0, "proposals": props})
+    for n in (1, 2, 3):
+        assistant_scripts.update(tid, lambda t: t.update(status="running"))
+        run(assistant_scripts._start(tid, n, how="test", run=True))
+        _settle(run)
     return cid, tid
 
 
 @needs_sandbox
-def test_failed_attempts_go_once_a_later_one_works(client, run, proj, scripts_on, particles, model):
-    cid, tid = _three_attempts(run, proj, particles, model, "tidy_auto")
+def test_failed_attempts_go_once_a_later_one_works(client, run, proj, scripts_on, particles, monkeypatch):
+    cid, tid = _three_attempts(run, proj, particles, "tidy_auto", monkeypatch)
     t = assistant_scripts.public(assistant_scripts.get(tid))
     assert t["status"] == "succeeded" and [a["attempt"] for a in t["attempts"]] == [1, 2, 3]
     j1, j2, j3 = (a["job_id"] for a in t["attempts"])
@@ -60,9 +68,10 @@ def test_failed_attempts_go_once_a_later_one_works(client, run, proj, scripts_on
 
 
 @needs_sandbox
-def test_with_the_setting_off_only_the_users_click_removes_them(client, run, proj, scripts_on, particles, model):
+def test_with_the_setting_off_only_the_users_click_removes_them(client, run, proj, scripts_on, particles,
+                                                                monkeypatch):
     settings_store.update({"scripts_tidy_failed": False})
-    cid, tid = _three_attempts(run, proj, particles, model, "tidy_click")
+    cid, tid = _three_attempts(run, proj, particles, "tidy_click", monkeypatch)
     t = assistant_scripts.public(assistant_scripts.get(tid))
     assert t["status"] == "succeeded" and all(manager.get(a["job_id"]) for a in t["attempts"]) and not _audit(proj)
     r = run(client.post(f"/api/assistant/scripts/tasks/{tid}/tidy"))

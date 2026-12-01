@@ -22,7 +22,7 @@ NETWORK_WARNING = ("A script with the network can send out anything it can read 
 
 def _status() -> dict[str, Any]:
     return {**settings_store.scripts(), "sandbox": custom_programs.sandbox_status(), "network_warning": NETWORK_WARNING,
-            "max_revisions": assistant_scripts.MAX_REVISIONS}
+            "budget_range": settings_store.BUDGET_RANGE}
 
 
 class ScriptsSettings(BaseModel):
@@ -31,6 +31,8 @@ class ScriptsSettings(BaseModel):
     approval: str | None = None
     acknowledge_missing: bool = False
     tidy_failed: bool | None = None
+    budget_minutes: int | None = None       # a task's run time per approval, all attempts together
+    budget_turns: int | None = None         # the model's revision turns per approval
 
 
 @router.get("/api/assistant/scripts", dependencies=[Depends(auth)])
@@ -59,6 +61,12 @@ def scripts_update(body: ScriptsSettings) -> dict[str, Any]:
         change.update(scripts_enabled=False, scripts_network=False, scripts_allow_degraded=False)
     if body.tidy_failed is not None:
         change["scripts_tidy_failed"] = bool(body.tidy_failed)
+    for key, value in (("scripts_budget_minutes", body.budget_minutes), ("scripts_budget_turns", body.budget_turns)):
+        if value is not None:
+            lo, hi = settings_store.BUDGET_RANGE[key]
+            if not lo <= value <= hi:
+                raise HTTPException(422, f"{key.removeprefix('scripts_')} is between {lo} and {hi}")
+            change[key] = value
     if body.network is not None:
         if body.network and not (change.get("scripts_enabled") or settings_store.scripts()["scripts_enabled"]):
             raise HTTPException(409, "switch scripts on first")

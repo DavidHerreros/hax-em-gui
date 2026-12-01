@@ -17,6 +17,7 @@ from test_script_revise import BROKEN, _lines, _revision, _settle, _start, _task
 
 from hax_gui import assistant_scripts
 from hax_gui import chats as chat_store
+from hax_gui.jobs import manager
 
 pytestmark = needs_sandbox
 SLOW = "import time\ntime.sleep(2)\n"
@@ -30,6 +31,10 @@ def _tool_results(be, k):
     return [json.loads(m.content) for m in be.calls[k] if m.role == "tool"]
 
 
+def _jobs(pid):
+    return [j for j in manager.list_for_project(pid) if j["program"].startswith("custom.")]
+
+
 def test_a_quick_failure_is_fixed_in_the_same_turn(client, run, proj, scripts_on, particles, model):
     cid = chat_store.manager.create(proj["id"], "same turn")["id"]
     d = decl("quick")
@@ -39,15 +44,13 @@ def test_a_quick_failure_is_fixed_in_the_same_turn(client, run, proj, scripts_on
     tid = _start(run, s, be, cid, proj, d, particles)
     _settle(run)
     t = assistant_scripts.get(tid)
-    assert t["status"] == "succeeded" and t["auto_revisions"] == 2 and not be.replies and len(be.calls) == 5
+    assert t["status"] == "succeeded" and not be.replies and len(be.calls) == 5          # one revision turn
     first, second = _tool_results(be, 4)[-2:]
-    assert first["status"] == "failed" and "Traceback" in first["log_tail"] and first["revisions_left"] == 4
+    assert first["status"] == "failed" and "Traceback" in first["log_tail"] and "revisions left" in first["budget"]
     assert second["status"] == "succeeded" and second["outputs"] == {"even": "wirable", "odd": "wirable"}
-    lines = [m["content"] for m in _lines(cid)]
-    assert lines[0] == "**The run failed (attempt 1).** Reading the error and revising — 5 automatic revisions left."
-    assert sorted(lines[1:]) == ["Removed 2 failed attempts of this task (their error logs are kept on the card).",
-                                 "Works now."]                    # one revision turn, no second one, no success turn
-    assert _status_lines(cid) == ["Job “Split even/odd (v3, attempt 3)”: succeeded: 2 of 2 outputs wirable."]
+    assert [m["content"] for m in _lines(cid)] == ["Works now."]           # no failure line, no second turn
+    assert _status_lines(cid) == ["Job “Split even/odd (script task)”: succeeded: 2 of 2 outputs wirable."]
+    assert len(_jobs(proj["id"])) == 1 and [a["outcome"] for a in t["attempts"]] == ["failed", "failed", "passed"]
 
 
 def test_a_success_claim_is_corrected_and_the_loop_goes_on(client, run, proj, scripts_on, particles, model,
@@ -63,14 +66,13 @@ def test_a_success_claim_is_corrected_and_the_loop_goes_on(client, run, proj, sc
     _settle(run, timeout=180)
     assert _tool_results(be, 3)[-1]["status"] == "still_running" and "do not describe it as a success" in \
         _tool_results(be, 3)[-1]["note"]
-    done = "Job “Split even/odd (v3, attempt 3)”: succeeded: 2 of 2 outputs wirable."
-    assert _status_lines(cid) == ["Job “Split even/odd (v2, attempt 2, failed)”: failed — see the card.",
-                                  done, done]       # under the turn that started it, and the one that followed it
-    texts = [m["content"] for m in _lines(cid)]
-    claim = texts.index("It works now.")                      # the model's claim; the line under it says failed
-    assert texts[claim + 1].startswith("**The run failed (attempt 2).** Reading the error and revising")
+    lines = [m for m in chat_store.manager.get(cid)["messages"] if m.get("posted") in ("continue", "job_status")]
+    texts = [m["content"] for m in lines]
+    claim = texts.index("It works now.")                       # the model's claim; the line under it says failed
+    assert texts[claim + 1] == "Job “Split even/odd (script task)”: attempt 2 failed — see the card."
     assert texts.count("Done: it wrote even.xmd and odd.xmd.") == 1             # the success turn, once
-    assert assistant_scripts.get(tid)["status"] == "succeeded" and not be.replies
+    assert "Job “Split even/odd (script task)”: succeeded: 2 of 2 outputs wirable." in texts
+    assert assistant_scripts.get(tid)["status"] == "succeeded" and not be.replies and len(_jobs(proj["id"])) == 1
 
 
 def test_a_task_the_user_stopped_gets_no_follow_up(client, run, proj, scripts_on, particles, model):
@@ -83,8 +85,9 @@ def test_a_task_the_user_stopped_gets_no_follow_up(client, run, proj, scripts_on
         await assistant_scripts.decide(tid, "stop")
     run(stop())
     _settle(run)
-    assert assistant_scripts.get(tid)["status"] == "stopped" and len(be.calls) == 2 and not _lines(cid)
-    assert _task(cid)["proposals"][0]["job_id"]
+    t = assistant_scripts.get(tid)
+    assert t["status"] == "stopped" and len(be.calls) == 2 and not _lines(cid)
+    assert manager.get(t["job_id"])["status"] == "cancelled"
 
 
 def test_tool_results_and_the_note_say_running_is_not_success():

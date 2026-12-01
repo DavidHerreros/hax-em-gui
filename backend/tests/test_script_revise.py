@@ -97,7 +97,21 @@ def _start(run, s, be, cid, proj, d, md):
     return tid
 
 
-def test_a_failed_run_is_revised_and_runs_again(client, run, proj, scripts_on, particles, model):
+def _until(run, test, timeout=120):
+    async def wait():
+        for _ in range(int(timeout / 0.1)):
+            if test():
+                return
+            await asyncio.sleep(0.1)
+        raise AssertionError("not reached")
+    run(wait())
+
+
+def _custom_jobs(pid):
+    return [j for j in manager.list_for_project(pid) if j["program"].startswith("custom.")]
+
+
+def test_a_failed_attempt_is_revised_and_runs_again_in_the_same_job(client, run, proj, scripts_on, particles, model):
     cid = chat_store.manager.create(proj["id"], "revise")["id"]
     d = decl("split_it")
     be, s = model(_revision(d, BROKEN, particles), "Approve it on the card.",
@@ -105,63 +119,69 @@ def test_a_failed_run_is_revised_and_runs_again(client, run, proj, scripts_on, p
     tid = _start(run, s, be, cid, proj, d, particles)
     _settle(run)
     t = assistant_scripts.public(assistant_scripts.get(tid))
-    assert t["status"] == "succeeded" and t["auto_revisions"] == 1
-    lines = [m["content"] for m in _lines(cid)]
-    assert lines[0] == "**The run failed (attempt 1).** Reading the error and revising — 5 automatic revisions left."
-    assert sorted(lines[1:]) == ["Fixed the indexing and ran it again.",          # with the tidy-up of attempt 1
-                                 "Removed 1 failed attempt of this task (their error logs are kept on the card)."]
+    assert t["status"] == "succeeded" and [a["outcome"] for a in t["loop_attempts"]] == ["failed", "passed"]
+    assert [m["content"] for m in _lines(cid)] == ["Fixed the indexing and ran it again."]   # no count, no tidy-up
     prompt = [m for m in be.calls[2] if m.role == "user"][-1].content       # the revision turn's prompt
     assert "Traceback" in prompt and "voxel_size" in prompt and BROKEN.strip().splitlines()[-1] in prompt
     assert f'"name": "split_it"' in prompt and f"- md (particles): {particles}" in prompt and tid in prompt
-    assert manager.get(t["attempts"][1]["job_id"])["name"] == "Split even/odd (v2, attempt 2)"
-    assert [(a["attempt"], a["status"], a["removed"]) for a in t["attempts"]] == [(1, "failed", True),
-                                                                                (2, "succeeded", False)]
-    assert "voxel_size" in t["attempts"][0]["log"]                         # its error log is kept on the card
+    assert "give_up_script" in prompt and "revisions left" in prompt                     # the budget, said once
+    jobs = _custom_jobs(proj["id"])
+    assert len(jobs) == 1 and jobs[0]["name"] == "Split even/odd (script task)" and jobs[0]["status"] == "succeeded"
+    assert "voxel_size" in t["loop_attempts"][0]["error"]                  # its error log is kept on the card
 
 
-def test_revisions_stop_when_the_approval_is_used_up_and_say_so(client, run, proj, scripts_on, particles, model):
-    cid = chat_store.manager.create(proj["id"], "used up")["id"]
-    d = decl("always_fails")
-    replies = [_revision(d, BROKEN, particles), "Approve it."]
-    for k in range(assistant_scripts.MAX_REVISIONS):     # each failure is read in the turn and resubmitted there
-        replies += [_revision(d, BROKEN + f"# try {k}\n", particles, "TASK")]
-    be, s = model(*replies, "It keeps failing.")
-    tid = _start(run, s, be, cid, proj, d, particles)
-    _settle(run, timeout=240)
-    t = assistant_scripts.get(tid)
-    assert t["status"] == "failed" and t["auto_revisions"] == assistant_scripts.MAX_REVISIONS and not be.replies
-    last = _lines(cid)[-1]
-    assert "The 5 automatic revisions your approval covers are used" in last["content"] and last["next"]["prompt"]
-    attempts = assistant_scripts.public(t)["attempts"]
-    assert len([a for a in attempts if a["status"] == "failed"]) == 6
-    assert manager.get(attempts[0]["job_id"])["name"] == "Split even/odd (v1, attempt 1, failed)"
+def test_the_revision_budget_pauses_the_loop_and_says_so(client, run, proj, scripts_on, particles, model):
+    settings_store.update({"scripts_budget_turns": 2})
+    try:
+        cid = chat_store.manager.create(proj["id"], "used up")["id"]
+        d = decl("always_fails")
+        be, s = model(_revision(d, BROKEN, particles), "Approve it.", _revision(d, BROKEN + "# try 1\n", particles,
+                      "TASK"), _revision(d, BROKEN + "# try 2\n", particles, "TASK"), "It keeps failing.")
+        tid = _start(run, s, be, cid, proj, d, particles)
+        _until(run, lambda: assistant_scripts.get(tid)["status"] == "paused")
+        t = assistant_scripts.get(tid)
+        assert t["message"].startswith("Paused: the 2 revisions of this approval are used") and not be.replies
+        last = _lines(cid)[-1]
+        assert "The script task paused:** the 2 revisions of this approval are used" in last["content"]
+        assert "next" not in last and len(_custom_jobs(proj["id"])) == 1        # no Continue button, one job
+        run(assistant_scripts.decide(tid, "stop"))
+        _settle(run)
+        assert manager.get(t["job_id"])["status"] == "cancelled"
+    finally:
+        settings_store.update({"scripts_budget_turns": 40})
 
 
-def test_a_revision_that_changes_permissions_waits_for_a_click(client, run, proj, scripts_on, particles, model):
+def test_a_revision_that_moves_an_input_waits_for_a_click_and_continues_the_job(client, run, proj, scripts_on,
+                                                                                 particles, model):
     cid = chat_store.manager.create(proj["id"], "changed")["id"]
     other = particles.parent / "other.xmd"
     other.write_text(particles.read_text())
     d = decl("moves_input")
     be, s = model(_revision(d, BROKEN, particles), "Approve it.", _revision(d, SPLIT, other, "TASK"), "Revised.")
     tid = _start(run, s, be, cid, proj, d, particles)
+    _until(run, lambda: assistant_scripts.get(tid)["status"] == "awaiting")
+    t = assistant_scripts.get(tid)
+    assert t["pending"]["changes"] == [f"input md (particles): {other}"]
+    assert chat_store.manager.get(cid)["messages"][-1]["id"] == t["mid"]      # the card, under the model's answer
+    run(assistant_scripts.decide(tid, "approve_run", rev=2))               # the same job goes on
     _settle(run)
     t = assistant_scripts.get(tid)
-    assert t["status"] == "awaiting" and [p.get("job_id") is not None for p in t["proposals"]] == [True, False]
-    assert "waits for your click on its card" in _lines(cid)[-1]["content"]
-    run(assistant_scripts.decide(tid, "approve_run"))                       # a new click: the count starts again
-    assert assistant_scripts.get(tid)["auto_revisions"] == 0
-    _settle(run)
+    assert t["status"] == "succeeded" and len(_custom_jobs(proj["id"])) == 1 and t["envelope"]["inputs"][0][2] == \
+        str(other)
 
 
-def test_per_run_approval_says_why_and_runs_nothing(client, run, proj, scripts_on, particles, model):
+def test_per_version_approval_asks_for_every_version_in_the_same_job(client, run, proj, scripts_on, particles,
+                                                                      model):
     settings_store.update({"scripts_approval": "execution"})
     cid = chat_store.manager.create(proj["id"], "per run")["id"]
-    be, s = model(_revision(decl("per_run"), BROKEN, particles), "Approve it.")
-    tid = _start(run, s, be, cid, proj, decl("per_run"), particles)
+    d = decl("per_run")
+    be, s = model(_revision(d, BROKEN, particles), "Approve it.", _revision(d, SPLIT, particles, "TASK"), "Fixed.")
+    tid = _start(run, s, be, cid, proj, d, particles)
+    _until(run, lambda: assistant_scripts.get(tid)["status"] == "awaiting")
+    assert assistant_scripts.get(tid)["pending"]["changes"] == ["approval is asked for every version"]
+    run(assistant_scripts.decide(tid, "approve_run", rev=2))
     _settle(run)
-    assert assistant_scripts.get(tid)["status"] == "failed" and len(be.calls) == 2          # no revision turn
-    last = _lines(cid)[-1]
-    assert "Approval is asked for every run" in last["content"] and "voxel_size" in last["next"]["prompt"]
+    assert assistant_scripts.get(tid)["status"] == "succeeded" and len(_custom_jobs(proj["id"])) == 1
 
 
 def test_a_turn_that_used_every_step_does_not_hold_the_revision(client, run, proj, scripts_on, particles, model):
@@ -173,14 +193,9 @@ def test_a_turn_that_used_every_step_does_not_hold_the_revision(client, run, pro
     be.replies = Backend(_revision(d, SPLIT, particles, _task(cid)["id"]), "Fixed.").replies
     assistant_monitor.turn_started(cid)                                     # the user is typing another turn
     run(assistant_scripts.decide(_task(cid)["id"], "approve_run"))
-
-    async def failed():
-        for _ in range(600):
-            if _task(cid)["status"] == "failed":
-                return await asyncio.sleep(1)
-            await asyncio.sleep(0.1)
-    run(failed())
-    assert _task(cid)["status"] == "failed" and len(be.replies) == 2         # held while that turn runs
+    _until(run, lambda: (_task(cid).get("attempts") or [{}])[0].get("outcome") == "failed")
+    run(asyncio.sleep(1))
+    assert len(be.replies) == 2                                             # held while that turn runs
     async def end():
         assistant_monitor.turn_ended(cid)
     run(end())
@@ -190,25 +205,31 @@ def test_a_turn_that_used_every_step_does_not_hold_the_revision(client, run, pro
 
 def test_an_error_while_following_a_run_is_said_in_the_chat(client, run, proj, scripts_on, particles, model,
                                                             monkeypatch):
+    from hax_gui import assistant_script_loop
+
     def broken(*a, **k):
         raise RuntimeError("disk on fire")
-    monkeypatch.setattr(assistant_scripts, "_after_failure", broken)
+    monkeypatch.setattr(assistant_script_loop, "next_step", broken)
     cid = chat_store.manager.create(proj["id"], "boom")["id"]
     be, s = model(_revision(decl("boom"), BROKEN, particles), "Approve it.")
-    _start(run, s, be, cid, proj, decl("boom"), particles)
-    _settle(run)
-    assert "stopped following a script's run because of an error (disk on fire)" in _lines(cid)[-1]["content"]
+    tid = _start(run, s, be, cid, proj, decl("boom"), particles)
+    _until(run, lambda: _lines(cid) and "because of an error" in _lines(cid)[-1]["content"])
+    assert "stopped following a task's job because of an error (disk on fire)" in _lines(cid)[-1]["content"]
+    run(assistant_scripts.decide(tid, "stop"))
 
 
 def test_a_pending_revision_survives_a_restart(client, run, proj, scripts_on, particles, model, monkeypatch):
+    from hax_gui import assistant_script_loop
     cid = chat_store.manager.create(proj["id"], "restart")["id"]
     d = decl("restarted")
     be, s = model(_revision(d, BROKEN, particles), "Approve it.", _revision(d, SPLIT, particles, "TASK"), "Fixed.")
     queue = assistant_scripts._queue_revision
     monkeypatch.setattr(assistant_scripts, "_queue_revision", lambda task: None)      # the server stops here
     tid = _start(run, s, be, cid, proj, d, particles)
-    _settle(run)
-    assert assistant_scripts.get(tid)["revise"]
+    _until(run, lambda: assistant_scripts.get(tid).get("revise"))
+    for task in list(assistant_scripts._tasks):
+        task.cancel()
+    _until(run, lambda: not assistant_script_loop._followers)
     monkeypatch.setattr(assistant_scripts, "_queue_revision", queue)                 # and starts again
     run(assistant_scripts.restore())
     _settle(run)

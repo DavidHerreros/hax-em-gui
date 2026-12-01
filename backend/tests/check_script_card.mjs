@@ -3,7 +3,8 @@
 //   node backend/tests/check_script_card.mjs        (exits 1 on a failed check)
 // States, the buttons each offers, the revisions a per-task approval still covers, and that a chat's cards
 // come from its posted messages (so they survive switching chats and reloading).
-import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU, isCardStub, isLiveCard, stubText } from "../hax_gui/frontend/js/views/scriptCardState.js";
+import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU, isCardStub, isLiveCard, stubText, attemptLine, budgetLine }
+  from "../hax_gui/frontend/js/views/scriptCardState.js";
 import { placeReply } from "../hax_gui/frontend/js/views/chatOrder.js";
 import { outputsOfKind, defaultOutput, needsChoice, inputLabel } from "../hax_gui/frontend/js/views/customPorts.js";
 
@@ -99,6 +100,29 @@ c = cardState(task("awaiting", [prop(1, "superseded", { decl: locres }), prop(2,
 ok(c && c.revision === 3 && JSON.stringify(c.buttons) === JSON.stringify(["approve_run", "save", "reject"])
   && c.outputs.map((o) => o.kind).join() === "a volume,a mask,a file,a folder,a file"
   && c.inputs[0].value === "/m/h1.mrc + /m/h2.mrc", "the reported declaration: a full card with its buttons");
+
+// a task's one job: its attempts, the budget, and the buttons of each moment
+const job = { id: "j1", name: "Split even/odd (script task)", status: "running" };
+const looped = (status, extra = {}) => task(status, [prop(1, "approved", { version: 1 }), prop(2, "approved", { version: 2 })],
+  { loop: true, job_id: "j1", job, budget: { run_s: 1800, turns: 40, used_s: 95, used_turns: 1 },
+    loop_attempts: [{ n: 1, version: 1, outcome: "failed", reasons: ["code 1"], error: "Traceback …", diff: "" },
+                    { n: 2, version: 2, outcome: "running", diff: "-a\n+b", note: "fixed the index" }], ...extra });
+c = cardState(looped("running"));
+ok(c.attempts.length === 2 && c.attempts[0].text === "Attempt 1 · version 1 · failed" && c.attempts[0].error === "Traceback …"
+  && c.attempts[1].note === "fixed the index" && c.attempts[1].diff === "-a\n+b", "attempts: version, outcome, log, change");
+ok(c.budget === "28.4 of 30 min of run time and 39 of 40 revisions left", "the budget left");
+ok(c.canStop && c.buttons.length === 0 && c.job === "Split even/odd (script task) — running", "running: stop, its job");
+c = cardState(looped("paused"));
+ok(JSON.stringify(c.buttons) === JSON.stringify(["resume"]) && c.canStop, "paused: resume or stop");
+c = cardState(task("awaiting", [prop(1, "approved", { version: 1 }), prop(2, "awaiting")],
+  { loop: true, job_id: "j1", job, pending: { kind: "envelope", changes: ["input extra (file): /d/x.txt"] } }));
+ok(JSON.stringify(c.buttons) === JSON.stringify(["approve_run", "reject"]) && c.labels.approve_run.startsWith("Approve the change")
+  && c.changes[0] === "input extra (file): /d/x.txt", "a changed envelope: continue the same job, or end it");
+c = cardState(looped("succeeded", { job: { ...job, status: "succeeded" } }));
+ok(!c.canStop && c.buttons.length === 0, "a green job: nothing to click");
+ok(attemptLine({ n: 3, version: 3, outcome: "passed", seconds: 2.1 }).text === "Attempt 3 · version 3 · passed, 2.1 s"
+  && budgetLine({ run_s: 60, turns: 1, used_s: 90, used_turns: 3 }) === "0 of 1 min of run time and 0 of 1 revisions left",
+  "lines never go below zero");
 
 // a card message that is not the task's live one (the server's task.mid) is drawn as a stub, whatever it says
 const synced = { id: "t1", mid: "m2", proposals: [prop(1, "superseded"), prop(2, "approved"), prop(3, "awaiting")] };

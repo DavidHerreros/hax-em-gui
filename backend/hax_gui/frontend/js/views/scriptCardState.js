@@ -3,9 +3,12 @@
 
 export const STATUS_LABEL = {
   awaiting: "Needs your approval", running: "Running", succeeded: "Finished", failed: "Failed",
-  saved: "Saved as a program, not run", rejected: "Rejected", stopped: "Stopped",
+  saved: "Saved as a program, not run", rejected: "Rejected", stopped: "Stopped", paused: "Paused",
 };
-export const CHOICES = { approve_run: "Approve and run", save: "Save without running", reject: "Reject", stop: "Stop" };
+export const CHOICES = { approve_run: "Approve and run", save: "Save without running", reject: "Reject", stop: "Stop",
+                         resume: "Resume" };
+// While a task's job waits for a changed envelope, the same two clicks continue it or end it.
+export const LOOP_CHOICES = { approve_run: "Approve the change and continue", reject: "Reject (ends the job)" };
 const KIND = { particles: "particles", volume: "a volume", mask: "a mask", half_maps: "half maps", latents: "latents",
                file: "a file", folder: "a folder" };
 
@@ -21,6 +24,7 @@ export function cardState(task) {
   if (!cur) return null;
   const d = cur.decl;
   const awaiting = task.status === "awaiting" && cur.state === "awaiting";
+  const looping = Boolean(task.loop && task.job_id);          // a task's one job, already started
   const coveredLeft = task.approved_mode === "task" && task.mode === "task"
     ? Math.max(0, (task.max_revisions || 0) - (task.auto_revisions || 0)) : 0;
   const values = cur.values || {};
@@ -39,8 +43,16 @@ export function cardState(task) {
     gpu: cur.gpu_needed ? { reason: cur.gpu_reason || "", ranOn: task.status === "awaiting" ? null
       : (task.gpu != null ? `GPU ${task.gpu}` : "the CPU (no GPU)") } : null,
     missing: cur.missing || [], notes: cur.notes || [],
-    buttons: awaiting && !task.replaced_by ? ["approve_run", "save", "reject"] : [],   // a replaced proposal cannot be approved
-    canStop: ["running", "failed"].includes(task.status),
+    // a replaced proposal cannot be approved; a job waiting on a changed envelope: continue or end it
+    buttons: awaiting && !task.replaced_by ? (looping ? ["approve_run", "reject"] : ["approve_run", "save", "reject"])
+      : task.status === "paused" && looping ? ["resume"] : [],
+    labels: looping ? LOOP_CHOICES : {},
+    canStop: looping ? ["running", "awaiting", "paused"].includes(task.status) && Boolean(task.job)
+      && ACTIVE.includes(task.job.status) : ["running", "failed"].includes(task.status),
+    job: looping && task.job ? `${task.job.name || task.job.id} — ${task.job.status}` : null,
+    attempts: (task.loop_attempts || []).map(attemptLine),
+    budget: looping && task.budget ? budgetLine(task.budget) : null,
+    changes: (task.pending && task.pending.changes) || [],
     // a failed run may come back revised and run without a click, at most this many times
     coveredLeft: ["running", "failed"].includes(task.status) ? coveredLeft : 0,
     versions: props.map((p) => ({ n: p.n, state: p.state, version: p.version || null, job: p.job_id || null,
@@ -54,6 +66,18 @@ export function cardState(task) {
 }
 
 const ACTIVE = ["pending", "queued", "running", "cancelling"];
+// One attempt in a task's job: its version, outcome, why it failed, the end of its log and the change from the
+// version before.
+export function attemptLine(a) {
+  const secs = a.seconds != null ? `, ${a.seconds} s` : "";
+  return { n: a.n, text: `Attempt ${a.n} · version ${a.version} · ${a.outcome}${secs}`, outcome: a.outcome,
+           why: (a.reasons || []).join("; "), note: a.note || "", error: a.error || "", diff: a.diff || "" };
+}
+export function budgetLine(b) {
+  const minutes = (s) => (s / 60).toFixed(1).replace(/\.0$/, "");
+  return `${minutes(Math.max(0, b.run_s - b.used_s))} of ${minutes(b.run_s)} min of run time and `
+    + `${Math.max(0, b.turns - b.used_turns)} of ${b.turns} revisions left`;
+}
 // One run of the task on its card: removed failed attempts keep their log; left ones say why.
 export function runLine(a) {
   const head = `attempt ${a.attempt || "?"} (revision ${a.revision}), job ${a.job_id}`;
