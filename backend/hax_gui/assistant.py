@@ -308,6 +308,7 @@ def guard_new_job(program: str, args: dict, project_dir: str, gpu: Optional[str]
     try:
         if custom_programs.is_custom(program):          # an approved custom program, run again: its own values
             custom_programs.check_new_job(program, args)
+            custom_programs.check_registered(program, args, project_dir)
         else:
             safety.require_new_job(program, args, _schema())
         safety.require_inside(project_dir, "project folder")

@@ -129,7 +129,9 @@ def particles(tmp_path):
         m.set_data(np.zeros((7, 8, 8), np.float32))
     rows = "".join(f"{k + 1:06d}@stack.mrcs 0.0\n" for k in range(7))
     (d / "particles.xmd").write_text("data_\nloop_\n_image\n_angleRot\n" + rows)
-    return d / "particles.xmd"
+    settings_store.update({"scripts_data_folders": [str(d.resolve())]})      # data the chat may give scripts
+    yield d / "particles.xmd"
+    settings_store.update({"scripts_data_folders": []})
 
 
 def approved(proj, d=None, code=SPLIT, network=False, gpu=False):
@@ -162,7 +164,7 @@ def test_settings_need_the_sandbox_and_an_acknowledgement(client, run, scripts_o
 
 
 def test_no_tool_or_assistant_path_changes_the_scripts_settings_or_approves():
-    keys = re.compile(r"scripts_(enabled|network|approval|allow_degraded)")
+    keys = re.compile(r"scripts_(enabled|network|approval|allow_degraded|data_folders)")
     for f in sorted(HAX_GUI.rglob("*.py")):
         rel = f.relative_to(HAX_GUI).as_posix()
         text = f.read_text()
@@ -370,9 +372,8 @@ def test_changed_permissions_or_per_execution_need_a_click(client, run, proj, sc
                 return
             await asyncio.sleep(0.1)
     run(failed())
-    other = tmp_path / "other.xmd"
+    other = particles.parent / "other.xmd"                                  # another input, in registered data
     other.write_text(particles.read_text())
-    (tmp_path / "stack.mrcs").write_bytes((particles.parent / "stack.mrcs").read_bytes())
     moved = run(assistant_scripts.propose(cid, proj["id"], decl("task_two"), SPLIT, {"md": str(other)}, {}, tid))
     assert moved["status"] == "awaiting_approval" and "changes what was approved" in moved["said_to_user"]
     settings_store.update({"scripts_approval": "execution"})

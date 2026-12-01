@@ -767,7 +767,8 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         row("Writes only", c.writes),
         row("Network", c.network ? `yes — ${c.networkReason}` : "no"),
         ...gpuRows,
-        row("Limits", `${c.limits.timeout_s} s, ${c.limits.memory_mb} MB memory, ${c.limits.max_output_mb} MB output`),
+        row("Limits", `${c.limits.timeout_s} s, ${c.limits.memory_mb} MB memory, ${c.limits.max_output_mb} MB output`
+          + (c.limits.max_files ? `, ${c.limits.max_files} files` : "")),
         ...c.missing.map((x) => h("div", { class: "chat-action-warn" }, `⚠ Not protected here: ${x}`)),
         ...c.notes.map((x) => h("div", { class: "chat-action-warn" }, x)),
         c.message ? h("div", { class: "chat-wf-why" }, c.message) : null,

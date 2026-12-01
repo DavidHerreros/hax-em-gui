@@ -109,7 +109,7 @@ def max_jobs_per_gpu() -> int:
 
 
 SCRIPTS_DEFAULTS = {"scripts_enabled": False, "scripts_network": False, "scripts_approval": "task",
-                    "scripts_allow_degraded": False}
+                    "scripts_allow_degraded": False, "scripts_data_folders": []}
 SCRIPTS_APPROVAL = ("task", "execution")
 
 
@@ -123,6 +123,8 @@ def scripts() -> dict[str, Any]:
     out["scripts_network"] = out["scripts_network"] and out["scripts_enabled"]
     if out["scripts_approval"] not in SCRIPTS_APPROVAL:
         out["scripts_approval"] = "task"
+    folders = out["scripts_data_folders"]
+    out["scripts_data_folders"] = [p for p in folders if isinstance(p, str)] if isinstance(folders, list) else []
     return out
 
 

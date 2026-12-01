@@ -4,6 +4,7 @@
 import { h, clear, append } from "../h.js";
 import { api } from "../api.js";
 import { errText } from "../toast.js";
+import { openFilePicker } from "./filePicker.js";
 
 export function ScriptsBlock() {
   const root = h("div", { id: "setting-scripts", style: { marginTop: "22px" } });
@@ -16,6 +17,10 @@ export function ScriptsBlock() {
   async function put(body) {
     try { s = await api.putScripts(body); msg = null; ack = false; }
     catch (e) { msg = errText(e); }
+    render();
+  }
+  async function folders(call) {
+    try { s = await call; msg = null; } catch (e) { msg = errText(e); }
     render();
   }
   function toggle(label, checked, disabled, onchange) {
@@ -57,6 +62,15 @@ export function ScriptsBlock() {
       sb.gpu ? h("div", { class: "field-help", style: { marginTop: "8px" } }, `GPU: ${sb.gpu}`) : null,
       sb.available ? h("details", { style: { marginTop: "10px" } }, h("summary", { class: "muted" }, "What the sandbox enforces here"),
         h("pre", { class: "chat-code" }, sb.text || "")) : null,
+      h("h4", { class: "section", style: { fontSize: "14px", marginTop: "14px" } }, "Data folders scripts may read"),
+      h("p", { class: "field-help", style: { margin: "0 0 6px" } },
+        "Scripts, built-in operations and saved tools the assistant launches may read the project, the data its jobs "
+        + "already use, and these folders; any other path it gives them is refused. Your own launches are not limited."),
+      ...(s.scripts_data_folders || []).map((f) => h("div", { class: "row", style: { gap: "8px", alignItems: "center" } },
+        h("span", { class: "mono small" }, f),
+        h("button", { class: "btn small", style: { marginLeft: "auto" }, onclick: () => folders(api.removeDataFolder(f)) }, "Remove"))),
+      h("button", { class: "btn small", onclick: () => openFilePicker("directory", (p) => folders(api.addDataFolder(p))) },
+        "Add folder"),
       h("h4", { class: "section", style: { fontSize: "14px", marginTop: "14px" } }, "Saved tools"),
       h("p", { class: "field-help", style: { margin: "0 0 6px" } },
         "Approved custom programs you saved with “Save as tool” on their job's page. They are listed in every project "

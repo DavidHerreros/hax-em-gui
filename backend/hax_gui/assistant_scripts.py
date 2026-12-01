@@ -107,8 +107,12 @@ def check(project_id: str, decl: dict, code: str, values: dict, params: dict) ->
         reads = custom.read_paths(folder, decl, values)
     except custom.AccessError as e:
         raise ScriptError(str(e)) from None
+    given = [p for v in values.values() for p in (v if isinstance(v, list) else [v])]
+    bad = custom_programs.unregistered(folder, given)
+    if bad:
+        raise ScriptError(custom_programs.NOT_REGISTERED.format(path=bad[0]))
     network = bool(decl["needs"]["network"] and s["scripts_network"])
-    limits = {k: decl["needs"][k] for k in ("timeout_s", "memory_mb", "max_output_mb")}
+    limits = {k: decl["needs"][k] for k in ("timeout_s", "memory_mb", "max_output_mb", "max_files")}
     policy = sandbox.Policy(read=[], write="/nonexistent", network=network, memory_mb=limits["memory_mb"])
     notes = []
     if decl["needs"]["network"] and not network:
@@ -412,7 +416,7 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
         f"inputs [{{name, type, required, help}}] with type one of {kinds}, params [{{name, type (integer, number, "
         "string, boolean, enum), default, choices, help}], outputs [{name, type (" + ", ".join(OUTPUT_TYPES)
         + " or null), path (relative to the output folder; half_maps: a list of two), help}], needs {network, gpu, "
-        "timeout_s, memory_mb, max_output_mb}")}
+        "timeout_s, memory_mb, max_output_mb, max_files}")}
     task_arg = {"type": "string", "description": "the task id of a script you revise after a failed run; omit for a "
                                                  "new script"}
     proj = {"type": "string", "description": "the GUI project (name or id); omit for the chat's project"}

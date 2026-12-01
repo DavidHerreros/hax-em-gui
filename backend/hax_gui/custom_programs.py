@@ -313,7 +313,9 @@ def sandbox_status() -> dict[str, Any]:
 BUILTIN_NOTE = ("Built-in metadata operations (builtin.metadata_split, _filter, _sample, _merge; see "
                 "list_custom_programs) split, filter, sample and merge particle sets: launch them with launch_job or "
                 "as workflow steps, like hax programs. Prefer a built-in operation, then a saved tool (tool.*), then a "
-                "new script.")
+                "new script. A script, built-in or saved tool may only be given the project's data as inputs: files "
+                "in the project, data its jobs already use, and folders the user added in Settings → Assistant → "
+                "Scripts; any other path is refused, so ask the user to add its folder there.")
 
 
 def scripts_note() -> str:
@@ -408,6 +410,112 @@ def needs_click(name: str, args: dict[str, Any], project_dir) -> dict[str, Any] 
         reads = [str(project_dir), *_values(prog, args)]
     return {"network": network, "outside": outside, "reads": reads, "gpu": gpu,
             "gpu_reason": prog.decl["needs"].get("gpu_reason", "")}
+
+
+# ── data the chat model may give a sandboxed program ─────────────────────────
+# An input path the MODEL gives a custom, built-in or saved-tool program must be registered data of its project:
+# inside the project folder; a path its jobs already take as a path argument (a file registers itself only, a
+# folder its contents, particle metadata also the folders of the image stacks it references); or inside a folder
+# the user added in Settings → Assistant → Scripts. Paths are compared resolved, so a link cannot bring another
+# one in. The user's own launches are not checked: what they use becomes data the project's jobs use.
+NOT_REGISTERED = ("{path} is not registered data of this project: scripts may read the project, data its jobs "
+                  "already use, and folders the user added in Settings → Assistant → Scripts. Ask the user to add "
+                  "its folder there.")
+_stack_folders_cache: dict[tuple, list] = {}
+
+
+def _inside(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def _stack_folders(md: str) -> list[str]:
+    """The image folders of a particle metadata file, read once per version of the file."""
+    try:
+        st = os.stat(md)
+    except OSError:
+        return []
+    key = (md, st.st_mtime_ns, st.st_size)
+    if key not in _stack_folders_cache:
+        try:
+            _stack_folders_cache[key] = _pkg().metadata.stack_folders(md)
+        except (OSError, UnicodeError, ValueError):
+            _stack_folders_cache[key] = []
+    return _stack_folders_cache[key]
+
+
+def job_paths(project_id: str) -> tuple[set, set]:
+    """(files, folders) the project's jobs take as path arguments, resolved and existing."""
+    from . import registry
+    from .jobs import manager
+    raw, fields = set(), {}
+    for job in manager.list_for_project(project_id):
+        prog = job.get("program")
+        if prog not in fields:     # its own run folder is in the project anyway
+            schema = registry.get_schema(prog) if isinstance(prog, str) else None
+            out = registry.output_arg(prog) if schema else None
+            fields[prog] = [f["name"] for f in (schema or {}).get("fields", [])
+                            if (f.get("widget") == "path" or f.get("path_kind")) and f["name"] != out]
+        for name in fields[prog]:
+            v = (job.get("args") or {}).get(name)
+            raw.update(p for p in (v if isinstance(v, list) else [v]) if isinstance(p, str) and os.path.isabs(p))
+    files, folders = set(), set()
+    for real in {os.path.realpath(p) for p in raw}:
+        (folders if os.path.isdir(real) else files if os.path.isfile(real) else set()).add(real)
+    return files, folders
+
+
+def _project_folder(project_dir) -> str | None:
+    """``project_dir`` resolved, when it is a project's folder (not, say, the projects root)."""
+    if not project_dir:
+        return None
+    try:
+        folder = projects.dir_for(Path(project_dir).name)
+    except projects.ProjectsRootUnset:
+        return None
+    real = os.path.realpath(project_dir)
+    return real if folder is not None and os.path.realpath(folder) == real else None
+
+
+def unregistered(project_dir, paths: list) -> list[str]:
+    """The ``paths`` that are not registered data of the project in ``project_dir`` (None, or a folder that is not
+    a project, as for a workflow into a new project: only the Settings folders count)."""
+    project = _project_folder(project_dir)
+    real = {p: os.path.realpath(p) if isinstance(p, str) and os.path.isabs(p) else None for p in paths}
+    folders = ([project] if project else []) + settings_store.scripts()["scripts_data_folders"]
+    left = [p for p in paths if real[p] is None or not any(_inside(real[p], f) for f in folders)]
+    if not left or project is None:
+        return left
+    files, dirs = job_paths(Path(project).name)
+    left = [p for p in left if real[p] is None or not (real[p] in files or any(_inside(real[p], d) for d in dirs))]
+    if left:
+        stacks = {f for md in files if md.lower().endswith(_pkg().metadata.SUFFIXES) for f in _stack_folders(md)}
+        left = [p for p in left if real[p] is None or not any(_inside(real[p], f) for f in stacks)]
+    return left
+
+
+def check_registered(name: str, args: dict[str, Any], project_dir) -> None:
+    """CustomError naming an input of ``name`` in ``args`` that is not registered data of the project."""
+    prog = program(name)
+    bad = unregistered(project_dir, _values(prog, args)) if prog is not None else []
+    if bad:
+        raise CustomError(NOT_REGISTERED.format(path=bad[0]))
+
+
+def data_folder(path: Any) -> str:
+    """``path`` resolved, if the user may add it as a data folder scripts may read; CustomError otherwise."""
+    if not isinstance(path, str) or "\0" in path or not os.path.isabs(path.strip()):
+        raise CustomError("give the absolute path of a folder")
+    real = os.path.realpath(path.strip())
+    home = os.path.realpath(os.path.expanduser("~"))
+    from hax_assistant.custom import access
+    from hax_assistant.sandbox.policy import too_broad
+    if real == "/" or _inside(home, real) or too_broad(real):
+        raise CustomError(f"{real} is / or holds a home folder: add the folder that holds the data")
+    if access._hidden_in_home(real):
+        raise CustomError(f"{real} is a hidden folder of your home (keys and settings live there)")
+    if not os.path.isdir(real):
+        raise CustomError(f"{real} is not an existing folder")
+    return real
 
 
 def click_text(check: dict[str, Any]) -> str:

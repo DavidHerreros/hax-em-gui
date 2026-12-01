@@ -69,7 +69,7 @@ def test_builtins_are_listed_and_build_with_scripts_off(client, run, proj, scrip
                         "/projects/p1"] and "--gpu" not in argv
     custom_programs.check_new_job("builtin.metadata_sample", {"md": "/d/p.xmd", "n": 3})       # scripts off: fine
     from hax_gui import assistant as bridge
-    bridge.guard_new_job("builtin.metadata_sample", {"md": "/d/p.xmd", "n": 3}, str(proj["dir"]))
+    bridge.guard_new_job("builtin.metadata_sample", {"md": str(proj["dir"] / "p.xmd"), "n": 3}, str(proj["dir"]))
     with pytest.raises(bridge.Refused, match="not an input or param"):
         bridge.guard_new_job("builtin.metadata_sample", {"md": "/d/p.xmd", "code": "x"}, str(proj["dir"]))
     from hax_gui import slurm

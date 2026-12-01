@@ -250,6 +250,10 @@ api.assistantConfig = () => req("/api/assistant/config");
 // Custom scripts: the user's switches, the approval card's task and decisions, a custom job's output checks.
 api.scriptsStatus = () => req("/api/assistant/scripts");
 api.putScripts = (data) => req("/api/assistant/scripts", { method: "PUT", body: JSON.stringify(data) });
+// Folders whose data the chat may give scripts, built-ins and saved tools (an entry is removed from the list only).
+api.addDataFolder = (path) => req("/api/assistant/scripts/data-folders", { method: "POST", body: JSON.stringify({ path }) });
+api.removeDataFolder = (path) =>
+  req("/api/assistant/scripts/data-folders/remove", { method: "POST", body: JSON.stringify({ path }) });
 api.scriptTask = (id) => req(`/api/assistant/scripts/tasks/${encodeURIComponent(id)}`);
 api.scriptDecide = (id, choice, gpu = null) =>
   req(`/api/assistant/scripts/tasks/${encodeURIComponent(id)}/decide`, { method: "POST", body: JSON.stringify({ choice, gpu }) });

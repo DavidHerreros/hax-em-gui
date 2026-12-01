@@ -389,6 +389,16 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         except ValueError:
             return None
 
+    def job_refusal(a: dict) -> str | None:
+        """Why a sandboxed program may not take these inputs from the model (asked before any confirmation)."""
+        if not custom_programs.is_custom(a.get("program")):
+            return None
+        try:
+            custom_programs.check_registered(a["program"], a.get("args") or {}, projects.dir_for(job_project(a)))
+        except custom_programs.CustomError as e:
+            return str(e)
+        return None
+
     def describe_job(a: dict) -> str:
         flags = " ".join(f"--{k} {v}" for k, v in (a.get("args") or {}).items())
         try:
@@ -528,6 +538,18 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         return (f"create and start the workflow “{a.get('name')}” in {where} (its steps run as new jobs there; "
                 "nothing that exists is changed):\n" + "\n".join(lines)
                 + (f"\nIt has errors, so it would not be created: {'; '.join(errors)}" if errors else "") + then_line(a))
+
+    def workflow_refusal(a: dict) -> str | None:
+        """The first sandboxed step whose inputs the model may not give (asked before any confirmation)."""
+        pid = graph_project(a.get("project"))
+        for n in a.get("steps") or []:
+            if custom_programs.is_custom(n.get("program")):
+                try:
+                    custom_programs.check_registered(n["program"], n.get("args") or {},
+                                                     projects.dir_for(pid) if pid else None)
+                except custom_programs.CustomError as e:
+                    return f"step {n.get('id')}: {e}"
+        return None
 
     def workflow_clicks(a: dict) -> list:
         """The custom steps of a designed workflow that make its launch ask the user at every level."""
@@ -772,7 +794,7 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                             "is not a step: after the predict job, use select_states and launch_job.",
                   {"name": {"type": "string", "description": "workflow name"}, **graph_args, "then": then_arg},
                   ["name", "steps"]),
-             launch_custom_workflow, side_effect="launch", describe=describe_custom,
+             launch_custom_workflow, side_effect="launch", describe=describe_custom, refuse=workflow_refusal,
              # a custom step reading unapproved data asks; one that may use a GPU asks which, in the tool itself
              owned=lambda a: not (clicks := workflow_clicks(a)) or any(c["gpu"] for _, _, c in clicks)),
         Tool(spec("select_states", "Pick representative states of a run's latent space (KMeans on the predicted "
@@ -796,7 +818,7 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                                                 "chat's project, or the project its paths are in"},
                    "name": {"type": "string", "description": "job name"},
                    "gpu": {"type": "string", "description": "GPU index"}, "then": then_arg}, ["program", "args"]),
-             launch_job, side_effect="launch", describe=describe_job,
+             launch_job, side_effect="launch", describe=describe_job, refuse=job_refusal,
              # a custom program reading unapproved data asks; one that may use a GPU asks which, in the tool itself
              owned=lambda a: not (c := job_click(a)) or c["gpu"]),
         Tool(spec("stop_run", "Stop a job of the GUI (its run folder and checkpoint are kept). A project or "

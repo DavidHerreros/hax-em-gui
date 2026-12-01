@@ -65,6 +65,30 @@ def scripts_update(body: ScriptsSettings) -> dict[str, Any]:
     return _status()
 
 
+class DataFolder(BaseModel):
+    path: str
+
+
+@router.post("/api/assistant/scripts/data-folders", dependencies=[Depends(auth)])
+def add_data_folder(body: DataFolder) -> dict[str, Any]:
+    """Add a folder whose data scripts, built-ins and saved tools may be given by the chat (stored resolved)."""
+    try:
+        real = custom_programs.data_folder(body.path)
+    except custom_programs.CustomError as e:
+        raise HTTPException(422, str(e)) from None
+    folders = settings_store.scripts()["scripts_data_folders"]
+    settings_store.update({"scripts_data_folders": sorted(set(folders) | {real})})
+    return _status()
+
+
+@router.post("/api/assistant/scripts/data-folders/remove", dependencies=[Depends(auth)])
+def remove_data_folder(body: DataFolder) -> dict[str, Any]:
+    """Take a folder off that list (an entry of the list only: nothing on disk is touched)."""
+    folders = settings_store.scripts()["scripts_data_folders"]
+    settings_store.update({"scripts_data_folders": [f for f in folders if f != body.path]})
+    return _status()
+
+
 @router.get("/api/assistant/scripts/tasks/{task_id}", dependencies=[Depends(auth)])
 def script_task(task_id: str) -> dict[str, Any]:
     task = assistant_scripts.get(task_id)
