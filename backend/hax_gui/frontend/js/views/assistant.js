@@ -26,6 +26,7 @@ import { loadCommands, customCommands, findCommand, expandCommand, onCommandsCha
 import { setFloating } from "./assistantFloat.js";
 import { onJobEvent } from "../events.js";
 import { cardState, CHOICES, gpuChoice } from "./scriptCardState.js";
+import { fileChip, isImage, showable, refusal, rememberThumb, MAX_FILES, PRIVACY, NO_PROJECT, NOT_SHOWN } from "./chatFiles.js";
 
 const GREETING =
   "Hi! I can help you pick programs and parameters, explain options from the docs, "
@@ -46,6 +47,7 @@ function blankChat(project) {
     history: [],             // {role, content}
     attachedRun: null,       // {job_id,label,has_*} attached-run context (primary: full artifacts)
     extraRuns: [],           // more attached runs (MAX_ATTACHED in all): each read like the first
+    files: [],               // files picked for the next message: {file, name, size, url (an image's preview)}
     // live turn state (an in-flight answer)
     streaming: false,
     turn: 0,                 // client turn id (echoed on the server's done)
@@ -205,9 +207,10 @@ function ensureSocket(c) {
 
 // `shown` is what the bubble displays when the text is a command's expanded prompt.
 // Sent mid-turn, it interrupts that turn (kept, marked stopped) and the server starts this one at once.
-function sendMessage(c, text, { shown, noAct } = {}) {
+function sendMessage(c, text, { shown, noAct, attachments } = {}) {
   stopTurn(c);
-  c.history.push(shown ? { role: "user", content: text, shown } : { role: "user", content: text });
+  c.history.push({ role: "user", content: text, ...(shown ? { shown } : {}),
+                   ...(attachments && attachments.length ? { attachments } : {}) });
   c.turnNoAct = Boolean(noAct);
   c.streaming = true;
   c.turn = (c.turn || 0) + 1;
@@ -216,7 +219,8 @@ function sendMessage(c, text, { shown, noAct } = {}) {
   c.liveActions = [];
   c.stopped = false;
   c.liveError = null;
-  const payload = { messages: c.history.map(({ role, content }) => ({ role, content })),
+  // a message's attached files go as their stored names; the server resolves them in the chat's folder
+  const payload = { messages: c.history.map(({ role, content, attachments: a }) => (a ? { role, content, attachments: a } : { role, content })),
                     grounded: ctrl.grounded, turn: c.turn, project_id: c.project || null };
   const here = describeRoute();
   if (here.jobId) payload.route_job_id = here.jobId;   // "stop the run" on a job's page means that job
@@ -363,6 +367,8 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     reindexBtn.style.display = s.available ? "" : "none";
     autonomySeg.style.display = s.available && s.autonomy ? "" : "none";
     if (s.autonomy) showAutonomy(s.autonomy);
+    seesImages = s.available ? Boolean(s.vision) : null;
+    renderFiles();
     workspaceError = (s.available && s.workspace_error) || null;
     wsWarn.textContent = workspaceError ? "⚠ assistant actions off" : "";
     wsWarn.title = workspaceError || "";
@@ -371,6 +377,59 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
 
   // ── attach a run (explicit): scope to the chat's project when it has one ──
   const attachRow = h("div", { class: "chat-attach" });
+  // ── attach files: picked or dropped, uploaded when the message is sent ──
+  const fileRow = h("div", { class: "chat-files" });
+  let fileError = null, uploading = false, seesImages = null;
+  const filePick = h("input", { type: "file", multiple: true, style: { display: "none" },
+    onchange: (e) => { addFiles(e.target.files); e.target.value = ""; } });
+  function addFiles(list) {
+    fileError = null;
+    for (const file of list || []) {
+      const why = refusal(file, active.files.length);
+      if (why) { fileError = why; continue; }
+      active.files.push({ file, name: file.name, size: file.size, url: showable(file.name) ? URL.createObjectURL(file) : null });
+    }
+    renderFiles();
+  }
+  function renderFiles() {
+    const c = active;
+    fileRow.replaceChildren();
+    const blind = seesImages === false && c.files.some((f) => isImage(f.name));
+    if (c.files.length) {
+      fileRow.append(h("div", { class: "chat-file-chips" }, ...c.files.map((f) => fileChip(f, {
+        url: f.url, warn: seesImages === false && isImage(f.name) ? NOT_SHOWN : null,
+        onRemove: uploading ? null : () => { c.files = c.files.filter((x) => x !== f); if (f.url) URL.revokeObjectURL(f.url); renderFiles(); } }))));
+      fileRow.append(h("div", { class: "chat-file-note" }, icon("eye", 12),
+        h("span", null, uploading ? "Uploading…" : [PRIVACY, c.project ? "" : NO_PROJECT, blind ? NOT_SHOWN : ""].filter(Boolean).join(" "))));
+    }
+    if (fileError) fileRow.append(h("div", { class: "chat-file-error", role: "alert" }, fileError));
+  }
+  // Uploads the picked files into the chat (created first if new), then sends the message with their references.
+  async function sendFiles(c, text) {
+    const files = c.files.slice();
+    uploading = true; fileError = null; sendBtn.disabled = true; renderFiles();
+    try {
+      const made = c.saving.then(async () => {
+        if (!c.id) c.id = (await api.createChat(c.project || null, (text || files[0].name).slice(0, 60))).id;
+      });
+      c.saving = made.catch(() => {});
+      await made;
+      const refs = [];
+      for (const f of files) {
+        const r = await api.uploadChatAttachment(c.id, f.file);
+        rememberThumb(c.id, r.id, f.url);
+        refs.push({ id: r.id, name: r.name, size: r.size, kind: r.kind });
+      }
+      c.files = c.files.filter((f) => !files.includes(f));
+      sendMessage(c, text, { attachments: refs });
+    } catch (e) {
+      fileError = `Not sent: ${errText(e)}`;
+      if (!input.value) { input.value = text; autosize(); }
+    } finally {
+      uploading = false; sendBtn.disabled = false;
+      if (c === active) renderFiles();
+    }
+  }
   async function loadJobs() {
     try { jobsCache = await api.jobs(); } catch { jobsCache = []; }
   }
@@ -412,6 +471,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   }
   function renderAttachRow() {
     attachRow.replaceChildren();
+    renderFiles();
     renderContext();
     if (active.attachedRun) {
       const ar = active.attachedRun;
@@ -500,13 +560,16 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   });
 
   // ── conversation rendering ────────────────────────────────────────────
-  function bubble(role, text, shown) {
+  function bubble(role, text, shown, files) {
     const body = h("div", { class: "chat-body" });
     const cmd = shown && /^(\/\S+)\s*([\s\S]*)$/.exec(shown);
     if (cmd) { body.title = text; body.append(h("code", { class: "chat-cmd" }, cmd[1]), cmd[2] ? " " + cmd[2] : ""); }
     else if (role === "user") body.textContent = text;
     else body.replaceChildren(renderMarkdown(text));
-    log.appendChild(h("div", { class: `chat-msg ${role}` }, body));
+    const chips = files && files.length
+      ? h("div", { class: "chat-msg-files" }, ...files.map((r) => fileChip(r, { chatId: active.id }))) : null;
+    if (chips && !text) body.style.display = "none";
+    log.appendChild(h("div", { class: `chat-msg ${role}` }, body, chips));
     log.scrollTop = log.scrollHeight;
     return body;
   }
@@ -517,7 +580,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     current = currentActivity = questionCard = null;
     if (!active.history.length && !active.streaming) { bubble("assistant", GREETING); }
     else for (const m of active.history) {
-      bubble(m.role, m.content, m.shown);
+      bubble(m.role, m.content, m.shown, m.attachments);
       if (m.watch) findingCard(m);
       if (m.next && !m.next.used) nextStepCard(m);
       if (m.script) scriptCard(m);
@@ -1223,10 +1286,12 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
       menu.close();
       return;
     }
-    if (!text) return;
+    if (!text && !active.files.length) return;
+    if (uploading) return;
     input.value = "";
     autosize();
-    if (answerPending && active.liveQuestion) { answerPending(text); return; }   // an answer, not a new request
+    if (text && answerPending && active.liveQuestion) { answerPending(text); return; }   // an answer, not a new request
+    if (active.files.length) { sendFiles(active, text); return; }    // uploaded first, then sent with them
     sendMessage(active, text);   // the chat's history + socket turn; onSend renders
   }
 
@@ -1234,7 +1299,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   const hooks = {
     onSend() {
       const last = active.history[active.history.length - 1];
-      if (last && last.role === "user") bubble("user", last.content, last.shown);
+      if (last && last.role === "user") bubble("user", last.content, last.shown, last.attachments);
       startLiveTurn();
       setComposerMode();
     },
@@ -1423,11 +1488,22 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
             onclick: () => setFloating(true) }, icon("float", 14), "Float")));
   const tool = (name, title, fn, label) => h("button", { class: "chat-tool", title, "aria-label": title,
     onmousedown: (e) => e.preventDefault(), onclick: fn }, icon(name, 16), label || null);
-  const composer = h("div", { class: "chat-composer" }, menu.el, attachRow, input,
+  const composer = h("div", { class: "chat-composer" }, menu.el, fileRow, attachRow, input, filePick,
     h("div", { class: "chat-tools" },
       tool("paperclip", "Attach runs (up to 8): the assistant gets a summary of each and analyses what your question needs", openRunPicker),
+      tool("file", `Attach files or images (up to ${MAX_FILES} per message, 20 MB each; or drop them here). ${PRIVACY}`,
+        () => filePick.click(), compact ? null : "Files"),
       tool("slash", "Commands", () => { input.value = "/"; input.focus(); menu.update("/"); }, "Commands"),
       groundBtn, h("span", { class: "vwin-spacer" }), stopBtn, sendBtn));
+  const dragging = (e) => [...((e.dataTransfer && e.dataTransfer.types) || [])].includes("Files");
+  composer.addEventListener("dragover", (e) => { if (!dragging(e)) return; e.preventDefault(); composer.classList.add("drop"); });
+  composer.addEventListener("dragleave", (e) => { if (!composer.contains(e.relatedTarget)) composer.classList.remove("drop"); });
+  composer.addEventListener("drop", (e) => {
+    composer.classList.remove("drop");
+    if (!e.dataTransfer || !e.dataTransfer.files.length) return;
+    e.preventDefault();
+    addFiles(e.dataTransfer.files);
+  });
   const main = h("div", { class: "chat-main" }, header, compact ? contextRow : statusLine, log, quickRow, composer);
   const el = h("div", { class: "view chat-view" + (compact ? " compact" : "") }, compact ? null : sidebar, main);
 

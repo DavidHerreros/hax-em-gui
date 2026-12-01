@@ -9,17 +9,19 @@ import threading
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .. import assistant as assistant_bridge
 from .. import assistant_actions, assistant_continue, assistant_monitor, assistant_scripts, assistant_tools
+from .. import assistant_attachments
 from .. import assistant_workflows
 from .. import gpus as gpus_mod
 from .. import chats as chat_store
 from .. import ollama as ollama_manager_mod
 from ..config import is_loopback_host, settings
 from ..jobs import manager
+from ..projects import ProjectsRootUnset
 from .artifacts import _resolve_run_artifacts
 from .shared import auth, ws_authorized as _ws_authorized
 
@@ -77,6 +79,7 @@ class ConfigBody(BaseModel):
     embed_model: Optional[str] = None
     embed_base_url: Optional[str] = None
     docs: Optional[str] = None
+    vision: Optional[str] = None            # does the chat model see images: auto | on | off (for that model)
 
 
 class KeyBody(BaseModel):
@@ -608,9 +611,12 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
                     tools = assistant_tools.chat_tools(loop, interaction, cancel, project_id, chat_id, report=report,
                                                        started=started)
                     known = assistant_bridge.project_notes(project_id)     # the project's notes, as background
+                    files = assistant_attachments.resolve(chat_store.manager.get(chat_id) if chat_id else None,
+                                                          messages)           # stored names -> the chat's files
                     gen = assistant_bridge.stream_events(messages, grounded=grounded, run=run,
                                                          **({"runs": runs} if len(runs) > 1 else {}),
                                                          **({"project_notes": known} if known else {}),
+                                                         **({"attachments": files} if files else {}),
                                                          allow_actions=allow_actions,
                                                          interaction=interaction, tools=tools)
                     for ev in gen:
@@ -737,6 +743,45 @@ def delete_chat(cid: str) -> dict[str, Any]:
     if not chat_store.manager.delete(cid):
         raise HTTPException(status_code=404, detail="chat not found")
     return {"ok": True}
+
+
+# -- files attached to chat messages (the user's uploads; stored server-side, referred to by name) --
+@router.post("/api/chats/{cid}/attachments", dependencies=[Depends(auth)])
+async def upload_attachment(cid: str, request: Request, name: str = "") -> dict[str, Any]:
+    """The request body is the raw file (no multipart), at most MAX_FILE_BYTES, counted while it streams; ``name``
+    is what the user's file is called (sanitised here)."""
+    chat = chat_store.manager.get(cid)
+    if chat is None:
+        raise HTTPException(status_code=404, detail="chat not found")
+    cap = assistant_attachments.MAX_FILE_BYTES
+    too_big = HTTPException(status_code=413, detail=f"the file is larger than {cap // 2**20} MB")
+    if (request.headers.get("content-length") or "0").isdigit() and int(request.headers["content-length"]) > cap:
+        raise too_big
+    data = bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > cap:
+            raise too_big
+    try:
+        return await asyncio.to_thread(assistant_attachments.store, chat, name, bytes(data))
+    except assistant_attachments.AttachmentError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    except ProjectsRootUnset as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@router.get("/api/chats/{cid}/attachments/{stored}", dependencies=[Depends(auth)])
+def attachment_image(cid: str, stored: str) -> Response:
+    """An attached image, for its thumbnail in the chat (images only)."""
+    chat = chat_store.manager.get(cid)
+    if chat is None:
+        raise HTTPException(status_code=404, detail="chat not found")
+    try:
+        data, media = assistant_attachments.read_image(chat, stored)
+    except (assistant_attachments.AttachmentError, OSError):
+        raise HTTPException(status_code=404, detail="no such attached image")
+    return Response(content=data, media_type=media, headers={"X-Content-Type-Options": "nosniff",
+                                                             "Cache-Control": "private, max-age=3600"})
 
 
 

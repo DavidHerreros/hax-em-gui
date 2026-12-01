@@ -7,7 +7,7 @@ import { errorBox } from "./ui.js";
 import { openFilePicker } from "./filePicker.js";
 import { ScriptsBlock } from "./scriptsSettings.js";
 
-const FIELDS = ["backend", "base_url", "model", "embed_model", "embed_base_url", "docs"];
+const FIELDS = ["backend", "base_url", "model", "embed_model", "embed_base_url", "docs", "vision"];
 const PROVIDERS = [["ollama", "Ollama"], ["openai", "OpenAI-compatible"]];
 const URL_HELP = {
   ollama: "An Ollama server. On this machine the GUI starts it when it isn't running.",
@@ -54,7 +54,7 @@ export function AssistantSettings() {
       h("p", { class: "field-help", style: { margin: "0 0 16px" } },
         "Which model the assistant uses and where it reads the docs. Applies to new messages; open chats keep their history."),
       h("div", { class: "asst-fields" },
-        providerField(), endpointField(), keyField(), modelField("model"), embedSourceField(), modelField("embed_model"), docsField()),
+        providerField(), endpointField(), keyField(), modelField("model"), visionField(), embedSourceField(), modelField("embed_model"), docsField()),
       h("div", { class: "row", style: { marginTop: "20px", gap: "10px", flexWrap: "wrap" } },
         h("button", { class: "btn", onclick: save }, icon("check", 18), h("span", null, "Save")),
         h("button", { class: "btn secondary", onclick: refresh, disabled: loading }, icon("refresh", 15),
@@ -210,6 +210,7 @@ export function AssistantSettings() {
         h("option", { value: id, selected: !other[key] && id === cur }, id))));
     }
     sel.append(h("option", { value: "__other", selected: other[key] }, "Other…"));
+    if (chat) sel.addEventListener("change", () => { if (!locked("vision")) { v.vision = (cfg.vision_models || {})[v.model] || "auto"; render(); } });
     const parts = [label(name, key),
       h("div", { class: "asst-row" }, sel,
         h("button", { class: "btn-icon", title: "List the models again", onclick: refresh, disabled: loading }, icon("refresh", 16)))];
@@ -237,6 +238,26 @@ export function AssistantSettings() {
       parts.push(status("warn", "This endpoint lists no embedding models, so docs search can't run. Take embeddings from this machine's Ollama instead."));
     }
     return h("div", null, ...parts);
+  }
+
+  // Whether the chat model sees attached images; saved for this model only.
+  function visionField() {
+    if (locked("vision")) return h("div", null, label("sees images", "vision"), lockBox("vision", v.vision));
+    const res = lists && lists.chat;
+    const m = res && res.ok ? res.chat.find((x) => x.id === v.model) : null;
+    const listed = m && m.caps.includes("vision");
+    const mode = v.vision || "auto";
+    return h("div", null, label("sees images", "vision"),
+      h("div", { class: "chat-seg", role: "group", "aria-label": "Sees images", style: { display: "inline-flex" } },
+        ...[["auto", "Automatic"], ["on", "Yes"], ["off", "No"]].map(([k, name]) => h("button", {
+          class: mode === k ? "active" : null, "aria-pressed": String(mode === k),
+          onclick: () => { v.vision = k; render(); },
+        }, name))),
+      h("p", { class: "field-help" }, mode === "auto"
+        ? (listed ? "Automatic: this model lists vision, so attached images are shown to it."
+          : "Automatic: images go only to an Ollama model that lists vision; any other model gets the file's name and size. Choose Yes for a hosted model that sees images.")
+        : mode === "on" ? "Attached images are shown to this model (downscaled to 1568 px)." : "Attached images are never shown to this model; it gets their name and size.",
+        " Saved for this model only."));
   }
 
   function embedSourceField() {

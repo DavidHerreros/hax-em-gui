@@ -377,6 +377,12 @@ api.createChat = (projectId, title) =>
   req("/api/chats", { method: "POST", body: JSON.stringify({ project_id: projectId || null, title: title || null }) });
 api.updateChat = (id, body) => req(`/api/chats/${id}`, { method: "PUT", body: JSON.stringify(body) });
 api.deleteChat = (id) => req(`/api/chats/${id}`, { method: "DELETE" });
+// A file attached to a chat message: the raw bytes (no multipart); the server picks the folder and the name.
+api.uploadChatAttachment = (chatId, file) => req(
+  `/api/chats/${encodeURIComponent(chatId)}/attachments?name=${encodeURIComponent(file.name)}`,
+  { method: "POST", body: file, headers: { "Content-Type": "application/octet-stream" } });
+api.chatAttachmentImage = (chatId, id) =>
+  blob(`/api/chats/${encodeURIComponent(chatId)}/attachments/${encodeURIComponent(id)}`);
 
 // Open a chat socket. Send full-history requests via send({messages, grounded});
 // tokens arrive through onToken, then onDone; onError on failure. Returns

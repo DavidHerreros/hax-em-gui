@@ -120,7 +120,8 @@ def set_autonomy(level: str) -> dict:
 # -- provider settings (Settings page) --------------------------------------
 _ENV_VARS = {"backend": "HAX_ASSISTANT_BACKEND", "base_url": "HAX_ASSISTANT_BASE_URL",
              "model": "HAX_ASSISTANT_MODEL", "embed_model": "HAX_ASSISTANT_EMBED_MODEL",
-             "embed_base_url": "HAX_ASSISTANT_EMBED_BASE_URL", "docs": "HAX_ASSISTANT_DOCS"}
+             "embed_base_url": "HAX_ASSISTANT_EMBED_BASE_URL", "docs": "HAX_ASSISTANT_DOCS",
+             "vision": "HAX_ASSISTANT_VISION"}
 
 
 def reset_session() -> None:
@@ -141,7 +142,8 @@ def get_config() -> dict:
     index = _session.index if _session is not None else None
     return {
         "values": {"backend": s.backend, "base_url": s.base_url, "model": s.model, "embed_model": s.embed_model,
-                   "embed_base_url": s.embed_base_url or "", "docs": s.docs_path or "auto"},
+                   "embed_base_url": s.embed_base_url or "", "docs": s.docs_path or "auto", "vision": s.vision},
+        "vision_models": _saved_vision(config),
         "sources": {k: s.sources.get(k, "default") for k in _ENV_VARS},
         "env_vars": _ENV_VARS,
         "defaults": {"base_url": config.DEFAULT_URLS, "model": config.Settings.model,
@@ -153,6 +155,13 @@ def get_config() -> dict:
                  "online_url": config.ONLINE_DOCS_URL, "last_modified": online.get("last_modified"),
                  "chunks": len(index) if index is not None else None},
     }
+
+
+def _saved_vision(config) -> dict:
+    """{model: "on" | "off"}: whether each model sees images, as the user set it."""
+    llm = config.load_user_config().get("llm")
+    saved = llm.get("vision_models") if isinstance(llm, dict) else None
+    return {k: v for k, v in saved.items() if isinstance(v, str)} if isinstance(saved, dict) else {}
 
 
 def save_config(values: dict) -> dict:
@@ -511,7 +520,7 @@ def stream_reply(messages: list[dict], grounded: bool = True,
 def stream_events(messages: list[dict], grounded: bool = True,
                   run: Optional[dict] = None, allow_actions: bool = False,
                   interaction=None, tools=None, runs: Optional[list] = None,
-                  project_notes: Optional[str] = None) -> Iterator[dict]:
+                  project_notes: Optional[str] = None, attachments: Optional[list] = None) -> Iterator[dict]:
     """Yield typed events (status activity + content tokens + action proposals).
 
     ``run`` (optional) is a dict of resolved artifact paths for an attached run:
@@ -520,14 +529,16 @@ def stream_events(messages: list[dict], grounded: bool = True,
     ``allow_actions`` lets the session emit deterministic action proposals (create
     a draft job from a data path); the GUI confirms before anything happens.
     ``interaction`` (a :class:`ChatInteraction`) lets the session ask the user.
-    ``tools`` replace the free-tier tools of the same name (see assistant_tools).
+    ``tools`` replace the free-tier tools of the same name (see assistant_tools). ``attachments`` are the chat's
+    attached files (assistant_attachments.resolve).
     """
     session = _get()
     notes = scratch_note() + ("\n" + custom_programs.scripts_note() if session.tier == "free" else "")
     return session.stream_events(messages, grounded=grounded, run=run, allow_actions=allow_actions,
                                  interaction=interaction, tools=tools, host_notes=notes,
                                  **({"runs": runs} if runs else {}),
-                                 **({"project_notes": project_notes} if project_notes else {}))
+                                 **({"project_notes": project_notes} if project_notes else {}),
+                                 **({"attachments": attachments} if attachments else {}))
 
 
 def project_notes(project_id: Optional[str]) -> str:
