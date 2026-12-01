@@ -416,8 +416,8 @@ def test_card_and_task_routes(client, run, proj, scripts_on, particles):
     assert t["status"] == "awaiting" and p["code"] == SPLIT and str(particles.parent) in p["reads"]
     assert p["network"] is False and p["limits"]["timeout_s"] == 3600 and t["mode"] == "task"
     assert run(client.post(f"/api/assistant/scripts/tasks/{tid}/decide", json={"choice": "nope"})).status_code == 409
-    assert run(client.post(f"/api/assistant/scripts/tasks/{tid}/decide", json={"choice": "reject"})).json()["status"] \
-        == "rejected"
+    assert run(client.post(f"/api/assistant/scripts/tasks/{tid}/decide", json={"choice": "reject", "rev": 1})).json()[
+        "status"] == "rejected"
     progs = run(client.get(f"/api/projects/{proj['id']}/custom-programs")).json()
     assert "routed" not in {x["slug"] for x in progs}
 
@@ -577,9 +577,11 @@ def test_the_card_needs_a_gpu_answer_and_revisions_keep_it(client, run, proj, sc
     assert [g["index"] for g in t["gpus"]] == ["0", "1"] and "Fake GPU B" in t["gpus"][1]["label"]
     assert t["proposals"][0]["gpu_reason"].startswith("a large 3-D FFT")
     for bad in (None, "7", "0,1"):
-        r = run(client.post(f"/api/assistant/scripts/tasks/{tid}/decide", json={"choice": "approve_run", "gpu": bad}))
+        r = run(client.post(f"/api/assistant/scripts/tasks/{tid}/decide", json={"choice": "approve_run", "gpu": bad,
+                                                                              "rev": 1}))
         assert r.status_code == 409 and "choose which GPU" in r.json()["detail"]
-    t = run(client.post(f"/api/assistant/scripts/tasks/{tid}/decide", json={"choice": "approve_run", "gpu": "1"})).json()
+    t = run(client.post(f"/api/assistant/scripts/tasks/{tid}/decide", json={"choice": "approve_run", "gpu": "1",
+                                                                          "rev": 1})).json()
     job = wait_for_status(client, run, t["proposals"][0]["job_id"], {"failed"}, timeout=90)
     assert job["gpu"] == "1" and job["command"][4:6] == ["--gpu", "1"] and t["gpu"] == "1"
     _settled(run, tid, {"failed"})

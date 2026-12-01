@@ -25,7 +25,8 @@ import { loadCommands, customCommands, findCommand, expandCommand, onCommandsCha
          slashMenu, openCommandEditor } from "./assistantCommands.js";
 import { setFloating } from "./assistantFloat.js";
 import { onJobEvent } from "../events.js";
-import { cardState, CHOICES, gpuChoice, isCardStub } from "./scriptCardState.js";
+import { cardState, CHOICES, gpuChoice, isCardStub, isLiveCard, stubText } from "./scriptCardState.js";
+import { placeReply } from "./chatOrder.js";
 import { fileChip, isImage, showable, refusal, rememberThumb, MAX_FILES, PRIVACY, NO_PROJECT, NOT_SHOWN } from "./chatFiles.js";
 
 const GREETING =
@@ -237,7 +238,7 @@ function sendMessage(c, text, { shown, noAct, attachments } = {}) {
 
 function completeTurn(c) {
   const pushed = Boolean(c.liveRaw);
-  if (pushed) c.history.push({ role: "assistant", content: c.liveRaw });
+  if (pushed) placeReply(c.history, { role: "assistant", content: c.liveRaw });   // before what was posted after it
   else if (!c.stopped && c.history.length &&
            c.history[c.history.length - 1].role === "user") c.history.pop();
   c.streaming = false;
@@ -584,10 +585,10 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         log.appendChild(h("div", { class: "chat-msg assistant" }, h("div", { class: "chat-card-stub" }, m.content)));
         continue;
       }
+      if (m.script) { scriptCard(m); continue; }   // the card says it all, from the task's current state
       bubble(m.role, m.content, m.shown, m.attachments);
       if (m.watch) findingCard(m);
       if (m.next && !m.next.used) nextStepCard(m);
-      if (m.script) scriptCard(m);
     }
     if (active.liveError && !active.streaming) {   // a turn that failed while the chat was not on screen
       log.appendChild(h("div", { class: "chat-msg assistant" }, h("div", { class: "chat-error muted" }, `⚠ ${active.liveError}`)));
@@ -674,6 +675,12 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   function finishRender(pushed) {
     if (raf) { cancelAnimationFrame(raf); raf = 0; }
     if (lateTimer) { clearTimeout(lateTimer); lateTimer = 0; }
+    const last = active.history[active.history.length - 1];
+    if (pushed && last && last.posted) {     // the reply went before what the server posted during the turn
+      dismissQuestion();
+      renderConversation();
+      return;
+    }
     if (current) {
       // Only show an answer this turn actually produced. Reading "the last
       // assistant message" unconditionally re-rendered the PREVIOUS answer
@@ -799,10 +806,16 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   // The card is the server's task (re-read on every render, so it survives chat switches and reloads).
   function scriptCard(m) {
     const chat = active, slot = h("div", { class: "chat-action-body" }, h("span", { class: "muted" }, "Loading…"));
-    log.appendChild(h("div", { class: "chat-msg assistant" }, h("div", { class: "chat-action" },
-      cardHead("terminal", "proposal", "Custom script", "A script from the assistant"), slot)));
+    const el = h("div", { class: "chat-msg assistant" }, h("div", { class: "chat-action" },
+      cardHead("terminal", "proposal", "Custom script", "A script from the assistant"), slot));
+    log.appendChild(el);
     let picked = null;                      // the GPU answer, only ever the user's click
     const fill = (task) => {
+      if (!isLiveCard(task, m)) {           // not the task's live card: a line pointing to it, no buttons
+        el.replaceChildren(h("div", { class: "chat-card-stub" }, stubText(task)));
+        return;
+      }
+      const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
       const c = cardState(task);
       if (!c) { slot.replaceChildren(h("span", { class: "muted" }, "Nothing to show.")); return; }
       const g = gpuChoice(task, picked);
@@ -812,8 +825,8 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         title: choice === "approve_run" && g && !g.canApprove ? "Choose a GPU, or no GPU, first" : null,
         onclick: async (e) => {
           e.currentTarget.disabled = true;
-          try { fill(await api.scriptDecide(task.id, choice, choice === "approve_run" && g ? g.chosen : null)); }
-          catch (err) { toastError(err, "Not done."); }
+          try { fill(await api.scriptDecide(task.id, choice, choice === "approve_run" && g ? g.chosen : null, c.revision)); }
+          catch (err) { toastError(err, "Not done."); }       // an out-of-date card: the current one is at the end
           refreshPosted(chat.id);
         } }, CHOICES[choice]);
       const gpuRows = c.gpu ? [row("GPU", h("div", null, `It asks for one: ${c.gpu.reason}`,
@@ -854,6 +867,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
               refreshPosted(chat.id);
             } }, "Clean up failed attempts") : null,
           h("span", { class: "muted chat-action-note" }, "custom · unverified method"))]);
+      if (atBottom && el === log.lastElementChild) log.scrollTop = log.scrollHeight;   // its buttons in view
     };
     api.scriptTask(m.script.task_id).then(fill)
       .catch((e) => slot.replaceChildren(h("span", { class: "chat-action-warn" }, "Could not load it: " + errText(e))));

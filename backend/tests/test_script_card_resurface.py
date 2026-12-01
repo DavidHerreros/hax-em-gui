@@ -255,5 +255,5 @@ def test_old_task_records_and_cards_keep_working(client, run, proj, scripts_on):
     assert _shown(cid)[-1]["script"]["task_id"] == "oldtask" and len(_cards(cid, "oldtask")) == 1
     gone = dict(old, id="gone", mid="nowhere", status="failed")                   # its card was lost: a new one
     assistant_scripts._save(gone)
-    assistant_scripts._post(assistant_scripts.get("gone"))
+    assistant_scripts._post("gone")
     assert _cards(cid, "gone") and assistant_scripts.get("gone")["mid"] != "nowhere"

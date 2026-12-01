@@ -114,13 +114,17 @@ async def script_tidy(task_id: str) -> dict[str, Any]:
 class Decision(BaseModel):
     choice: str
     gpu: str | None = None          # for a script that asks for a GPU: the index picked, or "cpu"
+    rev: int | None = None          # the revision the card showed: a decision applies to that code only
 
 
 @router.post("/api/assistant/scripts/tasks/{task_id}/decide", dependencies=[Depends(auth)])
 async def script_decide(task_id: str, body: Decision) -> dict[str, Any]:
-    """The user's click on the approval card: approve_run, save, reject or stop."""
+    """The user's click on the approval card: approve_run, save, reject or stop. Every choice but stop names the
+    revision the card showed; a click on code the user did not see is refused."""
+    if body.choice in ("approve_run", "save", "reject") and body.rev is None:
+        raise HTTPException(409, "This card is from an older page: reload the chat to see the current card.")
     try:
-        return await assistant_scripts.decide(task_id, body.choice, body.gpu)
+        return await assistant_scripts.decide(task_id, body.choice, body.gpu, body.rev)
     except assistant_scripts.ScriptError as e:
         raise HTTPException(409, str(e)) from None
 

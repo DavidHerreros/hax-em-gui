@@ -3,7 +3,8 @@
 //   node backend/tests/check_script_card.mjs        (exits 1 on a failed check)
 // States, the buttons each offers, the revisions a per-task approval still covers, and that a chat's cards
 // come from its posted messages (so they survive switching chats and reloading).
-import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU, isCardStub } from "../hax_gui/frontend/js/views/scriptCardState.js";
+import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU, isCardStub, isLiveCard, stubText } from "../hax_gui/frontend/js/views/scriptCardState.js";
+import { placeReply } from "../hax_gui/frontend/js/views/chatOrder.js";
 import { outputsOfKind, defaultOutput, needsChoice, inputLabel } from "../hax_gui/frontend/js/views/customPorts.js";
 
 let failed = 0;
@@ -82,6 +83,40 @@ const moved = [{ role: "user", content: "masks" },
 ok(isCardStub(moved[1]) && !isCardStub(moved[3]) && !isCardStub(chatA[1]) && !isCardStub(moved[0]),
   "the old place is a stub, the new card and older cards are not");
 ok(JSON.stringify(scriptTaskIds(moved)) === JSON.stringify(["t1"]), "one live card per task: the stub shows none");
+
+// the declaration of the reported case draws a full card with its buttons (half maps in; volume, mask, plain file,
+// folder and png out)
+const locres = { ...decl, name: "local_resolution", title: "Local resolution from half maps",
+  inputs: [{ name: "halves", type: "half_maps" }],
+  outputs: [{ name: "local_resolution_map", type: "volume", path: "local_resolution.mrc" },
+            { name: "local_resolution_mask", type: "mask", path: "local_resolution_mask.mrc" },
+            { name: "resolution_stats", type: null, path: "resolution_stats.json" },
+            { name: "metrics_log", type: "folder", path: "metrics_log" },
+            { name: "local_resolution_slices", type: null, path: "local_resolution_slices.png" }] };
+c = cardState(task("awaiting", [prop(1, "superseded", { decl: locres }), prop(2, "approved", { decl: locres, version: 1 }),
+                                prop(3, "awaiting", { decl: locres, values: { halves: ["/m/h1.mrc", "/m/h2.mrc"] },
+                                                      limits: { timeout_s: 3600, memory_mb: 4096, max_output_mb: 2048, max_files: 10000 } })]));
+ok(c && c.revision === 3 && JSON.stringify(c.buttons) === JSON.stringify(["approve_run", "save", "reject"])
+  && c.outputs.map((o) => o.kind).join() === "a volume,a mask,a file,a folder,a file"
+  && c.inputs[0].value === "/m/h1.mrc + /m/h2.mrc", "the reported declaration: a full card with its buttons");
+
+// a card message that is not the task's live one (the server's task.mid) is drawn as a stub, whatever it says
+const synced = { id: "t1", mid: "m2", proposals: [prop(1, "superseded"), prop(2, "approved"), prop(3, "awaiting")] };
+ok(isLiveCard(synced, moved[3]) && !isLiveCard(synced, { id: "m9", posted: "script", script: { task_id: "t1" } }),
+  "only the message the task names is its live card");
+ok(isLiveCard({ id: "old", proposals: [prop(1, "awaiting")] }, { id: "any" }), "an old task without mid: its card is live");
+ok(stubText(synced) === "This task continues in the card below — revision 3.", "the stub names the current revision");
+
+// a turn's reply goes before what the server posted during the turn (anchored after it), after anything earlier
+const during = [{ role: "user", content: "a" }, { role: "assistant", content: "r1" },
+                { role: "assistant", posted: "job_status", id: "j", after: 2 },
+                { role: "user", content: "b" },
+                { role: "assistant", posted: "script", id: "c", after: 4 }, { role: "assistant", posted: "job_status", id: "l", after: 4 }];
+const at = placeReply(during, { role: "assistant", content: "r2" });
+ok(at === 4 && during.map((m) => m.id || m.content).join() === "a,r1,j,b,r2,c,l",
+  "the reply lands before the card and the line posted during its turn");
+const plain = [{ role: "user", content: "a" }];
+ok(placeReply(plain, { role: "assistant", content: "r" }) === 1 && plain[1].content === "r", "no posted messages: appended");
 
 // canvas: a wire from a custom program with two particle outputs takes one by name; hax programs are untouched
 const split = { name: "custom.p.split.v1", outputs: [{ name: "even", type: "particles" }, { name: "odd", type: "particles" },

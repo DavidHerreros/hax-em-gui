@@ -79,6 +79,10 @@ export function gpuChoice(task, picked) {
 
 // A card's old place once its task moved to a new card at the end of the chat: a line of text, no buttons.
 export const isCardStub = (m) => Boolean(m && m.posted === "script" && m.stub && !m.script);
+// Whether the card message `m` is the task's live card (the server names it: task.mid). Any other card message of
+// the task is shown as a stub line, whatever it says, so there is one card with buttons per task.
+export const isLiveCard = (task, m) => Boolean(task && m && (!task.mid || task.mid === m.id));
+export const stubText = (task) => `This task continues in the card below — revision ${((task && task.proposals) || []).length}.`;
 
 // The script tasks a chat's history shows cards for, in order (posted by the server, so they survive switches).
 export function scriptTaskIds(history) {

@@ -177,10 +177,8 @@ def _remove(task_id: str, by: str) -> dict[str, Any]:
 
 
 def _record(task_id: str, job_id: str, rec: dict[str, Any]) -> None:
-    task = assistant_scripts.get(task_id)
-    if task is not None:
-        task.setdefault("tidy", {})[job_id] = rec
-        assistant_scripts._save(task)
+    """Write what happened to one attempt into the task, atomically (this runs in a thread)."""
+    assistant_scripts.update(task_id, lambda task: task.setdefault("tidy", {}).__setitem__(job_id, rec))
 
 
 def _audit(project: str, task_id: str, job_id: str, by: str, decision: str, detail: str) -> None:

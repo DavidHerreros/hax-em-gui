@@ -259,8 +259,9 @@ api.addDataFolder = (path) => req("/api/assistant/scripts/data-folders", { metho
 api.removeDataFolder = (path) =>
   req("/api/assistant/scripts/data-folders/remove", { method: "POST", body: JSON.stringify({ path }) });
 api.scriptTask = (id) => req(`/api/assistant/scripts/tasks/${encodeURIComponent(id)}`);
-api.scriptDecide = (id, choice, gpu = null) =>
-  req(`/api/assistant/scripts/tasks/${encodeURIComponent(id)}/decide`, { method: "POST", body: JSON.stringify({ choice, gpu }) });
+// `rev`: the revision the card shows; the server refuses a decision on any other (the card is out of date)
+api.scriptDecide = (id, choice, gpu = null, rev = null) =>
+  req(`/api/assistant/scripts/tasks/${encodeURIComponent(id)}/decide`, { method: "POST", body: JSON.stringify({ choice, gpu, rev }) });
 api.scriptTidy = (id) => req(`/api/assistant/scripts/tasks/${encodeURIComponent(id)}/tidy`, { method: "POST" });
 api.customOutputs = (jobId) => req(`/api/jobs/${encodeURIComponent(jobId)}/custom-outputs`);
 // Saved tools: copied from an approved custom program by the user's click, hidden (never deleted) from the lists.
