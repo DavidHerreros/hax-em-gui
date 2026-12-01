@@ -130,6 +130,24 @@ def test_a_new_request_naming_a_task_that_worked_is_a_new_task_with_its_card_at_
     assert two["from_task"] == t1 and two["proposals"][0]["decl"]["name"] == "mask_per_state"
 
 
+def test_a_replaced_proposal_can_no_longer_be_approved(client, run, proj, scripts_on, model, states):
+    cid = chat_store.manager.create(proj["id"], "replaced")["id"]
+    be, s = model(_propose(PER, PER_STATE, states), "Approve it on its card.",
+                  _propose(ALL, MASK_ALL, states, "TASK1"), "A different script; approve its card.")
+    b = Browser(run, s, cid, proj["id"])
+    b.say("One mask per decoded state please.")
+    t1 = _task(cid)["id"]
+    _name(be, TASK1=t1)
+    b.say("Actually, one overall mask.")
+    one, two = _tasks(cid)
+    assert one["status"] == "awaiting" and one["replaced_by"] == two["id"] and len(manager.list_for_project(proj["id"])) == 0
+    for choice in ("approve_run", "save"):
+        with pytest.raises(assistant_scripts.ScriptError, match="replaced by a newer one"):
+            run(assistant_scripts.decide(t1, choice))
+    assert len(manager.list_for_project(proj["id"])) == 0 and assistant_scripts.get(t1)["status"] == "awaiting"
+    assert run(assistant_scripts.decide(t1, "reject"))["status"] == "rejected"            # still the user's to dismiss
+
+
 def test_the_users_scenario_the_card_moves_to_the_end_and_the_failures_are_stated(
         client, run, proj, scripts_on, model, states):
     cid = chat_store.manager.create(proj["id"], "masks")["id"]

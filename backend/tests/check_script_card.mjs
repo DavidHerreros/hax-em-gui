@@ -26,6 +26,8 @@ let c = cardState(task("awaiting", [prop(1, "awaiting")]));
 ok(c.label === "Needs your approval", "awaiting label");
 ok(JSON.stringify(c.buttons) === JSON.stringify(["approve_run", "save", "reject"]), "awaiting offers approve, save, reject");
 ok(!c.canStop && c.coveredLeft === 0, "nothing to stop, nothing covered before a click");
+const replaced = cardState(task("awaiting", [prop(1, "awaiting")], { replaced_by: "t2" }));
+ok(replaced.buttons.length === 0 && /can no longer be approved/.test(replaced.message), "a replaced proposal has no buttons and says why");
 ok(c.versions.length === 1 && c.versions[0].open && c.versions[0].code === "print(1)", "the code is shown, open");
 ok(c.inputs[1].value === "/h1.mrc + /h2.mrc" && c.inputs[1].kind === "half maps", "half maps shown as one input of two paths");
 ok(c.outputs[1].path === "a.mrc + b.mrc", "a half-map output shows its two paths");

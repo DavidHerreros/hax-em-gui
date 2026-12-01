@@ -394,6 +394,8 @@ async def decide(task_id: str, choice: str, gpu: str | None = None) -> dict[str,
         return public(task)
     if choice not in ("approve_run", "save"):
         raise ScriptError(f"unknown choice {choice!r}")
+    if task.get("replaced_by"):
+        raise ScriptError("this proposal was replaced by a newer one: use its card, further down in the chat")
     if not settings_store.scripts()["scripts_enabled"]:
         raise ScriptError("scripts are switched off in Settings → Assistant")
     if choice == "approve_run" and prop.get("gpu_needed"):

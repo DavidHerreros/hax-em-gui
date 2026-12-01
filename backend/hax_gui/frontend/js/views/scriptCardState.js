@@ -14,6 +14,7 @@ export function kindLabel(kind) {
   return KIND[kind] || (kind.endsWith("_model") ? "a saved network" : kind);
 }
 
+export const REPLACED = "Replaced by a newer proposal, in a card further down: this one can no longer be approved.";
 export function cardState(task) {
   const props = (task && task.proposals) || [];
   const cur = props[props.length - 1];
@@ -25,7 +26,8 @@ export function cardState(task) {
   const values = cur.values || {};
   return {
     title: d.title, kind: d.kind, method: d.description, status: task.status,
-    label: STATUS_LABEL[task.status] || task.status, message: task.message || null, revision: cur.n,
+    label: STATUS_LABEL[task.status] || task.status, revision: cur.n,
+    message: awaiting && task.replaced_by ? REPLACED : (task.message || null),
     inputs: d.inputs.map((i) => ({ name: i.name, kind: kindLabel(i.type),
       value: Array.isArray(values[i.name]) ? values[i.name].join(" + ") : (values[i.name] || "(not given)") })),
     params: Object.entries(cur.params || {}).map(([k, v]) => ({ name: k, value: String(v) })),
@@ -37,7 +39,7 @@ export function cardState(task) {
     gpu: cur.gpu_needed ? { reason: cur.gpu_reason || "", ranOn: task.status === "awaiting" ? null
       : (task.gpu != null ? `GPU ${task.gpu}` : "the CPU (no GPU)") } : null,
     missing: cur.missing || [], notes: cur.notes || [],
-    buttons: awaiting ? ["approve_run", "save", "reject"] : [],
+    buttons: awaiting && !task.replaced_by ? ["approve_run", "save", "reject"] : [],   // a replaced proposal cannot be approved
     canStop: ["running", "failed"].includes(task.status),
     // a failed run may come back revised and run without a click, at most this many times
     coveredLeft: ["running", "failed"].includes(task.status) ? coveredLeft : 0,
