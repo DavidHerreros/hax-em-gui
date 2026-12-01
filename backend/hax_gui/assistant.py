@@ -510,7 +510,7 @@ def stream_reply(messages: list[dict], grounded: bool = True,
 
 def stream_events(messages: list[dict], grounded: bool = True,
                   run: Optional[dict] = None, allow_actions: bool = False,
-                  interaction=None, tools=None) -> Iterator[dict]:
+                  interaction=None, tools=None, runs: Optional[list] = None) -> Iterator[dict]:
     """Yield typed events (status activity + content tokens + action proposals).
 
     ``run`` (optional) is a dict of resolved artifact paths for an attached run:
@@ -524,7 +524,8 @@ def stream_events(messages: list[dict], grounded: bool = True,
     session = _get()
     notes = scratch_note() + ("\n" + custom_programs.scripts_note() if session.tier == "free" else "")
     return session.stream_events(messages, grounded=grounded, run=run, allow_actions=allow_actions,
-                                 interaction=interaction, tools=tools, host_notes=notes)
+                                 interaction=interaction, tools=tools, host_notes=notes,
+                                 **({"runs": runs} if runs else {}))
 
 
 def scratch_note() -> str:

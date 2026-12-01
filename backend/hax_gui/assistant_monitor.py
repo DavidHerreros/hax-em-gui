@@ -249,7 +249,8 @@ class ReviewInteraction:
         raise Cancelled()
 
     def notify(self, text: str, level: str = "info") -> None:
-        self.notes.append(text)
+        if level != "progress":                 # a tool's progress steps are not part of what is posted
+            self.notes.append(text)
 
 
 def _series(workdir: str) -> str:

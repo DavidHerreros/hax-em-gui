@@ -37,6 +37,7 @@ const ctrl = {
   grounded: true,
   hooks: null,             // set by the mounted view; null while unmounted
 };
+const MAX_ATTACHED = 8;           // runs a chat turn reads (the server caps it too)
 // One record per chat with live state in this tab; chats answer side by side, each on its own socket.
 function blankChat(project) {
   return {
@@ -44,7 +45,7 @@ function blankChat(project) {
     project: project || "",  // project_id of the chat (scopes the run picker, and where its workflows go)
     history: [],             // {role, content}
     attachedRun: null,       // {job_id,label,has_*} attached-run context (primary: full artifacts)
-    extraRuns: [],           // up to 2 more runs: measured facts + parameter diff only
+    extraRuns: [],           // more attached runs (MAX_ATTACHED in all): each read like the first
     // live turn state (an in-flight answer)
     streaming: false,
     turn: 0,                 // client turn id (echoed on the server's done)
@@ -219,8 +220,7 @@ function sendMessage(c, text, { shown, noAct } = {}) {
                     grounded: ctrl.grounded, turn: c.turn, project_id: c.project || null };
   const here = describeRoute();
   if (here.jobId) payload.route_job_id = here.jobId;   // "stop the run" on a job's page means that job
-  if (c.attachedRun) payload.run_job_id = c.attachedRun.job_id;
-  if (c.extraRuns.length) payload.extra_run_job_ids = c.extraRuns.map((r) => r.job_id);
+  if (c.attachedRun) payload.run_job_ids = [c.attachedRun, ...c.extraRuns].map((r) => r.job_id);
   const v = view(c);
   if (v) v.onSend();
   changed();
@@ -433,17 +433,17 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         reportBtn,
         h("button", { class: "chat-item-btn", title: "Detach run", onclick: detachRun }, icon("x", 14)));
       attachRow.appendChild(chip);
-      // Extra runs (cross-run reasoning): facts + parameter diff, no artifacts.
+      // More attached runs: the assistant gets a summary of each, and analyses the ones the question needs.
       active.extraRuns.forEach((er, i) => {
-        attachRow.appendChild(h("div", { class: "chat-attach-chip extra", title: "Compared against the primary run: the model sees its measured facts and the flags that differ" },
+        attachRow.appendChild(h("div", { class: "chat-attach-chip extra", title: "Also attached: the assistant sees its summary and the flags that differ from the first run, and analyses it when the question needs it" },
           icon("grid", 13),
           h("span", { class: "chat-attach-name" }, er.label),
           h("button", { class: "chat-item-btn", title: "Detach", onclick: () => { active.extraRuns.splice(i, 1); renderAttachRow(); } }, icon("x", 13))));
       });
-      if (active.extraRuns.length < 2) {
+      if (1 + active.extraRuns.length < MAX_ATTACHED) {
         attachRow.appendChild(h("button", { class: "chat-attach-btn",
-          title: "Attach another run to compare against — the model gets its measured facts and the parameter differences",
-          onclick: openRunPicker }, icon("plus", 13), "Compare with…"));
+          title: `Attach another run (up to ${MAX_ATTACHED}): the assistant gets a summary of each and analyses those the question is about`,
+          onclick: openRunPicker }, icon("plus", 13), "Attach another…"));
       }
     }
   }
@@ -467,8 +467,8 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     try { preview = await api.assistantRunPreview(id); }
     catch { preview = { job_id: id, label: "run", has_metrics: false, has_latents: false, has_volumes: false }; }
     if (active.attachedRun && active.attachedRun.job_id !== id) {
-      // A second/third pick becomes a comparison run rather than replacing the primary.
-      if (!active.extraRuns.some((r) => r.job_id === id) && active.extraRuns.length < 2) active.extraRuns.push(preview);
+      // A further pick is attached next to the first rather than replacing it.
+      if (!active.extraRuns.some((r) => r.job_id === id) && 1 + active.extraRuns.length < MAX_ATTACHED) active.extraRuns.push(preview);
     } else {
       active.attachedRun = preview;
     }
@@ -1425,7 +1425,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     onmousedown: (e) => e.preventDefault(), onclick: fn }, icon(name, 16), label || null);
   const composer = h("div", { class: "chat-composer" }, menu.el, attachRow, input,
     h("div", { class: "chat-tools" },
-      tool("paperclip", "Attach a run so the assistant can summarize its metrics, landscape and volume motions", openRunPicker),
+      tool("paperclip", "Attach runs (up to 8): the assistant gets a summary of each and analyses what your question needs", openRunPicker),
       tool("slash", "Commands", () => { input.value = "/"; input.focus(); menu.update("/"); }, "Commands"),
       groundBtn, h("span", { class: "vwin-spacer" }), stopBtn, sendBtn));
   const main = h("div", { class: "chat-main" }, header, compact ? contextRow : statusLine, log, quickRow, composer);

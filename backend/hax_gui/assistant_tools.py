@@ -774,21 +774,23 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                "the autonomy level; a job the user started is never changed without their OK.",
                   {"job": job, "run_dir": run_dir, "stop": {"type": "boolean", "description": "stop watching it"}},
                   []), watch_run),
-        Tool(spec("plan_workflow", "Plan a multi-step workflow (continuous motion, improve resolution, "
-                                   "reconstruction) in one of the user's GUI projects or a new one: steps, "
-                                   "parameters with reasons and pre-flight checks. Creates nothing.",
+        Tool(spec("plan_workflow", "Plan a workflow from a ready-made template you may start from (continuous "
+                                   "motion, improve resolution, reconstruction) in one of the user's GUI projects or "
+                                   "a new one: steps, parameters with reasons and pre-flight checks. Creates nothing.",
                   wf_args, ["request"]), plan_workflow),
-        Tool(spec("launch_workflow", "Create a workflow in one of the user's GUI projects (or a new one) and "
-                                     "start it in the GUI's workflow engine; its steps run as new jobs of "
-                                     "that project. Returns the project, the workflow and each step's job.",
+        Tool(spec("launch_workflow", "Create a workflow from a ready-made template in one of the user's GUI "
+                                     "projects (or a new one) and start it in the GUI's workflow engine; its steps "
+                                     "run as new jobs of that project. Returns the project, the workflow and each "
+                                     "step's job.",
                   {**wf_args, "then": then_arg}, ["request"]),
              launch_workflow, side_effect="launch", describe=describe_launch, owned=lambda a: True),
         Tool(spec("check_custom_workflow", "Check a workflow you design (see launch_custom_workflow) without "
                                            "creating anything: the errors, and each step's arguments and wiring.",
                   graph_args, ["steps"]), check_custom_workflow),
         Tool(spec("launch_custom_workflow", "Create and start a workflow you design, in one of the user's GUI "
-                                            "projects (or a new one named after it), when no template of "
-                                            "launch_workflow fits. Steps are hax programs with their arguments; an "
+                                            "projects (or a new one named after it): the alternative to a ready-made "
+                                            "template, for any chain of steps. Steps are hax programs with their "
+                                            "arguments; an "
                                             "edge feeds an output of one step into a flag of a later one (e.g. "
                                             "hetsiren train -> hetsiren predict on reload; train -> modart on "
                                             "motion_correction). The GUI sets every output folder. State selection "

@@ -23,6 +23,7 @@ from .artifacts import _resolve_run_artifacts
 from .shared import auth, ws_authorized as _ws_authorized
 
 router = APIRouter()
+MAX_ATTACHED, FACTS_RUNS = 8, 3          # runs a chat turn reads; how many get measured facts
 
 # -- optional AI assistant -------------------------------------------------
 @router.get("/api/assistant/status", dependencies=[Depends(auth)])
@@ -518,20 +519,25 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
             # can tell a cancelled turn's done from the live turn's (a stop
             # followed immediately by a new question overlaps the two).
             turn_id = req.get("turn")
-            # Optional attached run: resolve the job id to artifact paths server-side
-            # (the client never handles filesystem paths).
-            run = None
-            run_job_id = req.get("run_job_id")
-            if run_job_id:
-                job = manager.get(run_job_id)
-                if job is not None:
-                    run = _resolve_run_artifacts(job)
-                    run["job_id"] = run_job_id   # so a proposed action can target it
-            # Extra attached runs (cross-run reasoning): they contribute measured
-            # facts + a parameter diff against the primary, not full artifacts —
-            # the primary stays the run whose landscape/metrics the session loads.
-            extra_jobs = [j for j in (manager.get(i) for i in (req.get("extra_run_job_ids") or [])[:2])
-                          if j is not None and j["id"] != run_job_id]
+            # Attached runs (run_job_ids; older clients send run_job_id + extra_run_job_ids): resolved to
+            # artifact paths server-side (the client never handles filesystem paths). The first is the primary
+            # (the guided tier analyses it); the free tier gets a short summary of each.
+            ids = req.get("run_job_ids")
+            if not isinstance(ids, list):
+                ids = [req.get("run_job_id"), *(req.get("extra_run_job_ids") or [])]
+            attached: list[dict[str, Any]] = []
+            for i in ids:
+                j = manager.get(i) if isinstance(i, str) and i else None
+                if j is not None and all(j["id"] != a["id"] for a in attached):
+                    attached.append(j)
+            attached = attached[:MAX_ATTACHED]
+            runs = [{**_resolve_run_artifacts(j), "job_id": j["id"], "program": j["program"], "status": j["status"]}
+                    for j in attached]
+            run = runs[0] if runs else None
+            job = attached[0] if attached else None
+            # the first FACTS_RUNS get measured facts (the others' parameter diff vs the primary): reading
+            # them streams each run's metadata, so they are bounded
+            extra_jobs = attached[1:FACTS_RUNS]
             allow_actions = assistant_actions.actions_enabled()
             project_id = req.get("project_id") or None      # the chat's project
             route_job_id = req.get("route_job_id") or None  # the job of the page the chat is on
@@ -554,7 +560,7 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
             # answer frame arrives or the turn is cancelled.
             interaction = assistant_bridge.ChatInteraction(lambda kind, val, post=post: post((kind, val)), cancel)
 
-            def _worker(messages=messages, grounded=grounded, run=run, job=job if run_job_id else None,
+            def _worker(messages=messages, grounded=grounded, run=run, runs=runs, job=job,
                         extra_jobs=extra_jobs, allow_actions=allow_actions, cancel=cancel, post=post,
                         interaction=interaction, project_id=project_id, last_user=last_user,
                         route_job_id=route_job_id, chat_id=chat_id) -> None:
@@ -572,15 +578,18 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
                             run["facts"] = _run_facts(job)
                         except Exception:  # noqa: BLE001 - facts are optional
                             pass
-                        # Cross-run grounding: each extra run adds its own measured
+                        # Cross-run grounding: each other run gets its own measured
                         # facts and a deterministic parameter diff vs the primary,
                         # so "why did run B beat run A" is answered from data.
-                        for ej in extra_jobs:
+                        for k, ej in enumerate(extra_jobs, 1):
                             try:
-                                run["facts"] = (run.get("facts") or "") + "\n\n" + _extra_run_facts(job, ej)
+                                runs[k]["facts"] = _extra_run_facts(job, ej)
                             except Exception:  # noqa: BLE001
                                 pass
                     def report(target):
+                        if target is None and len(runs) > 1:
+                            return {"status": "not_written", "reason": "several runs are attached ("
+                                    + ", ".join(r["job_id"] for r in runs) + "): say which job"}
                         target = target or job or (manager.get(route_job_id) if route_job_id else None)
                         if target is None:
                             return {"status": "not_written", "reason": "say which job (list_jobs shows them)"}
@@ -595,6 +604,7 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
 
                     tools = assistant_tools.chat_tools(loop, interaction, cancel, project_id, chat_id, report=report)
                     gen = assistant_bridge.stream_events(messages, grounded=grounded, run=run,
+                                                         **({"runs": runs} if len(runs) > 1 else {}),
                                                          allow_actions=allow_actions,
                                                          interaction=interaction, tools=tools)
                     for ev in gen:

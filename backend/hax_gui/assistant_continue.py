@@ -133,7 +133,8 @@ class _Nobody:
         raise Cancelled()
 
     def notify(self, text: str, level: str = "info") -> None:
-        self.notes.append(text)
+        if level != "progress":                 # a tool's progress steps are not part of what is posted
+            self.notes.append(text)
 
 
 async def _turn(rec: dict[str, Any], prompt: str) -> None:
