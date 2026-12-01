@@ -1491,7 +1491,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   const composer = h("div", { class: "chat-composer" }, menu.el, fileRow, attachRow, input, filePick,
     h("div", { class: "chat-tools" },
       tool("paperclip", "Attach runs (up to 8): the assistant gets a summary of each and analyses what your question needs", openRunPicker),
-      tool("file", `Attach files or images (up to ${MAX_FILES} per message, 20 MB each; or drop them here). ${PRIVACY}`,
+      tool("file", `Attach files or images (up to ${MAX_FILES} per message, 20 MB each; or drop or paste them here). ${PRIVACY}`,
         () => filePick.click(), compact ? null : "Files"),
       tool("slash", "Commands", () => { input.value = "/"; input.focus(); menu.update("/"); }, "Commands"),
       groundBtn, h("span", { class: "vwin-spacer" }), stopBtn, sendBtn));
@@ -1503,6 +1503,15 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     if (!e.dataTransfer || !e.dataTransfer.files.length) return;
     e.preventDefault();
     addFiles(e.dataTransfer.files);
+  });
+  // Ctrl+V: files or a screenshot on the clipboard become attachments; plain text pastes as usual
+  composer.addEventListener("paste", (e) => {
+    const files = [...((e.clipboardData && e.clipboardData.files) || [])];
+    if (!files.length) return;
+    e.preventDefault();
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
+    addFiles(files.map((f, i) => /^image\.\w+$/.test(f.name)      // a screenshot has no name of its own
+      ? new File([f], `pasted-${stamp}${i ? `-${i + 1}` : ""}.${f.name.split(".").pop()}`, { type: f.type }) : f));
   });
   const main = h("div", { class: "chat-main" }, header, compact ? contextRow : statusLine, log, quickRow, composer);
   const el = h("div", { class: "view chat-view" + (compact ? " compact" : "") }, compact ? null : sidebar, main);
