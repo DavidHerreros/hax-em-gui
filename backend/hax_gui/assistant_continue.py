@@ -150,7 +150,8 @@ async def _turn(rec: dict[str, Any], prompt: str) -> None:
                    if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
         try:
             text, _ = await asyncio.to_thread(assistant_monitor._run_review,
-                                              history + [{"role": "user", "content": prompt}], inter, tools, cancel)
+                                              history + [{"role": "user", "content": prompt}], inter, tools, cancel,
+                                              rec.get("project_id"))
         except Exception as exc:  # noqa: BLE001 - the user can still go on by hand
             _post(chat_id, f"The assistant could not go on by itself ({exc}). Its plan was: {rec['note']}",
                   next={"prompt": prompt, "shown": f"Continue: {rec['note']}", "used": False})

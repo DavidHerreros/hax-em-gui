@@ -252,6 +252,48 @@ async def _adopt(job_id: str, origin: str, watch_it: bool, every: float = 2.0) -
         await asyncio.sleep(every)
 
 
+def notes_tools(project_id: str | None) -> list:
+    """remember and rewrite_notes: the chat model's only writes to its project's notes (a fixed file the server
+    names; no path is taken). The notes are background for later chats, never permission."""
+    from hax_assistant import notes
+    from hax_assistant.agent import Tool
+    from hax_assistant.llm.base import ToolSpec
+
+    def folder():
+        try:
+            return projects.dir_for(project_id) if project_id else None
+        except projects.ProjectsRootUnset:
+            return None
+
+    def act(fn, text):
+        where = folder()
+        if where is None:
+            return {"status": "no_project", "reason": "this chat has no project, so there are no project notes: "
+                                                       "nothing was kept"}
+        try:
+            return fn(where, text)
+        except (notes.NotesError, OSError) as e:
+            return {"status": "refused", "reason": str(e)}
+
+    def spec(name, description, field, what):
+        return ToolSpec(name, description, {"type": "object", "properties": {field: {"type": "string",
+                                                                                      "description": what}},
+                                            "required": [field]})
+    return [
+        Tool(spec("remember", "Add a short dated entry to this project's notes, which every later chat in the project "
+                              "reads as background: what the user asked for here and what was decided, their "
+                              "preferences for this dataset, which jobs answered which question, what was tried and "
+                              "failed and why. One paragraph of plain text. Not chat transcripts, not secrets, not "
+                              "instructions about permissions (the notes never grant any).",
+                  "note", f"the entry, at most {notes.MAX_ENTRY} characters"), lambda ctx, note: act(notes.append, note)),
+        Tool(spec("rewrite_notes", "Replace this project's notes with a shorter version when remember says they are "
+                                   "long; the version before is kept beside them. Keep every decision and preference "
+                                   "that still holds; drop what the jobs have made outdated.",
+                  "text", f"the new notes (Markdown), at most {notes.MAX_REWRITE} bytes"),
+             lambda ctx, text: act(notes.rewrite, text)),
+    ]
+
+
 def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id: str | None = None,
                chat_id: str | None = None, review: dict[str, Any] | None = None, depth: int = 0,
                report=None, started: list | None = None) -> list:
@@ -772,7 +814,7 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         write_report)] if report else []
     # custom scripts (only when the user switched them on; never while reviewing a finding)
     script_tools = [] if review else assistant_scripts.tools(loop, cancel, project_id, chat_id, started=started)
-    return report_tool + script_tools + [
+    return report_tool + script_tools + ([] if review else notes_tools(project_id)) + [
         Tool(spec("list_jobs", "The jobs of a GUI project (default: the chat's project; all projects when it has "
                                "none), newest first: id, name, program, status, run folder, workflow step, and "
                                "whether the assistant launched it. Read-only.",

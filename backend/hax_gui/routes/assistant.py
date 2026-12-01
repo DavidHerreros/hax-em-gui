@@ -607,8 +607,10 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
 
                     tools = assistant_tools.chat_tools(loop, interaction, cancel, project_id, chat_id, report=report,
                                                        started=started)
+                    known = assistant_bridge.project_notes(project_id)     # the project's notes, as background
                     gen = assistant_bridge.stream_events(messages, grounded=grounded, run=run,
                                                          **({"runs": runs} if len(runs) > 1 else {}),
+                                                         **({"project_notes": known} if known else {}),
                                                          allow_actions=allow_actions,
                                                          interaction=interaction, tools=tools)
                     for ev in gen:

@@ -307,9 +307,11 @@ def _describe(p: dict[str, Any]) -> str:
 
 
 def _run_review(messages: list[dict], interaction: ReviewInteraction, tools: list,
-                cancel: threading.Event) -> tuple[str, list[dict]]:
+                cancel: threading.Event, project_id: str | None = None) -> tuple[str, list[dict]]:
     text, calls = [], []
-    for ev in assistant_bridge.stream_events(messages, grounded=False, interaction=interaction, tools=tools):
+    known = assistant_bridge.project_notes(project_id)          # the project's notes, as background
+    for ev in assistant_bridge.stream_events(messages, grounded=False, interaction=interaction, tools=tools,
+                                             **({"project_notes": known} if known else {})):
         if cancel.is_set():
             break
         if ev.get("type") == "content":
@@ -334,7 +336,8 @@ async def _review(chat_id: str, job: dict[str, Any], finding: dict[str, Any], ev
                for m in ((chat_store.manager.get(chat_id) or {}).get("messages") or [])[-20:]
                if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
     messages = history + [{"role": "user", "content": _prompt(now, finding, event)}]
-    worker = asyncio.ensure_future(asyncio.to_thread(_run_review, messages, inter, tools, cancel))
+    worker = asyncio.ensure_future(asyncio.to_thread(_run_review, messages, inter, tools, cancel,
+                                                     job.get("project_id")))
     while not worker.done():
         await asyncio.wait({worker}, timeout=2.0)
         if not worker.done() and (manager.get(job["id"]) or {}).get("status") not in ACTIVE:

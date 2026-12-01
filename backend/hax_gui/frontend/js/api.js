@@ -113,6 +113,10 @@ export const api = {
   jobUsage: (id, refresh) => req(`/api/jobs/${id}/usage${refresh ? "?refresh=true" : ""}`),
   projectUsage: (id, refresh) => req(`/api/projects/${id}/usage${refresh ? "?refresh=true" : ""}`),
   projectsUsage: (refresh) => req(`/api/projects/usage${refresh ? "?refresh=true" : ""}`),
+  // The assistant's notes for a project: the user reads, edits and clears them.
+  projectNotes: (id) => req(`/api/projects/${id}/assistant-notes`),
+  saveProjectNotes: (id, text) => req(`/api/projects/${id}/assistant-notes`, { method: "PUT", body: JSON.stringify({ text }) }),
+  clearProjectNotes: (id) => req(`/api/projects/${id}/assistant-notes/clear`, { method: "POST" }),
   deleteJob: (id) => req(`/api/jobs/${id}`, { method: "DELETE" }),
   // Raw log file as a blob (stream: "out" | "err").
   downloadLog: (id, stream = "out") => blob(`/api/jobs/${id}/log/download?stream=${stream}`),

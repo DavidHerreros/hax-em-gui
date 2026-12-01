@@ -76,7 +76,8 @@ export function projectOverview(project) {
 
   const facts = h("dl", { class: "jd-dl po-facts" });
   const usageBox = h("div", { class: "po-usage" });
-  el.append(head, hint, h("h2", { class: "section", style: { marginTop: "26px" } }, "Disk usage"), usageBox);
+  el.append(head, hint, h("h2", { class: "section", style: { marginTop: "26px" } }, "Disk usage"), usageBox,
+    h("h2", { class: "section", style: { marginTop: "26px" } }, "Assistant notes"), notesBox());
   el.insertBefore(facts, el.children[2]);
 
   function renderFacts(jobs) {
@@ -123,6 +124,30 @@ export function projectOverview(project) {
     renderUsage(null, refresh ? "measuring…" : "reading sizes…");
     try { const u = await api.projectUsage(proj.id, refresh); if (!stop) renderUsage(u); }
     catch (err) { if (!stop) renderUsage(null, "disk usage unavailable: " + (err.detail || err.message)); }
+  }
+
+  // What the assistant keeps about this project for later chats: the user reads, edits and clears it.
+  function notesBox() {
+    const help = h("div", { class: "field-help" }, "…");
+    const area = h("textarea", { class: "input mono", rows: 10, style: { width: "100%" },
+      placeholder: "No notes yet. The assistant adds what was asked and decided here; you can write your own." });
+    const status = h("span", { class: "muted small" });
+    const save = async (text) => {
+      try { const r = await api.saveProjectNotes(proj.id, text); area.value = text; status.textContent = `saved (${r.bytes} bytes)`; }
+      catch (err) { toastError(err, "The notes were not saved."); }
+    };
+    api.projectNotes(proj.id).then((n) => { if (!stop) { area.value = n.text; help.textContent = n.note; } })
+      .catch((err) => { help.textContent = "The notes cannot be read: " + (err.detail || err.message); });
+    return h("div", { class: "po-notes" }, help, area,
+      h("div", { class: "row", style: { gap: "8px", alignItems: "center", marginTop: "6px" } },
+        h("button", { class: "btn small", onclick: () => save(area.value) }, "Save"),
+        h("button", { class: "btn small secondary", onclick: async () => {
+          if (await confirmModal({ title: "Clear the assistant's notes?", message: "Later chats in this project start without them.",
+            okText: "Clear" })) {
+            try { await api.clearProjectNotes(proj.id); area.value = ""; status.textContent = "cleared"; }
+            catch (err) { toastError(err, "The notes were not cleared."); }
+          }
+        } }, "Clear"), status));
   }
 
   let lastJobs = null;

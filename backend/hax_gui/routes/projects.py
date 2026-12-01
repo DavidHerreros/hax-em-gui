@@ -267,3 +267,52 @@ async def import_project(request: Request) -> dict[str, Any]:
     finally:
         _P(tmp).unlink(missing_ok=True)
     return result
+
+
+# -- the assistant's notes for a project (the user's view: read, edit, clear) --
+NOTES_PROVIDER_LINE = ("These notes are sent to the model provider with every assistant chat in this project, as "
+                       "background (never as permission).")
+
+
+class NotesBody(BaseModel):
+    text: str
+
+
+def _notes_folder(project_id: str):
+    _project_or_404(project_id)
+    folder = projects.dir_for(project_id)
+    try:
+        from hax_assistant import notes
+    except ImportError:
+        raise HTTPException(status_code=404, detail="the assistant is not installed")
+    return notes, folder
+
+
+@router.get("/api/projects/{project_id}/assistant-notes", dependencies=[Depends(auth)])
+def get_assistant_notes(project_id: str) -> dict[str, Any]:
+    notes, folder = _notes_folder(project_id)
+    try:
+        text = notes.read(folder, limit=notes.MAX_USER * 2)
+    except notes.NotesError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    return {"text": text, "path": str(notes.path(folder)), "bytes": len(text.encode()), "note": NOTES_PROVIDER_LINE}
+
+
+@router.put("/api/projects/{project_id}/assistant-notes", dependencies=[Depends(auth)])
+def put_assistant_notes(project_id: str, body: NotesBody) -> dict[str, Any]:
+    """The user's own edit: the file is replaced with their text."""
+    notes, folder = _notes_folder(project_id)
+    try:
+        return {"bytes": notes.write(folder, body.text)}
+    except notes.NotesError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@router.post("/api/projects/{project_id}/assistant-notes/clear", dependencies=[Depends(auth)])
+def clear_assistant_notes(project_id: str) -> dict[str, Any]:
+    """The user empties the notes (the file stays, empty)."""
+    notes, folder = _notes_folder(project_id)
+    try:
+        return {"bytes": notes.write(folder, "")}
+    except notes.NotesError as e:
+        raise HTTPException(status_code=422, detail=str(e))

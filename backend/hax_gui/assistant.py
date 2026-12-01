@@ -510,7 +510,8 @@ def stream_reply(messages: list[dict], grounded: bool = True,
 
 def stream_events(messages: list[dict], grounded: bool = True,
                   run: Optional[dict] = None, allow_actions: bool = False,
-                  interaction=None, tools=None, runs: Optional[list] = None) -> Iterator[dict]:
+                  interaction=None, tools=None, runs: Optional[list] = None,
+                  project_notes: Optional[str] = None) -> Iterator[dict]:
     """Yield typed events (status activity + content tokens + action proposals).
 
     ``run`` (optional) is a dict of resolved artifact paths for an attached run:
@@ -525,7 +526,22 @@ def stream_events(messages: list[dict], grounded: bool = True,
     notes = scratch_note() + ("\n" + custom_programs.scripts_note() if session.tier == "free" else "")
     return session.stream_events(messages, grounded=grounded, run=run, allow_actions=allow_actions,
                                  interaction=interaction, tools=tools, host_notes=notes,
-                                 **({"runs": runs} if runs else {}))
+                                 **({"runs": runs} if runs else {}),
+                                 **({"project_notes": project_notes} if project_notes else {}))
+
+
+def project_notes(project_id: Optional[str]) -> str:
+    """The project's notes for a chat turn (background for the model); "" without a project, notes, or a
+    readable notes file (the Notes panel says why)."""
+    if not _INSTALLED or not project_id:
+        return ""
+    from . import projects
+    from hax_assistant import notes
+    try:
+        folder = projects.dir_for(project_id)
+        return notes.read(folder) if folder is not None else ""
+    except (notes.NotesError, OSError, projects.ProjectsRootUnset):
+        return ""
 
 
 def scratch_note() -> str:
