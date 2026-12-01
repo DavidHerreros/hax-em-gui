@@ -145,6 +145,7 @@ def _short_task_jobs(monkeypatch):
     monkeypatch.setattr(assistant_script_loop, "HEARTBEAT_S", 3)
     monkeypatch.setattr(assistant_script_loop, "WAIT_FOR_MODEL_S", 60)
     monkeypatch.setattr(assistant_script_loop, "WAIT_FOR_USER_S", 60)
+    monkeypatch.setattr(assistant_script_loop, "REVIEW", False)     # on in test_script_review.py
 
 
 @pytest.fixture()

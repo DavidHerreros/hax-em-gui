@@ -73,7 +73,7 @@ def test_three_attempts_make_one_block_and_one_message(client, run, proj, script
     assert {m.get("posted") for m in _msgs(cid) if m.get("posted")} == {"script", "work", "continue"}  # no job lines
     w = blocks[0]["work"]
     assert w["state"] == "ended" and not w["stoppable"] and blocks[0]["content"] == f"Split even/odd: {w['line']}"
-    assert re.fullmatch(r"Worked \d+ (s|min) · 3 attempts · passed", w["line"]), w["line"]
+    assert re.fullmatch(r"Worked \d+ (s|min) · 3 attempts · passed, not reviewed", w["line"]), w["line"]
     texts = _texts(cid)
     assert _in_order(texts, [
         "Attempt 1 started: version 1, approved by your click", "Attempt 1 failed", "Reading the error of attempt 1",
@@ -118,7 +118,7 @@ def test_the_block_survives_a_restart_and_goes_on_in_place(client, run, proj, sc
     assert _in_order(_texts(cid), ["Paused: the assistant's model", "Resumed by you", "Reading the error of attempt 1",
                                    "Version submitted as revision 2", "Attempt 2 passed",
                                    "The assistant: Fixed."]) is True
-    assert re.fullmatch(r"Worked \d+ (s|min) · 2 attempts · passed", after[0]["work"]["line"])
+    assert re.fullmatch(r"Worked \d+ (s|min) · 2 attempts · passed, not reviewed", after[0]["work"]["line"])
 
 
 def test_the_block_keeps_its_last_steps_short_and_counts_the_others(client, proj):

@@ -74,7 +74,7 @@ def test_one_job_from_approval_to_green_and_its_outputs_wire_from_the_passing_at
     assert card["loop_attempts"][2]["note"] == "split by row parity instead" and "-x = 1 / 0" in card["loop_attempts"][2]["diff"]
     assert card["budget"]["used_turns"] == 2 and card["job"]["status"] == "succeeded"
     blocks = [m for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "work"]
-    assert not _status_lines(cid) and len(blocks) == 1 and blocks[0]["work"]["line"].endswith("· 3 attempts · passed")
+    assert not _status_lines(cid) and len(blocks) == 1 and blocks[0]["work"]["line"].endswith("· 3 attempts · passed, not reviewed")
     texts = [m["content"] for m in _lines(cid)]
     assert not [x for x in texts if "Continue" in x or "revisions left" in x]       # never asked to continue
     workdir = jobs[0]["workdir"]
@@ -263,7 +263,7 @@ h1, h2 = (mrcfile.read(f) for f in a.halves)
 res = (np.abs(h1 - h2) + 3.0).astype(np.float32)
 out = lambda name: os.path.join(a.output_path, name)
 mrcfile.write(out("local_resolution.mrc"), res, overwrite=True)
-mrcfile.write(out("local_resolution_mask.mrc"), (res > 0).astype(np.float32), overwrite=True)
+mrcfile.write(out("local_resolution_mask.mrc"), (res > 3.5).astype(np.float32), overwrite=True)
 json.dump({"median": float(np.median(res))}, open(out("resolution_stats.json"), "w"))
 open(out("metrics_log/scalars.txt"), "w").write("median %f" % float(np.median(res)))
 '''

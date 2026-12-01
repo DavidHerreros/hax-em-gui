@@ -70,7 +70,8 @@ def test_a_success_claim_is_corrected_and_the_loop_goes_on(client, run, proj, sc
              for s in m["work"]["steps"]]
     claim = steps.index("The assistant: It works now.")        # the model's claim, in the block; the server's says failed
     assert next(x for x in steps[claim:] if x.startswith("Attempt 2 ")).startswith("Attempt 2 failed")
-    assert [m["content"] for m in _lines(cid)] == ["Done: it wrote even.xmd and odd.xmd."]   # the success turn, once
+    assert [m["content"] for m in _lines(cid)] == ["**The script task “Split even/odd” passed, not reviewed** after 3 "
+                                                   "attempts.\n\nDone: it wrote even.xmd and odd.xmd."]   # once
     assert assistant_scripts.get(tid)["status"] == "succeeded" and not be.replies and len(_jobs(proj["id"])) == 1
 
 

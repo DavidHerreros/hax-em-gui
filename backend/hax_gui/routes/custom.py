@@ -127,9 +127,10 @@ class Decision(BaseModel):
 
 @router.post("/api/assistant/scripts/tasks/{task_id}/decide", dependencies=[Depends(auth)])
 async def script_decide(task_id: str, body: Decision) -> dict[str, Any]:
-    """The user's click on the approval card: approve_run, save, reject or stop. Every choice but stop names the
-    revision the card showed; a click on code the user did not see is refused."""
-    if body.choice in ("approve_run", "save", "reject") and body.rev is None:
+    """The user's click on the approval card: approve_run, save, reject, resume, accept (a result that met every
+    expectation, kept on a paused task) or stop. Every choice but stop names the revision the card showed; a click
+    on code the user did not see is refused."""
+    if body.choice in ("approve_run", "save", "reject", "accept") and body.rev is None:
         raise HTTPException(409, "This card is from an older page: reload the chat to see the current card.")
     try:
         return await assistant_scripts.decide(task_id, body.choice, body.gpu, body.rev)

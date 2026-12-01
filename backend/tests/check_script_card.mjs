@@ -4,7 +4,7 @@
 // States, the buttons each offers, the revisions a per-task approval still covers, and that a chat's cards
 // come from its posted messages (so they survive switching chats and reloading).
 import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU, isCardStub, isLiveCard, stubText, attemptLine, budgetLine,
-         isWorkBlock, workState }
+         isWorkBlock, workState, resultLines, CHOICES }
   from "../hax_gui/frontend/js/views/scriptCardState.js";
 import { placeReply } from "../hax_gui/frontend/js/views/chatOrder.js";
 import { outputsOfKind, defaultOutput, needsChoice, inputLabel } from "../hax_gui/frontend/js/views/customPorts.js";
@@ -221,6 +221,30 @@ ok(wb.ended && !wb.live && !wb.canStop && wb.line === "Worked 4 min · 3 attempt
 ok(wb.earlier === "… 7 earlier steps" && workState(block("running", { earlier: 1 })).earlier === "… 1 earlier step",
   "the steps no longer kept are counted");
 ok(!workState(block("ended", { stoppable: true })).canStop, "an ended block never offers Stop");
+
+// expected results before approval, the result of the job, and the user's accept of a result kept on a pause
+const expected = [{ name: "masks", lines: ["as many files as input states", "each file a valid mask (the box of input states)",
+                                           "at least one file (always applied)"] }];
+c = cardState(task("awaiting", [prop(1, "awaiting", { expected })]));
+ok(c.expected.length === 1 && c.expected[0].name === "masks" && c.expected[0].text.startsWith("as many files as input states; each")
+   && c.expected[0].text.endsWith("(always applied)"), "the card says what each output must be, the defaults too");
+ok(cardState(task("awaiting", [prop(1, "awaiting")])).expected.length === 0, "an older proposal: no expected results row");
+const produced = ["masks: 3 files: mask_001.mrc (1024 bytes), mask_002.mrc (1024 bytes), mask_003.mrc (1024 bytes)"];
+c = cardState(looped("paused", { candidate: 2, result: produced }));
+ok(JSON.stringify(c.buttons) === JSON.stringify(["accept", "resume"]) && CHOICES.accept === "Accept this result" && c.canStop,
+   "paused with a result kept: accept it, resume or stop");
+ok(c.result.lines[0] === produced[0] && c.result.how === "Attempt 2 met every expectation: it waits for you to accept it",
+   "the kept result and what it waits for");
+ok(cardState(looped("running", { candidate: 2, result: produced })).result.how.endsWith("the assistant is checking it"),
+   "while the assistant reviews it");
+c = cardState(looped("succeeded", { job: { ...job, status: "succeeded" }, result: produced,
+                                    accepted: { attempt: 2, by: "assistant", summary: "Three masks, one per state." } }));
+ok(c.result.how === "Checked by the assistant: Three masks, one per state." && c.buttons.length === 0, "checked by the assistant");
+ok(resultLines({ status: "succeeded", result: produced, accepted: { attempt: 2, by: "user" } }).how === "Accepted by you"
+   && resultLines({ status: "succeeded", result: produced }).how === "Not reviewed" && resultLines({ result: [] }) === null,
+   "accepted by you, not reviewed, nothing to show");
+ok(attemptLine({ n: 1, version: 1, outcome: "passed", review: "rejected" }).text.endsWith("· result rejected by the review"),
+   "a result the review rejected says so");
 
 console.log(failed ? `${failed} check(s) failed` : "all checks passed");
 process.exit(failed ? 1 : 0);

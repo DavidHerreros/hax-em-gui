@@ -6,7 +6,7 @@ export const STATUS_LABEL = {
   saved: "Saved as a program, not run", rejected: "Rejected", stopped: "Stopped", paused: "Paused",
 };
 export const CHOICES = { approve_run: "Approve and run", save: "Save without running", reject: "Reject", stop: "Stop",
-                         resume: "Resume" };
+                         resume: "Resume", accept: "Accept this result" };
 // While a task's job waits for a changed envelope, the same two clicks continue it or end it.
 export const LOOP_CHOICES = { approve_run: "Approve the change and continue", reject: "Reject (ends the job)" };
 const KIND = { particles: "particles", volume: "a volume", mask: "a mask", half_maps: "half maps", latents: "latents",
@@ -45,7 +45,7 @@ export function cardState(task) {
     missing: cur.missing || [], notes: cur.notes || [],
     // a replaced proposal cannot be approved; a job waiting on a changed envelope: continue or end it
     buttons: awaiting && !task.replaced_by ? (looping ? ["approve_run", "reject"] : ["approve_run", "save", "reject"])
-      : task.status === "paused" && looping ? ["resume"] : [],
+      : task.status === "paused" && looping ? (task.candidate ? ["accept", "resume"] : ["resume"]) : [],
     labels: looping ? LOOP_CHOICES : {},
     canStop: looping ? ["running", "awaiting", "paused"].includes(task.status) && Boolean(task.job)
       && ACTIVE.includes(task.job.status) : ["running", "failed"].includes(task.status),
@@ -53,6 +53,9 @@ export function cardState(task) {
     attempts: (task.loop_attempts || []).map(attemptLine),
     budget: looping && task.budget ? budgetLine(task.budget) : null,
     changes: (task.pending && task.pending.changes) || [],
+    // what each output must be (fixed at approval; the defaults always apply), and what the job's result holds
+    expected: (cur.expected || []).map((e) => ({ name: e.name, text: (e.lines || []).join("; ") })),
+    result: resultLines(task),
     // a failed run may come back revised and run without a click, at most this many times
     coveredLeft: ["running", "failed"].includes(task.status) ? coveredLeft : 0,
     versions: props.map((p) => ({ n: p.n, state: p.state, version: p.version || null, job: p.job_id || null,
@@ -66,11 +69,24 @@ export function cardState(task) {
 }
 
 const ACTIVE = ["pending", "queued", "running", "cancelling"];
+// The result shown on the card: what the accepted (or waiting, or passing) attempt produced, and who accepted it.
+export function resultLines(task) {
+  const lines = (task && task.result) || [];
+  if (!lines.length) return null;
+  const acc = task.accepted;
+  const how = acc ? (acc.by === "assistant" ? `Checked by the assistant${acc.summary ? `: ${acc.summary}` : ""}`
+                                            : "Accepted by you")
+    : task.candidate ? `Attempt ${task.candidate} met every expectation: `
+      + (task.status === "paused" ? "it waits for you to accept it" : "the assistant is checking it")
+    : task.status === "succeeded" ? "Not reviewed" : null;
+  return { lines, how };
+}
 // One attempt in a task's job: its version, outcome, why it failed, the end of its log and the change from the
 // version before.
 export function attemptLine(a) {
   const secs = a.seconds != null ? `, ${a.seconds} s` : "";
-  return { n: a.n, text: `Attempt ${a.n} · version ${a.version} · ${a.outcome}${secs}`, outcome: a.outcome,
+  const review = { rejected: " · result rejected by the review", accepted: " · accepted" }[a.review] || "";
+  return { n: a.n, text: `Attempt ${a.n} · version ${a.version} · ${a.outcome}${secs}${review}`, outcome: a.outcome,
            why: (a.reasons || []).join("; "), note: a.note || "", error: a.error || "", diff: a.diff || "" };
 }
 export function budgetLine(b) {

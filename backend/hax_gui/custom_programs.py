@@ -244,11 +244,14 @@ def _usable(name: str):
 
 
 _LOOP_LAUNCH: set[str] = set()      # versions being launched as a script task's one job (assistant_scripts)
+_REVIEW_LAUNCH: set[str] = set()    # ... whose passing attempt waits for a review (--task-review)
 
 
-def loop_launch(name: str, on: bool) -> None:
-    """Mark ``name`` as launched for a script task's job: its launcher supervises attempts (--task_loop)."""
+def loop_launch(name: str, on: bool, review: bool = False) -> None:
+    """Mark ``name`` as launched for a script task's job: its launcher supervises attempts (--task_loop), and with
+    ``review`` a passing attempt waits for the model's (or the user's) accept before the job ends."""
     (_LOOP_LAUNCH.add if on else _LOOP_LAUNCH.discard)(name)
+    (_REVIEW_LAUNCH.add if on and review else _REVIEW_LAUNCH.discard)(name)
 
 
 def launcher_prefix(name: str, gpu: Any = None, job_dir: Any = None) -> list[str]:
@@ -269,7 +272,8 @@ def launcher_prefix(name: str, gpu: Any = None, job_dir: Any = None) -> list[str
             + (["--network_allowed"] if s["scripts_network"] else [])
             + (["--allow_degraded"] if s["scripts_allow_degraded"] else [])
             + (["--gpu", chosen] if chosen is not None else [])
-            + (["--task_loop", "--wait_s", str(_loop_wait())] if name in _LOOP_LAUNCH else []))
+            + (["--task_loop", "--wait_s", str(_loop_wait())] if name in _LOOP_LAUNCH else [])
+            + (["--task-review"] if name in _REVIEW_LAUNCH else []))
 
 
 def _loop_wait() -> int:

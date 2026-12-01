@@ -167,7 +167,8 @@ async def _turn(rec: dict[str, Any], prompt: str, reply: dict | None = None, on_
         if reply is not None:
             reply.update(text=text.strip(), notes=list(inter.notes))
         else:
-            _post(chat_id, "\n\n".join([text.strip() or "(no reply)"] + inter.notes))
+            _post(chat_id, "\n\n".join(([rec["head"]] if rec.get("head") else []) + [text.strip() or "(no reply)"]
+                                       + inter.notes))
         assistant_scripts.after_turn(chat_id, started, rec.get("followed"))   # what the runs really did
         return True
     finally:

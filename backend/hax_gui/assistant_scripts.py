@@ -109,6 +109,7 @@ def _pkg():
 def check(project_id: str, decl: dict, code: str, values: dict, params: dict) -> dict[str, Any]:
     """A proposal as the card shows it, checked; ScriptError with every problem otherwise. Nothing is stored."""
     custom, sandbox = _pkg()
+    from hax_assistant.custom import expect
     s = settings_store.scripts()
     if not s["scripts_enabled"]:
         raise ScriptError("scripts are switched off: the user can switch them on in Settings → Assistant → Scripts")
@@ -158,7 +159,9 @@ def check(project_id: str, decl: dict, code: str, values: dict, params: dict) ->
             "writes": "the output folder of its own new job folder", "network": network, "limits": limits,
             "missing": sandbox.missing(policy), "notes": notes, "gpu_needed": decl["needs"]["gpu"],
             "gpu_reason": decl["needs"]["gpu_reason"], "network_reason": decl["needs"]["network_reason"],
-            "permissions": custom.permissions(decl, values, network)}
+            "permissions": custom.permissions(decl, values, network),
+            "expected": [{"name": o["name"], "lines": expect.describe(o["type"], o.get("expect"))}
+                         for o in decl["outputs"]]}
 
 
 # ── the task and its card ────────────────────────────────────────────────────
@@ -256,7 +259,8 @@ async def propose(chat_id: str | None, project_id: str, decl: dict, code: str, v
     if task is None or why_new:                      # a new request is a new task, with its own card
         origin, task_id = task, uuid.uuid4().hex[:12]
         _save({"id": task_id, "chat_id": chat_id, "project_id": project_id, "status": "awaiting", "created": _now(),
-               "loop": True, "model": model, "proposals": [], **({"from_task": origin["id"]} if why_new else {})})
+               "loop": True, "model": model, "proposals": [], "request": _request(chat_id),
+               **({"from_task": origin["id"]} if why_new else {})})
         if why_new:
             update(origin["id"], lambda t: t.__setitem__("replaced_by", task_id))
     saved_before = [p for p in (task or {}).get("proposals", []) if p.get("state") == "approved" and not why_new]
@@ -284,6 +288,14 @@ async def propose(chat_id: str | None, project_id: str, decl: dict, code: str, v
                             f"approved it runs as the task's one job, which you then fix within what was approved "
                             f"until it works; nothing has run yet{kept}",
             "notes": prop["notes"], **({"new_task": True, "note": why_new} if why_new else {})}
+
+
+def _request(chat_id: str | None) -> str:
+    """The user's latest message in the chat (what a new task is for; its review reads it), bounded."""
+    msgs = (chat_store.manager.get(chat_id) or {}).get("messages") or [] if chat_id else []
+    last = next((m for m in reversed(msgs) if isinstance(m, dict) and m.get("role") == "user" and not m.get("posted")),
+                None)
+    return str((last or {}).get("shown") or (last or {}).get("content") or "")[:2000]
 
 
 def _not_a_revision(task: dict[str, Any], decl: dict[str, Any]) -> str | None:
@@ -433,11 +445,14 @@ async def decide(task_id: str, choice: str, gpu: str | None = None, rev: int | N
                 await manager.cancel(jid)
         _post(task_id)
         return public(get(task_id))
-    if choice == "resume":
+    if choice in ("resume", "accept"):
         if rev is not None and rev != len(task["proposals"]):
             _post(task_id)
             raise OutOfDate(OUT_OF_DATE.format(rev=len(task["proposals"])))
-        loop.resume(task_id)
+        if choice == "accept":
+            await loop.accept(task_id, "user")
+        else:
+            loop.resume(task_id)
         return public(get(task_id))
     if choice not in ("approve_run", "save", "reject"):
         raise ScriptError(f"unknown choice {choice!r}")
@@ -712,12 +727,15 @@ async def _loop_revision_turn(task_id: str) -> None:
     if task is None or not task.get("revise") or task["status"] != "running" or not loop.alive(task):
         return
     before, replaced, asked = len(task["proposals"]), task.get("replaced_by"), task["revise"].get("queued")
-    rec = {"chat_id": task["chat_id"], "project_id": task["project_id"], "depth": 0, "note": "fix the script",
-           "followed": [task["job_id"]]}
-    loop.work(task_id, f"Reading the error of attempt {task['attempts'][-1]['n']}", "read")
+    review = task["revise"].get("review")
+    rec = {"chat_id": task["chat_id"], "project_id": task["project_id"], "depth": 0,
+           "note": "check the result" if review else "fix the script", "followed": [task["job_id"]]}
+    loop.work(task_id, f"Checking the result of attempt {review}" if review
+              else f"Reading the error of attempt {task['attempts'][-1]['n']}", "read")
     ran, reply = False, {}
     try:
-        ran = await assistant_continue._turn(rec, _loop_prompt(task), reply=reply,
+        ran = await assistant_continue._turn(rec, _review_prompt(task, review) if review else _loop_prompt(task),
+                                             reply=reply,
                                              on_tool=lambda name, args: loop.work(task_id, loop.tool_text(name, args),
                                                                                   "tool"))
     finally:                                         # this turn's request only: the turn may have queued the next
@@ -737,7 +755,12 @@ async def _loop_revision_turn(task_id: str) -> None:
             _say(task["chat_id"], said)
         await loop.give_up(task_id, "it proposed a different program instead: a new task, waiting for your approval "
                                     "on its card below")
-    elif last.get("outcome") == "passed" and last.get("in_turn") == "seen":
+    elif (task.get("accepted") or {}).get("by") == "assistant":   # accepted in this turn: its reply is the outcome
+        if review and len(task["proposals"]) == before:
+            update(task_id, lambda t: t.__setitem__("budget", {**loop.budget(t),
+                                                                "used_turns": loop.budget(t)["used_turns"] + 1}))
+        _say(task["chat_id"], loop.success_head(task, loop.PASSED["assistant"]) + (f"\n\n{said}" if said else ""))
+    elif last.get("outcome") == "passed" and last.get("in_turn") == "seen" and not task.get("candidate"):
         _say(task["chat_id"], said or "It worked.")  # the outcome, read in this turn
     elif len(task["proposals"]) == before and task["status"] == "running":
         loop.turn_spent(task_id)
@@ -745,6 +768,19 @@ async def _loop_revision_turn(task_id: str) -> None:
         if said:
             _say(task["chat_id"], said)
         _post(task_id)
+
+
+def _review_prompt(task: dict[str, Any], n: int) -> str:
+    """What the model checks before a result is final: the user's request, the expectations, what it produced."""
+    from . import assistant_script_loop as loop
+    m = loop.review_material(task, n)
+    expected = "\n".join(f"- {k}: {'; '.join(v)}" for k, v in m["expected_results"].items())
+    produced = "\n".join(f"- {x}" for x in m["produced"]) or "- (no summary)"
+    return (f"[automatic: attempt {n} of your script task {task['id']} met every expectation] Before it is final, "
+            f"check that it is what the user asked for.\nThe user's request: {m['request']}\nThe program: "
+            f"{m['program']} — {m['method']}\nIts expected results (approved by the user; all met):\n{expected}\n"
+            f"What attempt {n} produced:\n{produced}\nIts output folder: {m['output_folder']}\n"
+            + loop.REVIEW_NOTE.format(task_id=task["id"]) + f" ({loop.budget_text(task)}.)")
 
 
 def _loop_prompt(task: dict[str, Any]) -> str:
@@ -928,9 +964,9 @@ ORIGINS = {"builtin": "built-in operation", "tool": "saved tool", "project": "pr
 
 def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_id: str | None,
           model: str | None = None, started: list | None = None) -> list:
-    """propose_script, propose_command, give_up_script, list_custom_programs, read_custom_job and script_tasks; only
-    the last three when scripts are off (built-in operations still run). None of them runs code without the user's
-    click: after it, a next version inside the approved envelope runs in the task's one job."""
+    """propose_script, propose_command, accept_result, give_up_script, list_custom_programs, read_custom_job and
+    script_tasks; only the last three when scripts are off (built-in operations still run). None of them runs code
+    without the user's click: after it, a next version inside the approved envelope runs in the task's one job."""
     enabled = settings_store.scripts()["scripts_enabled"]
     from hax_assistant.agent import Tool
     from hax_assistant.custom import CONTRACT, INPUT_TYPES, OUTPUT_TYPES
@@ -958,6 +994,16 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
                        change_note=None):
         return on_loop(propose(chat_id, where(project), declaration, code, inputs or {}, params or {}, task_id,
                                model, cancel=cancel, started=started, note=change_note))
+
+    def accept_result(ctx, task_id, summary):
+        from . import assistant_script_loop as script_loop
+        task = get(task_id)
+        if task is None or task.get("chat_id") != chat_id or not script_loop.is_loop(task):
+            raise ValueError(f"there is no script task {task_id} in this chat")
+        on_loop(script_loop.accept(task_id, "assistant", str(summary or "")))
+        return {"status": "accepted", "task_id": task_id, "attempt": get(task_id)["accepted"]["attempt"],
+                "note": "Its job finishes with this result. Tell the user what it produced, then go on with their "
+                        "request."}
 
     def give_up_script(ctx, task_id, reason):
         from . import assistant_script_loop as script_loop
@@ -1004,8 +1050,16 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
         if j is None or not custom_programs.is_custom(j.get("program")):
             raise ValueError("not a job of a custom program (list_jobs shows the jobs)")
         pkg = custom_programs._pkg()
+        rec = pkg.read_results(j["workdir"]) or {}
+        if rec.get("state") == "review":             # a task's candidate: its attempt's outputs and summary
+            a = next((x for x in rec.get("attempts") or [] if x.get("n") == rec.get("candidate")), {})
+            rec = {**rec, "outputs": a.get("outputs"), "summary": a.get("summary"),
+                   "output_folder": f"{j['workdir']}/{a.get('output_dir')}"}
         return {"job": j["id"], "status": j["status"], "gpu": f"GPU {j['gpu']}" if j.get("gpu") else "none (CPU)",
-                "outputs": (pkg.read_results(j["workdir"]) or {}).get("outputs"), "log_tail": log_tail(j),
+                "outputs": rec.get("outputs"), "log_tail": log_tail(j),
+                **({"result_under_review": {"attempt": rec.get("candidate"), "summary": rec.get("summary"),
+                                            "output_folder": rec.get("output_folder")}}
+                   if rec.get("state") == "review" else {}),
                 **({"note": NOT_YET} if j["status"] in ACTIVE else
                    {"note": "It did NOT work: never say it works."} if j["status"] != "succeeded" else {})}
 
@@ -1015,7 +1069,8 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
         f"inputs [{{name, type, required, help}}] with type one of {kinds}, params [{{name, type (integer, number, "
         "string, boolean, enum), default, choices, help}], outputs [{name, type (" + ", ".join(OUTPUT_TYPES)
         + ", folder for a set of files, or null), path (relative to the output folder; half_maps: a list of two; "
-        "folder: a folder name), help}], needs {network, gpu, timeout_s, memory_mb, max_output_mb, max_files}")}
+        "folder: a folder name), help, expect (the conditions its result must meet)}], needs {network, gpu, "
+        "timeout_s, memory_mb, max_output_mb, max_files}")}
     task_arg = {"type": "string", "description": (
         "ONLY to give the same program (same declaration name) its next version: while its job is running after a "
         "failed attempt (it runs at once as the next attempt), before the user approved it, or after they saved it "
@@ -1048,7 +1103,11 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
                                     "fails you read the error and submit the next version with this task_id, and it "
                                     "runs at once in the same job — fix or rewrite the code as a developer would, "
                                     "until it works. Say what you changed (change_note). Changing the envelope waits "
-                                    "for the user's click. If it cannot work, call give_up_script. " + CONTRACT,
+                                    "for the user's click. If it cannot work, call give_up_script. State in each "
+                                    "output's expect the results the user's request implies (one mask per decoded "
+                                    "state: a folder output with files_as the states input and each a mask with "
+                                    "their box): a version passes only when they are met, and you then check the "
+                                    "result and call accept_result. " + CONTRACT,
                   {"declaration": decl_schema, "code": {"type": "string", "description": "the whole script.py"},
                    "inputs": {"type": "object", "description": "input name -> absolute path (two for half_maps)"},
                    "params": {"type": "object", "description": "param name -> value"},
@@ -1062,11 +1121,18 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
                    "inputs": {"type": "array", "items": {"type": "object"},
                               "description": "[{name, type, path, help}]: what it reads"},
                    "outputs": {"type": "array", "items": {"type": "object"},
-                               "description": "[{name, type or null, path, help}]"},
+                               "description": "[{name, type or null, path, help, expect}]: expect as for "
+                                              "propose_script"},
                    "params": {"type": "array", "items": {"type": "object"},
                               "description": "[{name, type, value, help}]"},
                    "needs": {"type": "object"}, "task_id": task_arg, "change_note": note_arg, "project": proj},
                   ["name", "title", "purpose", "command"]), propose_command),
+        Tool(spec("accept_result", "Accept the result of a script task's attempt that met every expectation and "
+                                   "waits for your review, once you checked it is what the user asked for: its job "
+                                   "finishes with it. summary: what it produced, in one sentence (shown to the user). "
+                                   "If the result is not right, submit a fixed version with propose_script instead.",
+                  {"task_id": {"type": "string"}, "summary": {"type": "string", "description": "one sentence"}},
+                  ["task_id", "summary"]), accept_result),
         Tool(spec("give_up_script", "End a script task's job without a working version, with the reason (when it "
                                     "cannot work: wrong data, a missing dependency, an impossible request). The user "
                                     "sees it on the card. Use it instead of answering without a next version.",
@@ -1114,6 +1180,9 @@ async def chat_tasks(chat_id: str | None) -> dict[str, Any]:
                     **({"stored_versions": saved} if saved else {}),
                     **({"waits_for": f"the user's click on its card (revision {len(t['proposals'])})"}
                        if t["status"] == "awaiting" else {}),
+                    **({"result_waiting_for_review": {"attempt": t["candidate"],
+                                                      "produced": t["attempts"][t["candidate"] - 1].get("summary")}}
+                       if t.get("candidate") and not t.get("accepted") else {}),
                     **({"to_change_it": "propose a revision with this task_id: the saved version stays, the "
                                         "revision is a new version the user approves on the card at the end"}
                        if t["status"] == "saved" and not t.get("replaced_by") else {}),
@@ -1148,8 +1217,10 @@ async def _settle_launched(job_id: str) -> dict[str, Any]:
                     "(propose_script without task_id), which the user approves on its card."}
 
 
-def _success_turn(chat_id: str | None, project_id: str | None, job: dict[str, Any], depth: int) -> None:
-    """The model hears that a run it was following worked and goes on with the user's request (bounded)."""
+def _success_turn(chat_id: str | None, project_id: str | None, job: dict[str, Any], depth: int,
+                  head: str | None = None) -> None:
+    """The model hears that a run it was following worked and goes on with the user's request (bounded); ``head``:
+    the server's line that opens its message (how a script task's result was accepted), said alone without a model."""
     from . import assistant_continue
     if not chat_id or chat_store.manager.get(chat_id) is None:
         return
@@ -1159,6 +1230,8 @@ def _success_turn(chat_id: str | None, project_id: str | None, job: dict[str, An
     except Exception:  # noqa: BLE001 - no model: the job line says it worked
         free = False
     if not free:
+        if head:
+            _say(chat_id, head)
         return
     if depth >= assistant_continue.MAX_CHAIN:
         _say(chat_id, f"Job “{job.get('name') or job['program']}” worked. The assistant went on by itself "
@@ -1168,7 +1241,7 @@ def _success_turn(chat_id: str | None, project_id: str | None, job: dict[str, An
               f"(“{job.get('name')}”) succeeded. Its output checks: {json.dumps(_checks(job))}.\nSay briefly what it "
               "produced and go on with the user's request above if something is left to do; do not run it again.")
     rec = {"chat_id": chat_id, "project_id": project_id, "depth": depth, "note": "go on after the run",
-           "followed": [job["id"]]}
+           "followed": [job["id"]], **({"head": head} if head else {})}
     from . import assistant_monitor
     assistant_monitor.when_free(chat_id, lambda: _spawn(assistant_continue._turn(rec, prompt), chat_id,
                                                         "going on after a run"))
@@ -1270,7 +1343,8 @@ def after_turn(chat_id: str | None, started: list | None, followed: list | None 
 
         def close_attempt(t: dict[str, Any]) -> None:
             a = t["attempts"][-1]
-            if a["outcome"] == "failed" and a.get("in_turn") == "seen" and not a.get("closed"):
+            undecided = a["outcome"] == "passed" and t.get("candidate") == a["n"] and not t.get("accepted")
+            if (a["outcome"] == "failed" or undecided) and a.get("in_turn") == "seen" and not a.get("closed"):
                 a["closed"] = True
                 closed["yes"] = True
         update(found["id"], close_attempt)

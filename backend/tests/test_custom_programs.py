@@ -186,8 +186,8 @@ def test_no_tool_or_assistant_path_changes_the_scripts_settings_or_approves():
     finally:
         settings_store.update({"scripts_enabled": False})
         loop.close()
-    assert names == {"propose_script", "propose_command", "give_up_script", "list_custom_programs", "read_custom_job",
-                     "script_tasks"}
+    assert names == {"propose_script", "propose_command", "accept_result", "give_up_script", "list_custom_programs",
+                     "read_custom_job", "script_tasks"}
     off = {t.spec.name for t in assistant_scripts.tools(loop, cancel, None, None)}
     assert off == {"list_custom_programs", "read_custom_job", "script_tasks"}   # off: listing only, nothing proposes code
 
