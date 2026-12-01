@@ -493,6 +493,9 @@ async def decide(task_id: str, choice: str, gpu: str | None = None, rev: int | N
         prop["state"] = "approving"                  # this revision, and nothing else, is being stored
         if choice == "approve_run":
             t.update(status="running", message="Starting…", loop=True)
+            if (t.get("pending") or {}).get("kind") == "resume":      # as the paused task's Resume
+                t.update(budget=loop._fresh_budget(), idle_turns=0, stuck_from=len(t.get("attempts") or []),
+                         review_rejects=0)
         chose["n"] = prop["n"]
     try:
         update(task_id, decision)
@@ -1073,9 +1076,10 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
         "timeout_s, memory_mb, max_output_mb, max_files}")}
     task_arg = {"type": "string", "description": (
         "ONLY to give the same program (same declaration name) its next version: while its job is running after a "
-        "failed attempt (it runs at once as the next attempt), before the user approved it, or after they saved it "
-        "without running. A new request, even a follow-up of a script that worked, is a new script: omit task_id (a "
-        "task_id of a task that already worked, or of a different program, starts a new task anyway)")}
+        "failed attempt (it runs at once as the next attempt), while its card waits for the user or it is paused (a "
+        "new card replaces the waiting one), before the user approved it, or after they saved it without running. "
+        "A new request, even a follow-up of a script that worked, is a new script: omit task_id (a task_id of a "
+        "task that already worked, or of a different program, starts a new task anyway)")}
     note_arg = {"type": "string", "description": "for a next version: what you changed and why, in one sentence"}
     proj = {"type": "string", "description": "the GUI project (name or id); omit for the chat's project"}
     listing = [

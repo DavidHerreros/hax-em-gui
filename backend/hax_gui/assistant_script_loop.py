@@ -384,11 +384,8 @@ async def revise(task_id: str, prop: dict[str, Any], cancel=None, started: list 
     if state not in ("waiting", "review") or (attempts and attempts[-1]["outcome"] == "running"):
         raise S.ScriptError(f"attempt {len(attempts)} of this task is still running; its result comes first")
     candidate = task.get("candidate") if state == "review" and not task.get("accepted") else None
-    if task["status"] == "paused":
-        raise S.ScriptError("this task is paused (its budget is used): the user can resume it on its card")
-    if task["status"] == "awaiting":
-        raise S.ScriptError("this task waits for the user's click on its card (a change of what was approved)")
-    if budget_used(task):                            # also inside one chat turn
+    paused = task["status"] == "paused"              # a version instead of Resume: it waits for a click on a new card
+    if not paused and budget_used(task):             # also inside one chat turn
         _pause(task, budget_used(task))
         raise S.ScriptError(f"{budget_used(task)}: the task is paused until the user resumes it on its card")
     last = S._rev(task, attempts[-1]["proposal"]) if attempts else None
@@ -410,7 +407,7 @@ async def revise(task_id: str, prop: dict[str, Any], cancel=None, started: list 
     if env["gpu"] != task["envelope"]["gpu"]:
         raise S.ScriptError("a different GPU need cannot run in this task's job: propose it as a new task (without "
                             "task_id), which the user approves with its GPU")
-    inside = settings_store.scripts()["scripts_approval"] == "task" and dl.within(env, task["envelope"])
+    inside = not paused and settings_store.scripts()["scripts_approval"] == "task" and dl.within(env, task["envelope"])
     got: dict[str, Any] = {}
 
     def add(t: dict[str, Any]) -> None:
@@ -427,18 +424,20 @@ async def revise(task_id: str, prop: dict[str, Any], cancel=None, started: list 
             t["attempts"][candidate - 1]["review"] = "rejected"
             t.pop("candidate")
         if not inside:
-            changes = dl.envelope_changes(env, t["envelope"]) or ["approval is asked for every version"]
-            t.update(status="awaiting", pending={"kind": "envelope", "changes": changes}, message=(
-                "This version changes what you approved: " + "; ".join(changes) + ". Approve it to continue the "
-                "same job, or reject it to end the task."))
+            changes = ((["the paused job continues with a fresh budget"] if paused else [])
+                       + dl.envelope_changes(env, t["envelope"]) or ["approval is asked for every version"])
+            t.update(status="awaiting", pending={"kind": "resume" if paused else "envelope", "changes": changes},
+                     message=("This version continues the paused task: " if paused else
+                              "This version changes what you approved: ") + "; ".join(changes)
+                     + ". Approve it to continue the same job, or reject it to end the task.")
         got["n"] = prop["n"]
     task = S.update(task_id, add)
     if candidate:
         work(task_id, f"The assistant rejected the result of attempt {candidate}: {prop.get('note') or '(no reason)'}",
              "warn")
     if not inside:
-        work(task_id, f"Version submitted as revision {got['n']}: it changes what you approved ("
-             + "; ".join(task["pending"]["changes"]) + "), so it waits for your click on the card", "wait")
+        work(task_id, f"Version submitted as revision {got['n']}: it waits for your click on the card ("
+             + "; ".join(task["pending"]["changes"]) + ")", "wait")
         S._post(task_id)
         return {"status": "awaiting_approval", "task_id": task_id, "revision": got["n"],
                 "said_to_user": "a card at the end of the chat asks the user to approve what this version changes: "

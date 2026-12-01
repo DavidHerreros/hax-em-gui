@@ -388,9 +388,9 @@ def test_a_changed_envelope_or_per_version_approval_needs_a_click(client, run, p
     other.write_text(particles.read_text())
     moved = run(assistant_scripts.propose(cid, proj["id"], decl("task_two"), SPLIT, {"md": str(other)}, {}, tid))
     assert moved["status"] == "awaiting_approval" and f"input md (particles): {other}" in moved["said_to_user"]
-    with pytest.raises(assistant_scripts.ScriptError, match="waits for the user's click"):
-        run(assistant_scripts.propose(cid, proj["id"], decl("task_two"), SPLIT, {"md": str(particles)}, {}, tid))
-    run(assistant_scripts.decide(tid, "reject", rev=2))                     # the job ends, failed, with the reason
+    again = run(assistant_scripts.propose(cid, proj["id"], decl("task_two"), SPLIT + "#\n", {"md": str(other)}, {}, tid))
+    assert again["status"] == "awaiting_approval" and again["revision"] == 3       # it replaces the waiting card
+    run(assistant_scripts.decide(tid, "reject", rev=3))                     # the job ends, failed, with the reason
     t = assistant_scripts.get(tid)
     assert t["status"] == "failed" and t["message"].startswith("You rejected the change it needed (input md")
     wait_for_status(client, run, t["job_id"], {"failed"}, timeout=60)

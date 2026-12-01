@@ -19,7 +19,7 @@ from test_script_revise import BROKEN, _lines, _revision, _settle, _start, _task
 
 from hax_gui import assistant as assistant_bridge
 from hax_gui import assistant_script_loop as loop
-from hax_gui import assistant_scripts, custom_programs, settings_store
+from hax_gui import assistant_monitor, assistant_scripts, custom_programs, settings_store
 from hax_gui import chats as chat_store
 from hax_gui.jobs import ACTIVE, manager
 
@@ -134,12 +134,58 @@ def test_the_budget_stops_the_loop_and_resume_continues_the_same_job(client, run
     assert t["message"].startswith("Paused: the 1 revisions of this approval are used")
     assert "The script task paused:** the 1 revisions of this approval are used" in _lines(cid)[-1]["content"]
     assert "next" not in _lines(cid)[-1] and manager.get(t["job_id"])["status"] == "running"
-    with pytest.raises(assistant_scripts.ScriptError, match="paused"):         # no new version while paused
-        run(assistant_scripts.propose(cid, proj["id"], d, SPLIT + "#\n", {"md": str(particles)}, {}, tid))
     run(assistant_scripts.decide(tid, "resume", rev=2))
     _settle(run)
     t = assistant_scripts.get(tid)
     assert t["status"] == "succeeded" and len(_jobs(proj["id"])) == 1 and len(t["attempts"]) == 3
+
+
+def test_a_change_asked_for_while_paused_comes_as_a_new_card_whose_click_continues_the_job(
+        client, run, proj, scripts_on, particles, model):
+    settings_store.update({"scripts_budget_turns": 1})
+    cid = chat_store.manager.create(proj["id"], "paused change")["id"]
+    d = decl("loop_paused")
+    be, s = model(_revision(d, BROKEN, particles), "Approve it.",
+                  _revision(d, BROKEN + "# v2\n", particles, "TASK"), "Still failing.",
+                  _revision(d, SPLIT, particles, "TASK"), "Approve the new card to go on.")
+    tid = _start(run, s, be, cid, proj, d, particles)
+    _until(run, lambda: assistant_scripts.get(tid)["status"] == "paused" and not assistant_monitor._busy.get(cid))
+    _user_turn(run, s, "split them by row parity instead", cid, proj["id"])     # instead of Resume
+    t = assistant_scripts.get(tid)
+    assert t["status"] == "awaiting" and t["pending"]["kind"] == "resume" and t["message"].startswith("This version continues the paused task")
+    assert chat_store.manager.get(cid)["messages"][-1]["id"] == t["mid"]           # the new card, at the end
+    assert manager.get(t["job_id"])["status"] == "running"                       # the same job waits
+    run(assistant_scripts.decide(tid, "approve_run", rev=3))
+    assert assistant_scripts.get(tid)["budget"]["used_turns"] == 0               # a fresh budget, as Resume
+    _settle(run)
+    t = assistant_scripts.get(tid)
+    assert t["status"] == "succeeded" and len(_jobs(proj["id"])) == 1 and len(t["attempts"]) == 3
+
+
+def test_a_change_asked_for_while_a_card_waits_replaces_it(client, run, proj, scripts_on, particles, model):
+    cid = chat_store.manager.create(proj["id"], "waiting change")["id"]
+    d = decl("loop_waiting")
+    more = decl("loop_waiting", outputs=d["outputs"] + [{"name": "copy", "type": "particles", "path": "copy.xmd"}])
+    split_more = SPLIT + textwrap.dedent('''\
+        import shutil
+        shutil.copy(os.path.join(a.output_path, "even.xmd"), os.path.join(a.output_path, "copy.xmd"))
+    ''')
+    be, s = model(_revision(d, BROKEN, particles), "Approve it.", _revision(more, split_more, particles, "TASK"),
+                  "It needs one more output: approve the change on the card.",
+                  _revision(more, split_more + "# the user's change\n", particles, "TASK"), "Changed; see the card.",
+                  _revision(d, SPLIT, particles, "TASK"), "Back to two outputs: it runs.")
+    tid = _start(run, s, be, cid, proj, d, particles)
+    _until(run, lambda: assistant_scripts.get(tid)["status"] == "awaiting" and not assistant_monitor._busy.get(cid))
+    _user_turn(run, s, "copy the odd half too", cid, proj["id"])                # instead of a click
+    t = assistant_scripts.get(tid)
+    assert [p["state"] for p in t["proposals"]] == ["approved", "superseded", "awaiting"] and t["status"] == "awaiting"
+    assert chat_store.manager.get(cid)["messages"][-1]["id"] == t["mid"]
+    with pytest.raises(assistant_scripts.OutOfDate):                              # the old card's click
+        run(assistant_scripts.decide(tid, "approve_run", rev=2))
+    _user_turn(run, s, "no, keep the two outputs", cid, proj["id"])              # inside what was approved: it runs
+    _settle(run)
+    t = assistant_scripts.get(tid)
+    assert t["status"] == "succeeded" and len(_jobs(proj["id"])) == 1 and t["envelope"]["outputs"] == ["particles"] * 2
 
 
 def test_the_time_budget_pauses_right_after_the_attempt(client, run, proj, scripts_on, particles, model, monkeypatch):
