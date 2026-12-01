@@ -142,9 +142,9 @@ async def _turn(rec: dict[str, Any], prompt: str) -> None:
     chat_id = rec["chat_id"]
     assistant_monitor.turn_started(chat_id)          # reviews and other continuations wait for it
     try:
-        cancel, inter = threading.Event(), _Nobody()
+        cancel, inter, started = threading.Event(), _Nobody(), []
         tools = assistant_tools.chat_tools(asyncio.get_running_loop(), inter, cancel, rec.get("project_id"),
-                                           chat_id=chat_id, depth=rec["depth"] + 1)
+                                           chat_id=chat_id, depth=rec["depth"] + 1, started=started)
         history = [{"role": m["role"], "content": m["content"]}
                    for m in ((chat_store.manager.get(chat_id) or {}).get("messages") or [])[-20:]
                    if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
@@ -156,6 +156,8 @@ async def _turn(rec: dict[str, Any], prompt: str) -> None:
                   next={"prompt": prompt, "shown": f"Continue: {rec['note']}", "used": False})
             return
         _post(chat_id, "\n\n".join([text.strip() or "(no reply)"] + inter.notes))
+        from . import assistant_scripts
+        assistant_scripts.after_turn(chat_id, started, rec.get("followed"))   # what the runs really did
     finally:
         assistant_monitor.turn_ended(chat_id)
 

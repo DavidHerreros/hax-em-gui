@@ -313,7 +313,10 @@ def sandbox_status() -> dict[str, Any]:
 BUILTIN_NOTE = ("Built-in metadata operations (builtin.metadata_split, _filter, _sample, _merge; see "
                 "list_custom_programs) split, filter, sample and merge particle sets: launch them with launch_job or "
                 "as workflow steps, like hax programs. Prefer a built-in operation, then a saved tool (tool.*), then a "
-                "new script. A script, built-in or saved tool may only be given the project's data as inputs: files "
+                "new script. A run that has only started or is running has not worked yet: report a run as working "
+                "only when a tool result says status succeeded, and when it says still_running, say that its result "
+                "will come as a later message. A script, built-in or saved tool may only be given the project's data "
+                "as inputs: files "
                 "in the project, data its jobs already use, and folders the user added in Settings → Assistant → "
                 "Scripts; any other path is refused, so ask the user to add its folder there.")
 

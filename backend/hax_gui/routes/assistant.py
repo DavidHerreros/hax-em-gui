@@ -13,7 +13,8 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .. import assistant as assistant_bridge
-from .. import assistant_actions, assistant_continue, assistant_monitor, assistant_tools, assistant_workflows
+from .. import assistant_actions, assistant_continue, assistant_monitor, assistant_scripts, assistant_tools
+from .. import assistant_workflows
 from .. import gpus as gpus_mod
 from .. import chats as chat_store
 from .. import ollama as ollama_manager_mod
@@ -560,7 +561,9 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
             # answer frame arrives or the turn is cancelled.
             interaction = assistant_bridge.ChatInteraction(lambda kind, val, post=post: post((kind, val)), cancel)
 
-            def _worker(messages=messages, grounded=grounded, run=run, runs=runs, job=job,
+            started: list = []                              # sandboxed jobs this turn's tools started
+
+            def _worker(messages=messages, grounded=grounded, run=run, runs=runs, job=job, started=started,
                         extra_jobs=extra_jobs, allow_actions=allow_actions, cancel=cancel, post=post,
                         interaction=interaction, project_id=project_id, last_user=last_user,
                         route_job_id=route_job_id, chat_id=chat_id) -> None:
@@ -602,7 +605,8 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
                                 "delivery": f"downloaded by the user's browser as {_report_name(target)}; "
                                             "it is not in the run folder, so give no path for it"}
 
-                    tools = assistant_tools.chat_tools(loop, interaction, cancel, project_id, chat_id, report=report)
+                    tools = assistant_tools.chat_tools(loop, interaction, cancel, project_id, chat_id, report=report,
+                                                       started=started)
                     gen = assistant_bridge.stream_events(messages, grounded=grounded, run=run,
                                                          **({"runs": runs} if len(runs) > 1 else {}),
                                                          allow_actions=allow_actions,
@@ -630,6 +634,10 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
                             gen.close()  # stop the model stream promptly on cancel
                         except Exception:  # noqa: BLE001 - the sentinel must go out
                             pass
+                    try:            # the server states what the runs this turn started really did
+                        loop.call_soon_threadsafe(assistant_scripts.after_turn, chat_id, list(started))
+                    except RuntimeError:  # the loop is gone (shutdown)
+                        pass
                     post(("done", None))
 
             # Its own thread, not the shared executor: abandoned workers must not hold up new turns.

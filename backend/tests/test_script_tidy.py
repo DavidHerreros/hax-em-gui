@@ -33,9 +33,9 @@ def _audit(proj):
 def _three_attempts(run, proj, particles, model, slug):
     cid = chat_store.manager.create(proj["id"], slug)["id"]
     d = decl(slug)
-    be, s = model(_revision(d, BROKEN, particles), "Approve it.",
-                  _revision(d, BROKEN + "# again\n", particles, "TASK"), "Revised once.",
-                  _revision(d, SPLIT, particles, "TASK"), "Revised twice.")
+    be, s = model(_revision(d, BROKEN, particles), "Approve it.",            # one revision turn: two attempts
+                  _revision(d, BROKEN + "# again\n", particles, "TASK"), _revision(d, SPLIT, particles, "TASK"),
+                  "Revised twice.")
     tid = _start(run, s, be, cid, proj, d, particles)
     _settle(run)
     return cid, tid

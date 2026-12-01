@@ -143,7 +143,7 @@ class ChatManager:
                 return None
             msgs = json.loads(row["messages"] or "[]")
             own = sum(1 for m in msgs if not (isinstance(m, dict) and m.get("posted")))
-            message = {**message, "after": own, "seen": False}
+            message = {**message, "after": message.get("after", own), "seen": False}
             self._db.execute("UPDATE chats SET messages=?, updated_at=? WHERE id=?",
                              (json.dumps(msgs + [message]), _now(), cid))
             self._db.commit()

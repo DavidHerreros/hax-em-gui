@@ -48,12 +48,15 @@ def _user_turn(run, session, text, chat_id, project_id, answers=None):
     inter, cancel = ScriptedInteraction(answers or {}), threading.Event()
 
     async def go():
-        tools = assistant_tools.chat_tools(asyncio.get_running_loop(), inter, cancel, project_id, chat_id=chat_id)
+        started = []
+        tools = assistant_tools.chat_tools(asyncio.get_running_loop(), inter, cancel, project_id, chat_id=chat_id,
+                                           started=started)
         assistant_monitor.turn_started(chat_id)
         try:
             return await asyncio.to_thread(lambda: list(session.stream_events(
                 [{"role": "user", "content": text}], grounded=False, interaction=inter, tools=tools)))
         finally:
+            assistant_scripts.after_turn(chat_id, started)          # as the chat socket does
             assistant_monitor.turn_ended(chat_id)
     return run(go())
 
@@ -120,9 +123,9 @@ def test_revisions_stop_when_the_approval_is_used_up_and_say_so(client, run, pro
     cid = chat_store.manager.create(proj["id"], "used up")["id"]
     d = decl("always_fails")
     replies = [_revision(d, BROKEN, particles), "Approve it."]
-    for k in range(assistant_scripts.MAX_REVISIONS):
-        replies += [_revision(d, BROKEN + f"# try {k}\n", particles, "TASK"), f"Revised ({k})."]
-    be, s = model(*replies)
+    for k in range(assistant_scripts.MAX_REVISIONS):     # each failure is read in the turn and resubmitted there
+        replies += [_revision(d, BROKEN + f"# try {k}\n", particles, "TASK")]
+    be, s = model(*replies, "It keeps failing.")
     tid = _start(run, s, be, cid, proj, d, particles)
     _settle(run, timeout=240)
     t = assistant_scripts.get(tid)
@@ -219,15 +222,15 @@ def test_a_custom_job_the_chat_launched_is_followed_when_it_fails(client, run, p
         prog = store.approve(store.save_version(proj["dir"], decl("launched"), BROKEN, {}), "test", False)
         cid = chat_store.manager.create(proj["id"], "launched")["id"]
         fix = _revision(decl("launched"), SPLIT, inside)
-        be, s = model(("launch_job", {"program": prog.name, "args": {"md": str(inside)}}), "Launched it.",
-                      fix, "Proposed a fix; approve it on its card.")
+        be, s = model(("launch_job", {"program": prog.name, "args": {"md": str(inside)}}),
+                      fix, "It failed; I proposed a fix: approve it on its card.")
         _user_turn(run, s, "run my splitter", cid, proj["id"])
         _settle(run)
-        lines = [m["content"] for m in _lines(cid)]
-        assert lines[0].startswith("**The custom job “") and "failed**" in lines[0] and "your approval" in lines[0]
-        assert lines[1] == "Proposed a fix; approve it on its card."
-        prompt = [m for m in be.calls[2] if m.role == "user"][-1].content
-        assert "Traceback" in prompt and "no task_id" in prompt and BROKEN.strip().splitlines()[-1] in prompt
+        seen = json.loads([m for m in be.calls[1] if m.role == "tool"][-1].content)     # read in the same turn
+        assert seen["status"] == "failed" and "Traceback" in seen["log_tail"] and "never say it works" in seen["note"]
+        status = [m["content"] for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "job_status"]
+        assert len(status) == 1 and status[0].endswith(": failed — see its log on the job page.")
+        assert not _lines(cid)                                   # the turn read it: no second turn about it
         t = _task(cid)
         assert t["status"] == "awaiting" and not t["proposals"][0].get("job_id")      # new code: the user's click
         assert not assistant_scripts._followed()

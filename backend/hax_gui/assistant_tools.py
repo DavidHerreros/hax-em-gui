@@ -254,7 +254,7 @@ async def _adopt(job_id: str, origin: str, watch_it: bool, every: float = 2.0) -
 
 def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id: str | None = None,
                chat_id: str | None = None, review: dict[str, Any] | None = None, depth: int = 0,
-               report=None) -> list:
+               report=None, started: list | None = None) -> list:
     """list_jobs, watch_run, plan_workflow, launch_workflow, check/launch_custom_workflow, select_states,
     launch_job, stop_run and relaunch_run for one chat turn;
     ``project_id`` is the chat's project, ``chat_id`` the chat (what it launches or watches is linked to
@@ -444,7 +444,10 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         if check:
             custom_programs.remember_inputs(custom_programs.program(program), args, origin)
         assistant_monitor.link(job["id"], chat_id)
-        assistant_scripts.follow(job, chat_id, loop)     # a custom job's failure is told to this chat
+        sandboxed = custom_programs.is_custom(program) and bool(chat_id)
+        assistant_scripts.follow(job, chat_id, loop, depth=depth, in_turn=sandboxed)   # its outcome reaches this chat
+        if sandboxed and started is not None:
+            started.append(job["id"])
         asyncio.run_coroutine_threadsafe(_adopt(job["id"], origin, program in WATCHED and args.get("mode") == "train"), loop)
         try:
             assistant_bridge.audit(origin, {"run_dir": job.get("workdir"), "job_id": job["id"], "action": "launch",
@@ -454,6 +457,13 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                             "via": "hax-gui"})
         except Exception:  # noqa: BLE001 - the audit trail is best-effort
             pass
+        if sandboxed:                                  # its outcome, when quick, is read in this turn
+            try:
+                done = assistant_scripts.wait_launched(job["id"], cancel, on_loop)
+            except ValueError:                         # the turn was stopped meanwhile
+                done = {"status": "still_running", "note": assistant_scripts.NOT_YET}
+            return {**done, "job": {"id": job["id"], "name": _name(job), "run_dir": job.get("workdir")},
+                    "project": (projects.get(pid) or {}).get("name"), **follow_up("job", job["id"], then, pid)}
         return {"status": job["status"], "job": {"id": job["id"], "name": _name(job), "run_dir": job.get("workdir")},
                 "project": (projects.get(pid) or {}).get("name"),
                 "note": "list_jobs shows when it has succeeded; launch the step that reads its outputs only then",
@@ -761,7 +771,7 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         {"job": {"type": "string", "description": "the job: job id, job name or run folder"}}, []),
         write_report)] if report else []
     # custom scripts (only when the user switched them on; never while reviewing a finding)
-    script_tools = [] if review else assistant_scripts.tools(loop, cancel, project_id, chat_id)
+    script_tools = [] if review else assistant_scripts.tools(loop, cancel, project_id, chat_id, started=started)
     return report_tool + script_tools + [
         Tool(spec("list_jobs", "The jobs of a GUI project (default: the chat's project; all projects when it has "
                                "none), newest first: id, name, program, status, run folder, workflow step, and "

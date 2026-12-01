@@ -33,6 +33,10 @@ MAX_REVISIONS = 5                   # automatic revisions per approval: a new cl
 LOG_LINES, LOG_BYTES = 200, 20_000
 SOURCE_BYTES, LIST_ENTRIES, LIST_LIMIT = 30_000, 30, 10_000
 POLL_S = 2.0
+OUTCOME_WAIT_S, OUTCOME_POLL_S = 30.0, 0.5    # a run a tool started is waited for this long inside the turn
+LINES_FILE = "assistant_script_lines.json"    # job id -> the chat lines that state its outcome
+NOT_YET = ("It has not finished. Its result will arrive as a later message in this chat: do not describe it as a "
+           "success or say it works; only a result with status succeeded is a success.")
 log = logging.getLogger(__name__)
 _lock = threading.Lock()
 _tasks: set[asyncio.Task] = set()
@@ -168,9 +172,11 @@ def public(task: dict[str, Any]) -> dict[str, Any]:
 
 
 async def propose(chat_id: str | None, project_id: str, decl: dict, code: str, values: dict, params: dict,
-                  task_id: str | None = None, model: str | None = None) -> dict[str, Any]:
+                  task_id: str | None = None, model: str | None = None, cancel=None,
+                  started: list | None = None) -> dict[str, Any]:
     """The model's proposal (a new task, or a revision of ``task_id``): a card for the user, or, for a revision
-    the task's approval still covers, a run at once. What the model is told back."""
+    the task's approval still covers, a run at once. What the model is told back: for a run it started, its
+    outcome when it ends within OUTCOME_WAIT_S (``cancel``: the turn's), else that it is still running."""
     prop = check(project_id, decl, code, values, params)
     task = get(task_id) if task_id else None
     if task_id and (task is None or task.get("chat_id") != chat_id):
@@ -204,9 +210,60 @@ async def propose(chat_id: str | None, project_id: str, decl: dict, code: str, v
                 "said_to_user": f"a card in the chat asks the user to approve it{why}; nothing has run",
                 "notes": prop["notes"]}
     task["auto_revisions"] += 1
+    in_turn = cancel is not None                     # a chat turn's tool call reads the outcome itself
+    if in_turn:
+        prop["in_turn"] = "waiting"                  # _wait leaves the follow-up to that turn
     await _start(task, prop, how=f"revision {task['auto_revisions']} of {MAX_REVISIONS} under the task's approval")
-    return {"status": task["status"], "task_id": task["id"], "revision": prop["n"], "job_id": prop["job_id"],
-            "message": task.get("message")}
+    if not prop.get("job_id") or not in_turn:
+        return {"status": task["status"], "task_id": task["id"], "revision": prop["n"], "job_id": prop.get("job_id"),
+                "message": task.get("message"), **({"note": NOT_YET} if prop.get("job_id") else {})}
+    if started is not None:
+        started.append(prop["job_id"])
+    return await outcome(task["id"], prop["job_id"], cancel)
+
+
+async def outcome(task_id: str, job_id: str, cancel=None) -> dict[str, Any]:
+    """The run ``job_id`` of a task as the model should report it: its result when it ends within OUTCOME_WAIT_S
+    (then this turn owns what follows), else still_running (then its result comes later, as a message)."""
+    deadline = time.monotonic() + OUTCOME_WAIT_S
+    while time.monotonic() < deadline and not (cancel is not None and cancel.is_set()):
+        task = get(task_id)
+        if task is None or task["status"] != "running":
+            break                                    # _wait has recorded how it ended
+        await asyncio.sleep(min(OUTCOME_POLL_S, max(0.0, deadline - time.monotonic())))
+    task = get(task_id)
+    prop = _proposal_of(task, job_id)
+    head = {"task_id": task_id, "job_id": job_id, "revision": prop["n"], "attempt": prop.get("attempt")}
+    if task["status"] == "running":
+        prop["in_turn"] = None                       # not ended in time: _wait follows it up
+        _save(task)
+        return {**head, "status": "still_running", "note": NOT_YET}
+    prop["in_turn"] = "seen"
+    _save(task)
+    job = manager.get(job_id) or {"id": job_id, "status": prop.get("run") or task["status"]}
+    if task["status"] == "succeeded":
+        return {**head, "status": "succeeded", "outputs": _checks(job), "note": "It worked: say what it produced "
+                "(the output checks above), then go on with the user's request."}
+    if task["status"] == "stopped":
+        return {**head, "status": "stopped", "note": "The user stopped this task: do not run it again."}
+    left = MAX_REVISIONS - task["auto_revisions"]
+    covered = left > 0 and task.get("approved_mode") == "task" and settings_store.scripts()["scripts_approval"] == "task"
+    return {**head, "status": task["status"], "log_tail": log_tail(job)[-4000:] if manager.get(job_id) else "",
+            "revisions_left": left if covered else 0,
+            "note": (f"It FAILED: never say it works. Fix the script and submit it again with propose_script, task_id "
+                     f"\"{task_id}\" and the same declaration, inputs and params: it then runs at once under the user's "
+                     f"approval ({left} automatic revision(s) left)." if covered else
+                     "It FAILED: never say it works. No more automatic revisions are covered: tell the user what failed "
+                     "and propose a fix, which they approve on its card.")}
+
+
+def _checks(job: dict[str, Any]) -> dict[str, Any]:
+    """The output checks of a finished custom job, short."""
+    pkg = custom_programs._pkg()
+    rec = pkg.read_results(job["workdir"]) if pkg and job.get("workdir") else None
+    outs = (rec or {}).get("outputs") or {}
+    return {n: ("wirable" if r.get("ok") else "not wirable: " + "; ".join(r.get("problems") or [])[:300])
+            for n, r in outs.items()}
 
 
 async def _start(task: dict[str, Any], prop: dict[str, Any], how: str, run: bool = True) -> None:
@@ -354,6 +411,7 @@ async def _wait(task_id: str, job_id: str) -> None:
     ok = job is not None and job["status"] == "succeeded"
     prop = _proposal_of(task, job_id)
     prop["run"] = job["status"] if job else "missing"
+    in_turn = prop.get("in_turn") == "waiting"      # a turn is reading this outcome: it decides what follows
     if ok:
         results = custom_programs._pkg().read_results(job["workdir"]) if custom_programs._pkg() else None
         outs = (results or {}).get("outputs") or {}
@@ -362,8 +420,11 @@ async def _wait(task_id: str, job_id: str) -> None:
                                                 f"the checks and can be wired" + (f" ({', '.join(bad)} did not)"
                                                                                    if bad else "") + ".")
         _post(task)
+        refresh_lines(job_id)
         if settings_store.scripts()["scripts_tidy_failed"]:      # the earlier failed attempts are not needed now
             await tidy_attempts(task_id, "auto")
+        if not in_turn:
+            _success_turn(task["chat_id"], task["project_id"], job, depth=0)
         return
     attempt = prop.get("attempt") or 1
     if job is not None and job.get("name") and not job["name"].endswith(", failed)"):
@@ -371,7 +432,8 @@ async def _wait(task_id: str, job_id: str) -> None:
     task.update(status="failed", message=f"The run failed (attempt {attempt}): it ended as "
                                          f"{job['status'] if job else 'missing'}.")
     _post(task)
-    if job is not None:
+    refresh_lines(job_id)
+    if job is not None and not in_turn:
         _after_failure(task, job, attempt)
 
 
@@ -390,8 +452,9 @@ async def tidy_attempts(task_id: str, by: str) -> dict[str, Any]:
     return result
 
 
-def _after_failure(task: dict[str, Any], job: dict[str, Any], attempt: int) -> None:
-    """Start a revision turn, or say in the chat why none starts and what the user can do."""
+def _after_failure(task: dict[str, Any], job: dict[str, Any], attempt: int, seen: bool = False) -> None:
+    """Start a revision turn, or say in the chat why none starts and what the user can do. ``seen``: the model
+    read this failure inside its turn and did not resubmit, so no new turn starts (never both)."""
     s, left = settings_store.scripts(), MAX_REVISIONS - task["auto_revisions"]
     try:
         from . import assistant as bridge
@@ -420,6 +483,12 @@ def _after_failure(task: dict[str, Any], job: dict[str, Any], attempt: int) -> N
         _say(task["chat_id"], head + f"The {MAX_REVISIONS} automatic revisions your approval covers are used, so "
                                      "nothing more runs by itself. Continue to have the assistant propose a fix, "
                                      "which you approve on its card, or stop the task.", next=by_hand)
+    elif seen:
+        _say(task["chat_id"], head + "The assistant read the error in that turn but did not submit a revision. "
+                                     f"Continue to have it try again ({left} automatic revision"
+                                     f"{'s' if left != 1 else ''} left under your approval).",
+             next={"prompt": _revise_prompt(task, job, covered=True), "shown": "Continue: fix the script",
+                   "used": False})
     else:
         _say(task["chat_id"], head + f"Reading the error and revising — {left} automatic revision"
                                      f"{'s' if left != 1 else ''} left.")
@@ -442,7 +511,8 @@ async def _revision_turn(task_id: str) -> None:
         return
     job = manager.get(task["revise"]["job_id"])
     before = len(task["proposals"])
-    rec = {"chat_id": task["chat_id"], "project_id": task["project_id"], "depth": 0, "note": "revise the script"}
+    rec = {"chat_id": task["chat_id"], "project_id": task["project_id"], "depth": 0, "note": "revise the script",
+           "followed": [task["revise"]["job_id"]]}
     prompt = _revise_prompt(task, job or {"id": task["revise"]["job_id"], "status": "missing"}, covered=True)
     try:
         await assistant_continue._turn(rec, prompt)
@@ -541,12 +611,16 @@ def _set_followed(job_id: str, rec: dict[str, Any] | None) -> None:
         jsonfile.write(settings.data_dir / JOBS_FILE, data)
 
 
-def follow(job: dict[str, Any], chat_id: str | None, loop: asyncio.AbstractEventLoop | None = None) -> None:
-    """Tell ``chat_id`` when the custom job ``job`` (launched by the chat, not from a task card) fails, and let
-    the model propose a fix. Callable from the event loop or, with ``loop``, from a tool's thread."""
+def follow(job: dict[str, Any], chat_id: str | None, loop: asyncio.AbstractEventLoop | None = None,
+           depth: int = 0, in_turn: bool = False) -> None:
+    """Tell ``chat_id`` how the custom job ``job`` (launched by the chat, not from a task card) ends: a failure
+    lets the model propose a fix, a success lets it go on (``depth``: the launching turn's, bounded). With
+    ``in_turn`` the launching tool reads the outcome itself first (wait_launched). Callable from the event loop
+    or, with ``loop``, from a tool's thread."""
     if not chat_id or not custom_programs.is_custom(job.get("program")):
         return
-    _set_followed(job["id"], {"chat_id": chat_id, "project_id": job.get("project_id"), "armed": _now()})
+    _set_followed(job["id"], {"chat_id": chat_id, "project_id": job.get("project_id"), "armed": _now(),
+                              "depth": depth, "in_turn": "waiting" if in_turn else None})
     start = lambda: _spawn(_follow_job(job["id"]), chat_id, "following a custom job")   # noqa: E731
     if loop is not None:
         loop.call_soon_threadsafe(start)
@@ -562,8 +636,14 @@ async def _follow_job(job_id: str) -> None:
         await asyncio.sleep(POLL_S)
     rec = _followed().get(job_id)
     _set_followed(job_id, None)
-    if rec is None or job is None or job["status"] not in ("failed", "interrupted"):
-        return                                       # succeeded, stopped by someone, or only saved
+    refresh_lines(job_id)
+    if rec is None or job is None or rec.get("in_turn") == "waiting" or rec.get("in_turn") == "seen":
+        return                                       # gone, or the launching turn read the outcome itself
+    if job["status"] == "succeeded" and not job["program"].startswith(custom_programs.BUILTIN_PREFIX):
+        _success_turn(rec["chat_id"], rec.get("project_id"), job, depth=int(rec.get("depth") or 0))
+        return
+    if job["status"] not in ("failed", "interrupted"):
+        return                                       # a built-in that worked, stopped by someone, or only saved
     chat_id, what = rec["chat_id"], f"“{job.get('name') or job['program']}”"
     builtin = job["program"].startswith(custom_programs.BUILTIN_PREFIX)
     try:
@@ -603,7 +683,7 @@ ORIGINS = {"builtin": "built-in operation", "tool": "saved tool", "project": "pr
 
 
 def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_id: str | None,
-          model: str | None = None) -> list:
+          model: str | None = None, started: list | None = None) -> list:
     """propose_script, propose_command, list_custom_programs and read_custom_job; only the last two when scripts
     are off (built-in operations still run). None of them runs code: only the user's click does (or a revision
     that click covers)."""
@@ -632,7 +712,7 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
 
     def propose_script(ctx, declaration, code, inputs=None, params=None, task_id=None, project=None):
         return on_loop(propose(chat_id, where(project), declaration, code, inputs or {}, params or {}, task_id,
-                               model))
+                               model, cancel=cancel, started=started))
 
     def propose_command(ctx, name, title, purpose, command, inputs=None, outputs=None, params=None, needs=None,
                         task_id=None, project=None):
@@ -642,7 +722,8 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
                 "outputs": outputs or [], "needs": needs}
         values = {i.get("name"): i.get("path") for i in inputs or [] if isinstance(i, dict)}
         chosen = {p.get("name"): p.get("value") for p in params or [] if isinstance(p, dict) and "value" in p}
-        return on_loop(propose(chat_id, where(project), decl, command, values, chosen, task_id, model))
+        return on_loop(propose(chat_id, where(project), decl, command, values, chosen, task_id, model,
+                               cancel=cancel, started=started))
 
     def list_custom_programs(ctx, project=None):
         out = []
@@ -667,7 +748,9 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
             raise ValueError("not a job of a custom program (list_jobs shows the jobs)")
         pkg = custom_programs._pkg()
         return {"job": j["id"], "status": j["status"], "gpu": f"GPU {j['gpu']}" if j.get("gpu") else "none (CPU)",
-                "outputs": (pkg.read_results(j["workdir"]) or {}).get("outputs"), "log_tail": log_tail(j)}
+                "outputs": (pkg.read_results(j["workdir"]) or {}).get("outputs"), "log_tail": log_tail(j),
+                **({"note": NOT_YET} if j["status"] in ACTIVE else
+                   {"note": "It did NOT work: never say it works."} if j["status"] != "succeeded" else {})}
 
     kinds = ", ".join(INPUT_TYPES)
     decl_schema = {"type": "object", "description": (
@@ -712,3 +795,140 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
                    "needs": {"type": "object"}, "task_id": task_arg, "project": proj},
                   ["name", "title", "purpose", "command"]), propose_command),
     ] + listing
+
+
+# ── after a turn, and when a run the chat follows ends ───────────────────────
+def wait_launched(job_id: str, cancel, on_loop) -> dict[str, Any]:
+    """In a tool's thread: wait up to OUTCOME_WAIT_S for a custom job the tool launched (and follow()ed with
+    ``in_turn``), and return its outcome, or still_running (then its result comes later, as a message)."""
+    deadline = time.monotonic() + OUTCOME_WAIT_S
+    while time.monotonic() < deadline and not (cancel is not None and cancel.is_set()):
+        job = manager.get(job_id)
+        if job is None or job["status"] not in ACTIVE:
+            break
+        time.sleep(min(OUTCOME_POLL_S, max(0.0, deadline - time.monotonic())))
+    return on_loop(_settle_launched(job_id))
+
+
+async def _settle_launched(job_id: str) -> dict[str, Any]:
+    job = manager.get(job_id)
+    rec = _followed().get(job_id)
+    if job is None or job["status"] in ACTIVE:
+        if rec is not None:
+            _set_followed(job_id, {**rec, "in_turn": None})          # _follow_job follows it up
+        return {"status": "still_running", "job_id": job_id, "note": NOT_YET}
+    if rec is not None:
+        _set_followed(job_id, {**rec, "in_turn": "seen"})
+    if job["status"] == "succeeded":
+        return {"status": "succeeded", "job_id": job_id, "outputs": _checks(job),
+                "note": "It worked: say what it produced, then go on with the user's request."}
+    return {"status": job["status"], "job_id": job_id, "log_tail": log_tail(job)[-4000:],
+            "note": "It did NOT work: never say it works. Read the log; a fixed script is a new proposal "
+                    "(propose_script without task_id), which the user approves on its card."}
+
+
+def _success_turn(chat_id: str | None, project_id: str | None, job: dict[str, Any], depth: int) -> None:
+    """The model hears that a run it was following worked and goes on with the user's request (bounded)."""
+    from . import assistant_continue
+    if not chat_id or chat_store.manager.get(chat_id) is None:
+        return
+    try:
+        from . import assistant as bridge
+        free = bridge.tier() == "free"
+    except Exception:  # noqa: BLE001 - no model: the job line says it worked
+        free = False
+    if not free:
+        return
+    if depth >= assistant_continue.MAX_CHAIN:
+        _say(chat_id, f"Job “{job.get('name') or job['program']}” worked. The assistant went on by itself "
+                      f"{assistant_continue.MAX_CHAIN} times in a row, so the next step waits for you.")
+        return
+    prompt = (f"[automatic: a run you were following has succeeded] The job {job['id']} of {job['program']} "
+              f"(“{job.get('name')}”) succeeded. Its output checks: {json.dumps(_checks(job))}.\nSay briefly what it "
+              "produced and go on with the user's request above if something is left to do; do not run it again.")
+    rec = {"chat_id": chat_id, "project_id": project_id, "depth": depth, "note": "go on after the run",
+           "followed": [job["id"]]}
+    from . import assistant_monitor
+    assistant_monitor.when_free(chat_id, lambda: _spawn(assistant_continue._turn(rec, prompt), chat_id,
+                                                        "going on after a run"))
+
+
+def _lines_all() -> dict[str, Any]:
+    data = jsonfile.read(settings.data_dir / LINES_FILE, {})
+    return data if isinstance(data, dict) else {}
+
+
+def _line_text(job: dict[str, Any]) -> str:
+    name, st = job.get("name") or job["program"], job.get("status")
+    if st in ACTIVE:
+        state = "still running — its result will be posted here"
+    elif st == "succeeded":
+        checks = _checks(job)
+        ok = sum(1 for v in checks.values() if v == "wirable")
+        state = f"succeeded: {ok} of {len(checks)} outputs wirable" if checks else "succeeded"
+    elif st == "failed":
+        state = "failed — see " + ("the card" if any(p.get("job_id") == job["id"] for t in _load().values()
+                                                     for p in t.get("proposals", [])) else "its log on the job page")
+    elif st == "cancelled":
+        state = "stopped"
+    else:
+        state = str(st)
+    return f"Job “{name}”: {state}."
+
+
+def post_line(chat_id: str, job_id: str) -> None:
+    """A server-written line stating the job's actual state (the model's text cannot change it); kept up to date
+    by refresh_lines when the job ends."""
+    job = manager.get(job_id)
+    if job is None or chat_store.manager.get(chat_id) is None:
+        return
+    msgs = chat_store.manager.get(chat_id).get("messages") or []
+    own = [m for m in msgs if isinstance(m, dict) and not m.get("posted")]
+    # a user turn's reply is saved by the browser after this: the line goes after it
+    after = len(own) + (1 if own and own[-1].get("role") == "user" else 0)
+    mid = uuid.uuid4().hex[:12]
+    if chat_store.manager.post(chat_id, {"role": "assistant", "content": _line_text(job), "posted": "job_status",
+                                         "id": mid, "job_id": job_id, "after": after}) is None:
+        return
+    events.publish({"kind": "chat", "chat_id": chat_id})
+    if job["status"] in ACTIVE:
+        with _lock:
+            data = _lines_all()
+            data.setdefault(job_id, []).append([chat_id, mid])
+            jsonfile.write(settings.data_dir / LINES_FILE, data)
+
+
+def refresh_lines(job_id: str) -> None:
+    """Rewrite the chat lines of ``job_id`` from its state now (called when it ends)."""
+    job = manager.get(job_id)
+    with _lock:
+        data = _lines_all()
+        entries = data.pop(job_id, []) if job is None or job["status"] not in ACTIVE else data.get(job_id, [])
+        jsonfile.write(settings.data_dir / LINES_FILE, data)
+    for chat_id, mid in entries:
+        if job is not None and chat_store.manager.patch_posted(chat_id, mid, content=_line_text(job)) is not None:
+            events.publish({"kind": "chat", "chat_id": chat_id})
+
+
+def after_turn(chat_id: str | None, started: list | None, followed: list | None = None) -> None:
+    """When a chat turn ends: a server line for each run it started (else for the run it followed), and the
+    failures the model read in the turn but did not resubmit are closed with a line (no new turn)."""
+    if not chat_id:
+        return
+    latest: dict[str, str] = {}                      # one line per task (its latest run), one per other job
+    for job_id in started or followed or []:
+        task = next((t for t in _load().values() if any(p.get("job_id") == job_id for p in t.get("proposals", []))),
+                    None)
+        latest[task["id"] if task else job_id] = job_id
+    for job_id in latest.values():
+        post_line(chat_id, job_id)
+    for task in _load().values():
+        if task.get("chat_id") != chat_id or task.get("status") != "failed" or not task.get("proposals"):
+            continue
+        prop = task["proposals"][-1]
+        if prop.get("in_turn") == "seen" and prop.get("job_id") and not prop.get("closed"):
+            prop["closed"] = True
+            _save(task)
+            job = manager.get(prop["job_id"])
+            if job is not None:
+                _after_failure(task, job, prop.get("attempt") or 1, seen=True)
