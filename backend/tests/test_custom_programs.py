@@ -185,9 +185,9 @@ def test_no_tool_or_assistant_path_changes_the_scripts_settings_or_approves():
     finally:
         settings_store.update({"scripts_enabled": False})
         loop.close()
-    assert names == {"propose_script", "propose_command", "list_custom_programs", "read_custom_job"}
+    assert names == {"propose_script", "propose_command", "list_custom_programs", "read_custom_job", "script_tasks"}
     off = {t.spec.name for t in assistant_scripts.tools(loop, cancel, None, None)}
-    assert off == {"list_custom_programs", "read_custom_job"}               # off: listing only, nothing proposes code
+    assert off == {"list_custom_programs", "read_custom_job", "script_tasks"}   # off: listing only, nothing proposes code
 
 
 # ── a stored program is a program ────────────────────────────────────────────
@@ -324,7 +324,8 @@ def _chat():
 
 
 def _card(cid):
-    return [m for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "script"]
+    """The chat's live script cards (a card moved to the end leaves a stub without ``script``)."""
+    return [m for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "script" and m.get("script")]
 
 
 @needs_sandbox
@@ -353,7 +354,7 @@ def test_approval_per_task_covers_unchanged_revisions(client, run, proj, scripts
     run(settled("succeeded"))
     task = assistant_scripts.get(tid)
     assert task["auto_revisions"] == 1 and [p["version"] for p in task["proposals"]] == [1, 2]
-    assert len(_card(cid)) == 1                                              # one card, updated in place
+    assert len(_card(cid)) == 1                                              # one live card per task
     v1 = proj["dir"] / "custom_programs" / "task_one" / "v1"
     assert (v1 / "script.py").read_text() == failing and store.load(v1).approved   # v1 kept as it was
 

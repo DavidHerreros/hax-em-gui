@@ -25,7 +25,7 @@ import { loadCommands, customCommands, findCommand, expandCommand, onCommandsCha
          slashMenu, openCommandEditor } from "./assistantCommands.js";
 import { setFloating } from "./assistantFloat.js";
 import { onJobEvent } from "../events.js";
-import { cardState, CHOICES, gpuChoice } from "./scriptCardState.js";
+import { cardState, CHOICES, gpuChoice, isCardStub } from "./scriptCardState.js";
 import { fileChip, isImage, showable, refusal, rememberThumb, MAX_FILES, PRIVACY, NO_PROJECT, NOT_SHOWN } from "./chatFiles.js";
 
 const GREETING =
@@ -580,6 +580,10 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     current = currentActivity = questionCard = null;
     if (!active.history.length && !active.streaming) { bubble("assistant", GREETING); }
     else for (const m of active.history) {
+      if (isCardStub(m)) {                  // the task's live card is further down
+        log.appendChild(h("div", { class: "chat-msg assistant" }, h("div", { class: "chat-card-stub" }, m.content)));
+        continue;
+      }
       bubble(m.role, m.content, m.shown, m.attachments);
       if (m.watch) findingCard(m);
       if (m.next && !m.next.used) nextStepCard(m);

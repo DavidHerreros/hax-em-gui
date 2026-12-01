@@ -361,8 +361,8 @@ export function jobDetailPanel(id) {
       api.customOutputs(job.id).then((c) => {
         const outs = Object.entries((c.results && c.results.outputs) || {});
         clear(checks);
-        checks.append(...(outs.length ? outs.map(([name, r]) => h("div", { class: r.ok ? "" : "chat-action-warn" },
-          `${name}: ${r.ok ? "passed, can be wired" : "not wirable — " + r.problems.join("; ")}`
+        checks.append(...(outs.length ? outs.map(([name, r]) => h("div", { class: r.ok || r.listed ? "" : "chat-action-warn" },
+          `${name}: ${r.ok ? "passed, can be wired" : r.listed ? "a folder, listed (not wirable)" : "not wirable — " + r.problems.join("; ")}`
           + (r.warnings && r.warnings.length ? ` (${r.warnings.join("; ")})` : "")))
           : [c.results && c.results.state === "running" ? "running" : "no checked outputs"]));
       }).catch(() => clear(checks));

@@ -75,6 +75,9 @@ export function gpuChoice(task, picked) {
   return { reason: cur.gpu_reason || "", options, chosen, noneDetected: !gpus.length, canApprove: chosen != null };
 }
 
+// A card's old place once its task moved to a new card at the end of the chat: a line of text, no buttons.
+export const isCardStub = (m) => Boolean(m && m.posted === "script" && m.stub && !m.script);
+
 // The script tasks a chat's history shows cards for, in order (posted by the server, so they survive switches).
 export function scriptTaskIds(history) {
   return (history || []).filter((m) => m && m.posted === "script" && m.script && m.script.task_id)

@@ -3,7 +3,7 @@
 //   node backend/tests/check_script_card.mjs        (exits 1 on a failed check)
 // States, the buttons each offers, the revisions a per-task approval still covers, and that a chat's cards
 // come from its posted messages (so they survive switching chats and reloading).
-import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU } from "../hax_gui/frontend/js/views/scriptCardState.js";
+import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU, isCardStub } from "../hax_gui/frontend/js/views/scriptCardState.js";
 import { outputsOfKind, defaultOutput, needsChoice, inputLabel } from "../hax_gui/frontend/js/views/customPorts.js";
 
 let failed = 0;
@@ -69,6 +69,17 @@ ok(scriptTaskIds(chatB).length === 0, "chat B shows none");
 ok(JSON.stringify(scriptTaskIds(JSON.parse(JSON.stringify(chatA)))) === JSON.stringify(["t1", "t2"]),
   "a reloaded copy of chat A (switched away and back) shows the same cards");
 ok(kindLabel("hetsiren_model") === "a saved network" && kindLabel(null) === "a file", "kind labels");
+ok(kindLabel("folder") === "a folder", "a folder output is labelled as a folder");
+
+// a task whose card moved to the end of the chat: its old place is a stub (text only), the live card is the new one
+const moved = [{ role: "user", content: "masks" },
+               { role: "assistant", posted: "script", id: "m1", script: null, stub: { task_id: "t1", rev: 4 },
+                 content: "This task continues in the card below — revision 4." },
+               { role: "user", content: "check" },
+               { role: "assistant", posted: "script", id: "m2", script: { task_id: "t1", status: "awaiting", rev: 4 } }];
+ok(isCardStub(moved[1]) && !isCardStub(moved[3]) && !isCardStub(chatA[1]) && !isCardStub(moved[0]),
+  "the old place is a stub, the new card and older cards are not");
+ok(JSON.stringify(scriptTaskIds(moved)) === JSON.stringify(["t1"]), "one live card per task: the stub shows none");
 
 // canvas: a wire from a custom program with two particle outputs takes one by name; hax programs are untouched
 const split = { name: "custom.p.split.v1", outputs: [{ name: "even", type: "particles" }, { name: "odd", type: "particles" },

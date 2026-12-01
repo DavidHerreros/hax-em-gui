@@ -147,7 +147,7 @@ def output_names(name: str, kind: str) -> list[str]:
 
 def produces(name: str) -> list[str]:
     prog = program(name)
-    return sorted({o["type"] for o in prog.decl["outputs"] if o["type"]}) if prog else []
+    return sorted({o["type"] for o in prog.decl["outputs"] if o["type"] in prog_kinds()}) if prog else []
 
 
 def prog_kinds() -> tuple:

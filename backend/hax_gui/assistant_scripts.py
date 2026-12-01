@@ -6,8 +6,10 @@ the routes (never a tool): approve and run, save without running, reject, stop. 
 version in the project (hax_assistant.custom) and starts it as a job of the job manager, through the sandboxed
 launcher. Under the "per task" approval mode, a revision submitted after a failed run that keeps the approved
 permissions (inputs and their paths, outputs, needs, network) runs without a new click, at most MAX_REVISIONS
-times; any other revision, and every run under "per execution", waits for a click. Tasks are kept in
-``<data_dir>/assistant_scripts.json``; a waiter per running job is re-armed at startup.
+times; any other revision, and every run under "per execution", waits for a click. A card the user must act on or
+would want to see moves to the end of the chat when the chat has gone on (its old place keeps a one-line stub), so
+there is one live card per task, where the user looks. Tasks are kept in ``<data_dir>/assistant_scripts.json``; a
+waiter per running job is re-armed at startup.
 """
 
 from __future__ import annotations
@@ -35,6 +37,9 @@ SOURCE_BYTES, LIST_ENTRIES, LIST_LIMIT = 30_000, 30, 10_000
 POLL_S = 2.0
 OUTCOME_WAIT_S, OUTCOME_POLL_S = 30.0, 0.5    # a run a tool started is waited for this long inside the turn
 LINES_FILE = "assistant_script_lines.json"    # job id -> the chat lines that state its outcome
+# a card moves to the end of the chat (its old place keeps a one-line stub) when its task reaches one of these
+ATTENTION = ("awaiting", "failed", "succeeded", "saved")
+STUB = "This task continues in the card below — revision {rev}."
 NOT_YET = ("It has not finished. Its result will arrive as a later message in this chat: do not describe it as a "
            "success or say it works; only a result with status succeeded is a success.")
 log = logging.getLogger(__name__)
@@ -143,17 +148,44 @@ def _summary(task: dict[str, Any]) -> str:
             + (f"\n\n{task['message']}" if task.get("message") else ""))
 
 
-def _post(task: dict[str, Any]) -> None:
+def _end_after(msgs: list) -> int:
+    """The ``after`` that puts a posted message after everything in the chat, a reply the browser has not saved yet
+    included (it saves a user's turn's reply when the turn ends)."""
+    own = [m for m in msgs if isinstance(m, dict) and not m.get("posted")]
+    return len(own) + (1 if own and own[-1].get("role") == "user" else 0)
+
+
+def _at_end(msgs: list, mid: str) -> bool:
+    """The posted message ``mid`` is the last thing the chat shows, and stays so when the reply in progress is saved."""
+    shown = chat_store._merge([m for m in msgs if isinstance(m, dict) and not m.get("posted")], msgs)
+    last = shown[-1] if shown else {}
+    return (isinstance(last, dict) and last.get("posted") and last.get("id") == mid
+            and int(last.get("after") or 0) >= _end_after(msgs))
+
+
+def _post(task: dict[str, Any], move: bool | None = None) -> None:
+    """Show the task's state on its card: in place, or, for a state the user acts on or wants to see (``move``:
+    default by status) when the card is no longer the last thing in the chat, as a new card at the end with a
+    one-line stub at the old place. One live card per task: ``task["mid"]``."""
     if not task.get("chat_id"):
         _save(task)
         return
-    msg = {"content": _summary(task), "script": {"task_id": task["id"], "status": task["status"],
-                                                   "rev": len(task["proposals"])}}
-    if not task.get("mid") or chat_store.manager.patch_posted(task["chat_id"], task["mid"], **msg) is None:
+    cid, rev = task["chat_id"], len(task["proposals"])
+    msg = {"content": _summary(task), "script": {"task_id": task["id"], "status": task["status"], "rev": rev}}
+    msgs = (chat_store.manager.get(cid) or {}).get("messages") or []
+    old = task.get("mid")
+    there = bool(old) and any(isinstance(m, dict) and m.get("posted") and m.get("id") == old for m in msgs)
+    if there and not ((task["status"] in ATTENTION if move is None else move) and not _at_end(msgs, old)):
+        chat_store.manager.patch_posted(cid, old, **msg)
+    else:
         task["mid"] = uuid.uuid4().hex[:12]
-        chat_store.manager.post(task["chat_id"], {"role": "assistant", "posted": "script", "id": task["mid"], **msg})
+        chat_store.manager.post(cid, {"role": "assistant", "posted": "script", "id": task["mid"],
+                                      "after": _end_after(msgs), **msg})
+        if there:                                   # the old card becomes a pointer: no second live card
+            chat_store.manager.patch_posted(cid, old, content=STUB.format(rev=rev), script=None,
+                                            stub={"task_id": task["id"], "rev": rev})
     _save(task)                                     # with its card's id
-    events.publish({"kind": "chat", "chat_id": task["chat_id"]})
+    events.publish({"kind": "chat", "chat_id": cid})
 
 
 def public(task: dict[str, Any]) -> dict[str, Any]:
@@ -181,10 +213,16 @@ async def propose(chat_id: str | None, project_id: str, decl: dict, code: str, v
     task = get(task_id) if task_id else None
     if task_id and (task is None or task.get("chat_id") != chat_id):
         raise ScriptError(f"there is no script task {task_id} in this chat")
+    why_new = _not_a_revision(task, prop["decl"]) if task is not None else None
+    if why_new:                                      # a new request is a new task, with its own card
+        origin, task = task, None
     if task is None:
         task = {"id": uuid.uuid4().hex[:12], "chat_id": chat_id, "project_id": project_id, "status": "awaiting",
                 "created": _now(), "approved_permissions": None, "approved_mode": None, "auto_revisions": 0,
-                "model": model, "proposals": []}
+                "model": model, "proposals": [], **({"from_task": origin["id"]} if why_new else {})}
+        if why_new:
+            origin["replaced_by"] = task["id"]
+            _save(origin)
     elif task["status"] in ("rejected", "stopped"):
         raise ScriptError(f"the user {task['status']} this task; propose a new one (without task_id) if they ask")
     elif task["status"] == "running":
@@ -207,8 +245,9 @@ async def propose(chat_id: str | None, project_id: str, decl: dict, code: str, v
                else " (approval is asked for every run)")
         _post(task)
         return {"status": "awaiting_approval", "task_id": task["id"], "revision": prop["n"],
-                "said_to_user": f"a card in the chat asks the user to approve it{why}; nothing has run",
-                "notes": prop["notes"]}
+                "said_to_user": f"a card at the end of the chat asks the user to approve revision {prop['n']}{why}; "
+                                "nothing has run",
+                "notes": prop["notes"], **({"new_task": True, "note": why_new} if why_new else {})}
     task["auto_revisions"] += 1
     in_turn = cancel is not None                     # a chat turn's tool call reads the outcome itself
     if in_turn:
@@ -220,6 +259,20 @@ async def propose(chat_id: str | None, project_id: str, decl: dict, code: str, v
     if started is not None:
         started.append(prop["job_id"])
     return await outcome(task["id"], prop["job_id"], cancel)
+
+
+def _not_a_revision(task: dict[str, Any], decl: dict[str, Any]) -> str | None:
+    """Why a proposal naming ``task`` is a new task, or None for a revision: a task_id revises the same program (its
+    declaration name) after a failed run or before the user approved one, never a task that already worked."""
+    if any(p.get("run") == "succeeded" for p in task["proposals"]) or task["status"] == "succeeded":
+        why = f"task {task['id']} already has a run that succeeded"
+    elif task["proposals"] and task["proposals"][-1]["decl"]["name"] != decl["name"]:
+        why = f"task {task['id']} is the program {task['proposals'][-1]['decl']['name']}, not {decl['name']}"
+    else:
+        return None
+    return (f"This is a NEW task with its own card at the end of the chat: {why}. Use task_id only to revise the "
+            "same program after a failed run or before the user approved it; a new request (even a follow-up of a "
+            "script that worked) is a new script, proposed without task_id.")
 
 
 async def outcome(task_id: str, job_id: str, cancel=None) -> dict[str, Any]:
@@ -262,8 +315,20 @@ def _checks(job: dict[str, Any]) -> dict[str, Any]:
     pkg = custom_programs._pkg()
     rec = pkg.read_results(job["workdir"]) if pkg and job.get("workdir") else None
     outs = (rec or {}).get("outputs") or {}
-    return {n: ("wirable" if r.get("ok") else "not wirable: " + "; ".join(r.get("problems") or [])[:300])
+    return {n: ("wirable" if r.get("ok") else
+                f"a folder of {r.get('files')} file(s), listed (not wirable; a folder input can take it)"
+                if r.get("listed") else "not wirable: " + "; ".join(r.get("problems") or [])[:300])
             for n, r in outs.items()}
+
+
+def _outputs_text(checks: dict[str, str]) -> str:
+    """'2 of 2 outputs wirable', with each folder output listed: what a finished run produced, short."""
+    wired = {n: v for n, v in checks.items() if not v.startswith("a folder of ")}
+    folders = [f"{n}: {v.split(', listed')[0]}" for n, v in checks.items() if n not in wired]
+    parts = ([f"{sum(1 for v in wired.values() if v == 'wirable')} of {len(wired)} outputs wirable"
+              + (f" ({', '.join(n for n, v in wired.items() if v != 'wirable')} not)"
+                 if any(v != 'wirable' for v in wired.values()) else "")] if wired else []) + folders
+    return "; ".join(parts)
 
 
 async def _start(task: dict[str, Any], prop: dict[str, Any], how: str, run: bool = True) -> None:
@@ -413,12 +478,8 @@ async def _wait(task_id: str, job_id: str) -> None:
     prop["run"] = job["status"] if job else "missing"
     in_turn = prop.get("in_turn") == "waiting"      # a turn is reading this outcome: it decides what follows
     if ok:
-        results = custom_programs._pkg().read_results(job["workdir"]) if custom_programs._pkg() else None
-        outs = (results or {}).get("outputs") or {}
-        bad = [n for n, r in outs.items() if not r.get("ok")]
-        task.update(status="succeeded", message=f"It finished; {len(outs) - len(bad)} of {len(outs)} outputs passed "
-                                                f"the checks and can be wired" + (f" ({', '.join(bad)} did not)"
-                                                                                   if bad else "") + ".")
+        made = _outputs_text(_checks(job))
+        task.update(status="succeeded", message=f"It finished: {made}." if made else "It finished.")
         _post(task)
         refresh_lines(job_id)
         if settings_store.scripts()["scripts_tidy_failed"]:      # the earlier failed attempts are not needed now
@@ -510,7 +571,7 @@ async def _revision_turn(task_id: str) -> None:
     if task is None or not task.get("revise") or task["status"] != "failed":
         return
     job = manager.get(task["revise"]["job_id"])
-    before = len(task["proposals"])
+    before, replaced = len(task["proposals"]), task.get("replaced_by")
     rec = {"chat_id": task["chat_id"], "project_id": task["project_id"], "depth": 0, "note": "revise the script",
            "followed": [task["revise"]["job_id"]]}
     prompt = _revise_prompt(task, job or {"id": task["revise"]["job_id"], "status": "missing"}, covered=True)
@@ -522,14 +583,17 @@ async def _revision_turn(task_id: str) -> None:
             _save(task)
     if task is None:
         return
-    if len(task["proposals"]) == before and task["status"] == "failed":
+    if task.get("replaced_by") != replaced:
+        _say(task["chat_id"], "The assistant proposed a different program instead of revising this one: it is a new "
+                              "task, waiting for your approval on its card below.")
+    elif len(task["proposals"]) == before and task["status"] == "failed":
         _say(task["chat_id"], "The assistant did not submit a revision of the script (its answer is above). "
                               "Continue to ask it again, or tell it what to change.",
              next={"prompt": _revise_prompt(task, job or {"id": "?", "status": "failed"}, covered=False),
                    "shown": "Continue: fix the script", "used": False})
     elif task["status"] == "awaiting":
         _say(task["chat_id"], "The revision changes what you approved (its inputs, outputs, needs or network), so it "
-                              "waits for your click on its card.")
+                              "waits for your click on its card below.")
 
 
 def _listing(path: str) -> str:
@@ -740,6 +804,9 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
         return {"programs": out, "how_to_run": "launch_job with the program name and its inputs/params as args",
                 "prefer": "a built-in operation, then a saved tool, then a new script"}
 
+    def script_tasks(ctx):
+        return on_loop(chat_tasks(chat_id))
+
     def read_custom_job(ctx, job):
         j = manager.get(job)
         if j is None and project_id:
@@ -757,10 +824,12 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
         "name (lower_case slug), title, description (what it does and its METHOD, in plain words), kind 'script', "
         f"inputs [{{name, type, required, help}}] with type one of {kinds}, params [{{name, type (integer, number, "
         "string, boolean, enum), default, choices, help}], outputs [{name, type (" + ", ".join(OUTPUT_TYPES)
-        + " or null), path (relative to the output folder; half_maps: a list of two), help}], needs {network, gpu, "
-        "timeout_s, memory_mb, max_output_mb, max_files}")}
-    task_arg = {"type": "string", "description": "the task id of a script you revise after a failed run; omit for a "
-                                                 "new script"}
+        + ", folder for a set of files, or null), path (relative to the output folder; half_maps: a list of two; "
+        "folder: a folder name), help}], needs {network, gpu, timeout_s, memory_mb, max_output_mb, max_files}")}
+    task_arg = {"type": "string", "description": (
+        "ONLY to revise the same program (same declaration name) after its run failed, or before the user approved "
+        "it. A new request, even a follow-up of a script that worked, is a new script: omit task_id (a task_id of a "
+        "task that already worked, or of a different program, starts a new task anyway)")}
     proj = {"type": "string", "description": "the GUI project (name or id); omit for the chat's project"}
     listing = [
         Tool(spec("list_custom_programs", "The built-in metadata operations (split, filter, sample, merge particle "
@@ -770,6 +839,10 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
         Tool(spec("read_custom_job", "A custom program's job: status, the output checks and the end of its log "
                                      "(bounded). Read-only.",
                   {"job": {"type": "string", "description": "job id or name"}}, ["job"]), read_custom_job),
+        Tool(spec("script_tasks", "This chat's script tasks as the server records them: id, title, status, revision, "
+                                  "runs, and where each card is. Use it to answer whether a card waits for the user; "
+                                  "a card that waits for approval and is no longer at the end of the chat is shown "
+                                  "again there. Approves and runs nothing.", {}, []), script_tasks),
     ]
     if not enabled:
         return listing
@@ -795,6 +868,30 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
                    "needs": {"type": "object"}, "task_id": task_arg, "project": proj},
                   ["name", "title", "purpose", "command"]), propose_command),
     ] + listing
+
+
+async def chat_tasks(chat_id: str | None) -> dict[str, Any]:
+    """The chat's script tasks from the server's records; an awaiting card that is not at the end is posted again
+    at the end (its old place keeps a stub). Nothing is approved or run."""
+    tasks = sorted((t for t in _load().values() if chat_id and t.get("chat_id") == chat_id),
+                   key=lambda t: t.get("created") or "")[-20:]
+    out = []
+    for t in tasks:
+        msgs = (chat_store.manager.get(chat_id) or {}).get("messages") or []
+        card = "at the end of the chat" if t.get("mid") and _at_end(msgs, t["mid"]) else "above in the chat"
+        if t["status"] == "awaiting" and card != "at the end of the chat":
+            _post(t, move=True)
+            card = "posted again at the end of the chat"
+        last = t["proposals"][-1] if t["proposals"] else {}
+        out.append({"task_id": t["id"], "title": (last.get("decl") or {}).get("title"),
+                    "program": (last.get("decl") or {}).get("name"), "status": t["status"],
+                    "revision": len(t["proposals"]), "card": card,
+                    "runs": [{"attempt": p.get("attempt"), "job_id": p["job_id"],
+                              "status": (manager.get(p["job_id"]) or {}).get("status") or p.get("run")}
+                             for p in t["proposals"] if p.get("job_id")],
+                    **({"waits_for": "the user's click on its card"} if t["status"] == "awaiting" else {}),
+                    **({"replaced_by": t["replaced_by"]} if t.get("replaced_by") else {})})
+    return {"tasks": out, "note": "Only the user's click on a card approves or runs a script."}
 
 
 # ── after a turn, and when a run the chat follows ends ───────────────────────
@@ -863,9 +960,8 @@ def _line_text(job: dict[str, Any]) -> str:
     if st in ACTIVE:
         state = "still running — its result will be posted here"
     elif st == "succeeded":
-        checks = _checks(job)
-        ok = sum(1 for v in checks.values() if v == "wirable")
-        state = f"succeeded: {ok} of {len(checks)} outputs wirable" if checks else "succeeded"
+        made = _outputs_text(_checks(job))
+        state = f"succeeded: {made}" if made else "succeeded"
     elif st == "failed":
         state = "failed — see " + ("the card" if any(p.get("job_id") == job["id"] for t in _load().values()
                                                      for p in t.get("proposals", [])) else "its log on the job page")
