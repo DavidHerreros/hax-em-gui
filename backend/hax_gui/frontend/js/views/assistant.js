@@ -772,6 +772,8 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         ...c.missing.map((x) => h("div", { class: "chat-action-warn" }, `⚠ Not protected here: ${x}`)),
         ...c.notes.map((x) => h("div", { class: "chat-action-warn" }, x)),
         c.message ? h("div", { class: "chat-wf-why" }, c.message) : null,
+        (task.attempts || []).length ? row("Runs", ...task.attempts.map((a) => h("div", null,
+          `attempt ${a.attempt || "?"} (revision ${a.revision}): job ${a.job_id} — ${a.status || "unknown"}`))) : null,
         c.coveredLeft ? h("div", { class: "muted" }, `A revision after a failed run can run without asking you, ${c.coveredLeft} more time(s), while it keeps these inputs, outputs, needs and network.`) : null,
         ...c.versions.map((v) => h("details", { open: v.open || null }, h("summary", { class: "muted" },
           `Code, revision ${v.n}` + (v.version ? ` (stored as version ${v.version})` : "") + ` — ${v.state}`),

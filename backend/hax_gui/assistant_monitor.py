@@ -16,6 +16,7 @@ linked jobs still running are watched again and the launched workflows followed 
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import uuid
 from typing import Any
@@ -209,7 +210,10 @@ def turn_ended(chat_id: str | None) -> None:
     _busy[chat_id] = max(0, _busy.get(chat_id, 0) - 1)
     if not _busy[chat_id]:
         for start in _waiting.pop(chat_id, []):
-            start()
+            try:
+                start()
+            except Exception:  # noqa: BLE001 - the others held for this chat still start
+                logging.getLogger(__name__).exception("a held assistant turn could not start")
 
 
 def _spawn(coro) -> None:

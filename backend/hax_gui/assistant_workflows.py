@@ -14,7 +14,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import adapters, assistant_monitor, custom_programs, events, projects, registry, settings_store, watch
+from . import adapters, assistant_monitor, assistant_scripts, custom_programs, events, projects, registry, settings_store
+from . import watch
 from . import assistant as assistant_bridge
 from .command import ValidationError
 from .jobs import ACTIVE, manager as jobs
@@ -314,6 +315,7 @@ async def _follow(wid: str, steps: list[dict[str, Any]], origin: str, chat_id: s
             if job["id"] not in linked:
                 linked.add(job["id"])
                 assistant_monitor.link(job["id"], chat_id, workflow_id=wid, workflow=wf["name"], step=step["title"])
+                assistant_scripts.follow(job, chat_id)   # a custom step's failure is told to the chat
             if job.get("pid"):
                 if not assistant_bridge.owned(job["workdir"]):
                     watch.register(job, origin)

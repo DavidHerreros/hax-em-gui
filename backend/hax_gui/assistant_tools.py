@@ -444,6 +444,7 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         if check:
             custom_programs.remember_inputs(custom_programs.program(program), args, origin)
         assistant_monitor.link(job["id"], chat_id)
+        assistant_scripts.follow(job, chat_id, loop)     # a custom job's failure is told to this chat
         asyncio.run_coroutine_threadsafe(_adopt(job["id"], origin, program in WATCHED and args.get("mode") == "train"), loop)
         try:
             assistant_bridge.audit(origin, {"run_dir": job.get("workdir"), "job_id": job["id"], "action": "launch",

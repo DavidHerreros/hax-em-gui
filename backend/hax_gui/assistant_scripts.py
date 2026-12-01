@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 import threading
 import time
 import uuid
@@ -27,9 +29,11 @@ from .config import settings
 from .jobs import ACTIVE, manager
 
 FILE = "assistant_scripts.json"
-MAX_REVISIONS = 3
+MAX_REVISIONS = 5                   # automatic revisions per approval: a new click starts the count again
 LOG_LINES, LOG_BYTES = 200, 20_000
+SOURCE_BYTES, LIST_ENTRIES, LIST_LIMIT = 30_000, 30, 10_000
 POLL_S = 2.0
+log = logging.getLogger(__name__)
 _lock = threading.Lock()
 _tasks: set[asyncio.Task] = set()
 
@@ -151,7 +155,11 @@ def _post(task: dict[str, Any]) -> None:
 def public(task: dict[str, Any]) -> dict[str, Any]:
     """The task as the card shows it; the user's settings now, for the buttons."""
     s = settings_store.scripts()
-    return {**task, "mode": s["scripts_approval"], "enabled": s["scripts_enabled"], "max_revisions": MAX_REVISIONS,
+    attempts = [{"attempt": p.get("attempt"), "revision": p["n"], "job_id": p["job_id"],
+                 "status": (manager.get(p["job_id"]) or {}).get("status") or p.get("run")}
+                for p in task["proposals"] if p.get("job_id")]
+    return {**task, "attempts": attempts, "mode": s["scripts_approval"], "enabled": s["scripts_enabled"],
+            "max_revisions": MAX_REVISIONS,
             "gpus": [{**g, "label": custom_programs.gpu_label(g)} for g in custom_programs.gpu_options()]
             if any(p.get("gpu_needed") for p in task["proposals"]) else []}
 
@@ -177,6 +185,7 @@ async def propose(chat_id: str | None, project_id: str, decl: dict, code: str, v
             old["state"] = "superseded"
     prop.update(n=len(task["proposals"]) + 1, state="awaiting", created=_now(), program=None, job_id=None)
     task["proposals"].append(prop)
+    task.pop("revise", None)                         # the revision the chat was asked for has come
     covered = (settings_store.scripts()["scripts_approval"] == "task" and task["approved_mode"] == "task"
                and task["status"] == "failed" and task["approved_permissions"] == prop["permissions"]
                and task["auto_revisions"] < MAX_REVISIONS)
@@ -214,9 +223,11 @@ async def _start(task: dict[str, Any], prop: dict[str, Any], how: str, run: bool
                                             f"{prog.version}); run it from the job form or the workflow builder.")
         _post(task)
         return
+    prop["attempt"] = 1 + sum(1 for p in task["proposals"] if p.get("job_id"))
     try:
         job = await manager.create(prog.name, {**prop["values"], **prop["params"]}, task.get("gpu"),
-                                   task["project_id"], name=f"{prop['decl']['title']} (v{prog.version})")
+                                   task["project_id"], name=f"{prop['decl']['title']} (v{prog.version}, attempt "
+                                                            f"{prop['attempt']})")
     except ValidationError as e:
         task.update(status="failed", message=f"It was saved but could not start: {e}")
         _post(task)
@@ -226,7 +237,7 @@ async def _start(task: dict[str, Any], prop: dict[str, Any], how: str, run: bool
     where = f"on GPU {job['gpu']}" if job.get("gpu") else "on the CPU"
     task.update(status="running", message=f"Running {where} as the job “{job.get('name')}” in {job.get('workdir')}.")
     _post(task)
-    _spawn(_wait(task["id"], job["id"]))
+    _spawn(_wait(task["id"], job["id"]), task["chat_id"])
 
 
 async def decide(task_id: str, choice: str, gpu: str | None = None) -> dict[str, Any]:
@@ -269,30 +280,63 @@ async def decide(task_id: str, choice: str, gpu: str | None = None) -> dict[str,
         task["gpu"] = None
     task["approved_permissions"] = prop["permissions"]
     task["approved_mode"] = settings_store.scripts()["scripts_approval"]
+    task["auto_revisions"] = 0                       # the automatic revisions count per approval
     await _start(task, prop, how="approved by you in the chat" if choice == "approve_run" else "saved by you",
                  run=choice == "approve_run")
     return public(task)
 
 
 # ── after a run ──────────────────────────────────────────────────────────────
-def _spawn(coro) -> None:
+# A failed run of a task the user approved never ends in silence: under "per task" approval, in the free tier,
+# with revisions left, the chat goes on by itself (a revision turn whose propose_script runs at once when it keeps
+# the approved permissions); otherwise a line in the chat says why it stopped and what the user can do. A custom
+# job the chat started another way (launch_job, a workflow step) is followed too: its failure is told to the chat
+# and the model proposes a fix as a new task (new code: the user's click). Pending revisions and followed jobs
+# are on disk and re-armed at startup.
+def _spawn(coro, chat_id: str | None = None, what: str = "following a script's run") -> None:
+    """Run ``coro`` in the background; when it dies, the log and the chat say so."""
     t = asyncio.get_running_loop().create_task(coro)
     _tasks.add(t)
-    t.add_done_callback(_tasks.discard)
+
+    def done(t: asyncio.Task) -> None:
+        _tasks.discard(t)
+        if t.cancelled() or t.exception() is None:
+            return
+        log.error("assistant scripts: %s failed", what, exc_info=t.exception())
+        if chat_id:
+            _say(chat_id, f"The assistant stopped {what} because of an error ({t.exception()}). The job and its log "
+                          "are on the job page; ask the assistant in the chat to go on.")
+    t.add_done_callback(done)
+
+
+def _say(chat_id: str | None, text: str, **card: Any) -> None:
+    """A line in the chat (with ``next``: a Continue button that sends its prompt as the user's message)."""
+    if chat_id:
+        from . import assistant_continue
+        assistant_continue._post(chat_id, text, **card)
 
 
 async def restore() -> None:
-    """After a restart: wait again for every task's running job."""
+    """After a restart: wait again for every task's running job, start the revisions that were pending, and
+    follow again the custom jobs the chat started."""
     for task in _load().values():
         if task.get("status") == "running":
             job_id = next((p["job_id"] for p in reversed(task["proposals"]) if p.get("job_id")), None)
             if job_id:
-                _spawn(_wait(task["id"], job_id))
+                _spawn(_wait(task["id"], job_id), task.get("chat_id"))
+        elif task.get("status") == "failed" and task.get("revise"):
+            _queue_revision(task)
+    for job_id, rec in _followed().items():
+        _spawn(_follow_job(job_id), rec.get("chat_id"), "following a custom job")
 
 
 def log_tail(job: dict[str, Any]) -> str:
     text = "\n".join(manager.tail(job["id"], LOG_LINES))
     return text[-LOG_BYTES:]
+
+
+def _proposal_of(task: dict[str, Any], job_id: str) -> dict[str, Any]:
+    return next((p for p in task["proposals"] if p.get("job_id") == job_id), task["proposals"][-1])
 
 
 async def _wait(task_id: str, job_id: str) -> None:
@@ -305,38 +349,233 @@ async def _wait(task_id: str, job_id: str) -> None:
     if task is None or task["status"] != "running":
         return
     ok = job is not None and job["status"] == "succeeded"
-    results = custom_programs._pkg().read_results(job["workdir"]) if ok and custom_programs._pkg() else None
+    prop = _proposal_of(task, job_id)
+    prop["run"] = job["status"] if job else "missing"
     if ok:
+        results = custom_programs._pkg().read_results(job["workdir"]) if custom_programs._pkg() else None
         outs = (results or {}).get("outputs") or {}
         bad = [n for n, r in outs.items() if not r.get("ok")]
         task.update(status="succeeded", message=f"It finished; {len(outs) - len(bad)} of {len(outs)} outputs passed "
                                                 f"the checks and can be wired" + (f" ({', '.join(bad)} did not)"
                                                                                    if bad else "") + ".")
-    else:
-        task.update(status="failed", message=f"The run ended as {job['status'] if job else 'missing'}.")
+        _post(task)
+        return
+    attempt = prop.get("attempt") or 1
+    if job is not None and job.get("name") and not job["name"].endswith(", failed)"):
+        manager.rename(job_id, job["name"][:-1] + ", failed)" if job["name"].endswith(")") else job["name"] + " (failed)")
+    task.update(status="failed", message=f"The run failed (attempt {attempt}): it ended as "
+                                         f"{job['status'] if job else 'missing'}.")
     _post(task)
-    if ok or job is None:
-        return
-    left = MAX_REVISIONS - task["auto_revisions"]
-    if task["approved_mode"] == "task" and settings_store.scripts()["scripts_approval"] == "task" and left > 0:
-        _revise(task, job, left)
+    if job is not None:
+        _after_failure(task, job, attempt)
 
 
-def _revise(task: dict[str, Any], job: dict[str, Any], left: int) -> None:
-    """Ask the model, in the task's chat, for a revision the task's approval covers."""
-    from . import assistant as bridge
-    from . import assistant_continue, assistant_monitor
+def _after_failure(task: dict[str, Any], job: dict[str, Any], attempt: int) -> None:
+    """Start a revision turn, or say in the chat why none starts and what the user can do."""
+    s, left = settings_store.scripts(), MAX_REVISIONS - task["auto_revisions"]
     try:
-        if bridge.tier() != "free":
-            return
-    except Exception:  # noqa: BLE001 - no model: the user goes on by hand
+        from . import assistant as bridge
+        tier = bridge.tier()
+    except Exception:  # noqa: BLE001 - no model reachable
+        tier = None
+    head = f"**The run failed (attempt {attempt}).** "
+    by_hand = {"prompt": _revise_prompt(task, job, covered=False), "shown": "Continue: fix the script",
+               "used": False}
+    if job["status"] == "cancelled":
+        _say(task["chat_id"], f"**The run was stopped (attempt {attempt}),** so the assistant does not revise it by "
+                              "itself. Continue to have it propose a fix, which you approve on its card.", next=by_hand)
+    elif not s["scripts_enabled"]:
+        _say(task["chat_id"], head + "Scripts are switched off in Settings → Assistant → Scripts, so nothing is "
+                                     "revised or run.")
+    elif tier != "free":
+        _say(task["chat_id"], head + "The assistant's model does not drive tools here (it is not in the free tier"
+                                     + ("" if tier else ", or it cannot be reached") + "), so it cannot revise the "
+                                     "script by itself: the error is in the job's log; tell the assistant what to "
+                                     "change, or switch to a larger model.")
+    elif task.get("approved_mode") != "task" or s["scripts_approval"] != "task":
+        _say(task["chat_id"], head + "Approval is asked for every run (Settings → Assistant → Scripts), so the "
+                                     "assistant does not revise and rerun it by itself. Continue to have it read the "
+                                     "error and propose a fix, which you approve on its card.", next=by_hand)
+    elif left <= 0:
+        _say(task["chat_id"], head + f"The {MAX_REVISIONS} automatic revisions your approval covers are used, so "
+                                     "nothing more runs by itself. Continue to have the assistant propose a fix, "
+                                     "which you approve on its card, or stop the task.", next=by_hand)
+    else:
+        _say(task["chat_id"], head + f"Reading the error and revising — {left} automatic revision"
+                                     f"{'s' if left != 1 else ''} left.")
+        task["revise"] = {"job_id": job["id"], "attempt": attempt, "queued": _now()}
+        _save(task)
+        _queue_revision(task)
+
+
+def _queue_revision(task: dict[str, Any]) -> None:
+    from . import assistant_monitor
+    chat_id = task["chat_id"]
+    assistant_monitor.when_free(chat_id, lambda: _spawn(_revision_turn(task["id"]), chat_id, "revising the script"))
+
+
+async def _revision_turn(task_id: str) -> None:
+    """The model's turn to revise a failed run of ``task_id`` (posted in its chat), and what to say after it."""
+    from . import assistant_continue
+    task = get(task_id)
+    if task is None or not task.get("revise") or task["status"] != "failed":
         return
-    prompt = (f"[automatic: your custom script failed] The job {job['id']} of script task {task['id']} ended as "
-              f"{job['status']}. The end of its log:\n```\n{log_tail(job)}\n```\nFix the script and submit it again "
-              f"with propose_script and task_id \"{task['id']}\", keeping the same inputs, outputs and needs, so it "
-              f"runs under the user's approval ({left} such revision(s) left); or say why it cannot work.")
+    job = manager.get(task["revise"]["job_id"])
+    before = len(task["proposals"])
     rec = {"chat_id": task["chat_id"], "project_id": task["project_id"], "depth": 0, "note": "revise the script"}
-    assistant_monitor.when_free(task["chat_id"], lambda: _spawn(assistant_continue._turn(rec, prompt)))
+    prompt = _revise_prompt(task, job or {"id": task["revise"]["job_id"], "status": "missing"}, covered=True)
+    try:
+        await assistant_continue._turn(rec, prompt)
+    finally:
+        task = get(task_id)
+        if task is not None and task.pop("revise", None) is not None:
+            _save(task)
+    if task is None:
+        return
+    if len(task["proposals"]) == before and task["status"] == "failed":
+        _say(task["chat_id"], "The assistant did not submit a revision of the script (its answer is above). "
+                              "Continue to ask it again, or tell it what to change.",
+             next={"prompt": _revise_prompt(task, job or {"id": "?", "status": "failed"}, covered=False),
+                   "shown": "Continue: fix the script", "used": False})
+    elif task["status"] == "awaiting":
+        _say(task["chat_id"], "The revision changes what you approved (its inputs, outputs, needs or network), so it "
+                              "waits for your click on its card.")
+
+
+def _listing(path: str) -> str:
+    """The first entries of a folder input: names and sizes, links not followed."""
+    out, total = [], 0
+    try:
+        with os.scandir(path) as it:
+            for e in it:
+                total += 1
+                if len(out) < LIST_ENTRIES:
+                    try:
+                        size = e.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        size = None
+                    out.append(f"  {e.name}{'/' if e.is_dir(follow_symlinks=False) else ''}"
+                               + (f"  {size} bytes" if size is not None else ""))
+                if total >= LIST_LIMIT:
+                    break
+    except OSError as e:
+        return f"  (cannot list it: {e.strerror or e})"
+    more = f"  … {total - len(out)}{'+' if total >= LIST_LIMIT else ''} more" if total > len(out) else ""
+    return "\n".join(sorted(out) + ([more] if more else []))
+
+
+def _inputs_text(decl: dict[str, Any], values: dict[str, Any], params: dict[str, Any]) -> str:
+    lines = []
+    for i in decl["inputs"]:
+        v = values.get(i["name"])
+        lines.append(f"- {i['name']} ({i['type']}): {v if v not in (None, '', []) else '(not given)'}")
+        if isinstance(v, str) and (i["type"] == "folder" or i["type"].endswith("_model")) and os.path.isdir(v):
+            lines.append(_listing(v))
+    if params:
+        lines.append("Params: " + ", ".join(f"{k}={v!r}" for k, v in params.items()))
+    return "\n".join(lines)
+
+
+def _source(program_name: str | None, fallback: str) -> str:
+    prog = custom_programs.program(program_name) if program_name else None
+    code = prog.code if prog is not None else fallback
+    return code if len(code) <= SOURCE_BYTES else code[:SOURCE_BYTES] + "\n# … (truncated)"
+
+
+def _revise_prompt(task: dict[str, Any], job: dict[str, Any], covered: bool) -> str:
+    """What the model needs to fix a failed run in one go: the log, the code that ran, its declaration, inputs."""
+    prop = _proposal_of(task, job.get("id", ""))
+    decl = {k: v for k, v in prop["decl"].items() if k != "provenance"}
+    left = MAX_REVISIONS - task["auto_revisions"]
+    how = (f"Fix the script and submit it with propose_script, task_id \"{task['id']}\", this same declaration, "
+           f"inputs and params: then it runs at once under the user's approval ({left} automatic revision(s) left). "
+           "A change to the inputs, outputs or needs waits for the user's click on a card." if covered else
+           f"Fix the script and submit it with propose_script and task_id \"{task['id']}\"; the user approves it "
+           "on its card before it runs.")
+    return (f"[automatic: your custom script failed] Attempt {prop.get('attempt') or 1} of script task {task['id']} "
+            f"(program {prop.get('program')}, job {job.get('id')}) ended as {job.get('status')}.\n"
+            f"The end of its log:\n```\n{log_tail(job) if manager.get(job.get('id') or '') else '(no log)'}\n```\n"
+            f"The script that ran:\n```python\n{_source(prop.get('program'), prop['code'])}\n```\n"
+            f"Its declaration:\n```json\n{json.dumps(decl, indent=1)}\n```\n"
+            f"Its inputs, as given:\n{_inputs_text(decl, prop['values'], prop['params'])}\n"
+            f"{how} If it cannot work, say why in one or two sentences.")
+
+
+# ── custom jobs the chat started without a task card ─────────────────────────
+JOBS_FILE = "assistant_script_jobs.json"
+
+
+def _followed() -> dict[str, Any]:
+    data = jsonfile.read(settings.data_dir / JOBS_FILE, {})
+    return data if isinstance(data, dict) else {}
+
+
+def _set_followed(job_id: str, rec: dict[str, Any] | None) -> None:
+    settings.ensure_dirs()
+    with _lock:
+        data = _followed()
+        if rec is None:
+            data.pop(job_id, None)
+        else:
+            data[job_id] = rec
+        jsonfile.write(settings.data_dir / JOBS_FILE, data)
+
+
+def follow(job: dict[str, Any], chat_id: str | None, loop: asyncio.AbstractEventLoop | None = None) -> None:
+    """Tell ``chat_id`` when the custom job ``job`` (launched by the chat, not from a task card) fails, and let
+    the model propose a fix. Callable from the event loop or, with ``loop``, from a tool's thread."""
+    if not chat_id or not custom_programs.is_custom(job.get("program")):
+        return
+    _set_followed(job["id"], {"chat_id": chat_id, "project_id": job.get("project_id"), "armed": _now()})
+    start = lambda: _spawn(_follow_job(job["id"]), chat_id, "following a custom job")   # noqa: E731
+    if loop is not None:
+        loop.call_soon_threadsafe(start)
+    else:
+        start()
+
+
+async def _follow_job(job_id: str) -> None:
+    while True:
+        job = manager.get(job_id)
+        if job is None or job["status"] not in ACTIVE:
+            break
+        await asyncio.sleep(POLL_S)
+    rec = _followed().get(job_id)
+    _set_followed(job_id, None)
+    if rec is None or job is None or job["status"] not in ("failed", "interrupted"):
+        return                                       # succeeded, stopped by someone, or only saved
+    chat_id, what = rec["chat_id"], f"“{job.get('name') or job['program']}”"
+    builtin = job["program"].startswith(custom_programs.BUILTIN_PREFIX)
+    try:
+        from . import assistant as bridge
+        free = bridge.tier() == "free"
+    except Exception:  # noqa: BLE001
+        free = False
+    if not free or (not builtin and not settings_store.scripts()["scripts_enabled"]):
+        _say(chat_id, f"**The custom job {what} failed** (it ended as {job['status']}). Its log is on the job page; "
+                      "tell the assistant what to change.")
+        return
+    _say(chat_id, f"**The custom job {what} failed** (it ended as {job['status']}). The assistant is reading the "
+                  "error" + (" to launch it again with corrected inputs or params." if builtin else
+                             "; a fixed script is new code, so it waits for your approval on its card."))
+    prog = custom_programs.program(job["program"])
+    args = job.get("args") or {}
+    values = {i["name"]: args.get(i["name"]) for i in prog.decl["inputs"]} if prog else {}
+    params = {q["name"]: args.get(q["name"]) for q in prog.decl["params"]} if prog else {}
+    prompt = (f"[automatic: a custom job you launched failed] The job {job['id']} of {job['program']} ended as "
+              f"{job['status']}.\nThe end of its log:\n```\n{log_tail(job)}\n```\n"
+              + (f"The script that ran:\n```python\n{_source(job['program'], '')}\n```\nIts declaration:\n```json\n"
+                 f"{json.dumps({k: v for k, v in prog.decl.items() if k != 'provenance'}, indent=1)}\n```\n"
+                 f"Its inputs, as given:\n{_inputs_text(prog.decl, values, params)}\n" if prog and not builtin else
+                 f"Its inputs and params: {json.dumps(args)}\n")
+              + ("It is a built-in operation (its code is not changed): launch it again with corrected inputs or "
+                 "params, or say why it cannot work." if builtin else
+                 "Propose a fixed version with propose_script as a new script (no task_id): the user approves new code "
+                 "on its card. If it cannot work, say why."))
+    rec2 = {"chat_id": chat_id, "project_id": rec.get("project_id"), "depth": 0, "note": "fix the failed custom job"}
+    from . import assistant_continue, assistant_monitor
+    assistant_monitor.when_free(chat_id, lambda: _spawn(assistant_continue._turn(rec2, prompt), chat_id,
+                                                        "reading a failed custom job"))
 
 
 # ── the chat's tools ─────────────────────────────────────────────────────────
