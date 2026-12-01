@@ -19,6 +19,8 @@ from . import projects
 from .config import settings
 
 FOLDER = "assistant_attachments"
+CACHE = ".text"                       # inside a chat's folder: the assistant's extracted PDF text (no upload has a
+                                      # leading dot, so no file can take this name)
 MAX_FILE_BYTES = 20 * 2**20
 MAX_PER_MESSAGE = 8
 MAX_PER_CHAT = 64
@@ -187,7 +189,8 @@ def resolve(chat: Optional[dict], messages: list) -> list[dict]:
                 continue
             path, st = hit
             out.pop(stored, None)                  # attached again: it moves to the newest message
-            out[stored] = {"handle": stored, "name": stored, "path": str(path), "size": st.st_size, "current": last}
+            out[stored] = {"handle": stored, "name": stored, "path": str(path), "size": st.st_size, "current": last,
+                           "cache": str(path.parent / CACHE)}
     return list(out.values())[-MAX_PER_CHAT:]
 
 

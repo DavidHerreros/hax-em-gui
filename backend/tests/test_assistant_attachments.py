@@ -99,6 +99,8 @@ def test_a_chat_without_a_project_keeps_files_in_the_data_dir_and_scripts_cannot
     assert r["scripts"] is False and r["note"] == files.NO_PROJECT_NOTE
     loose = Path(settings.data_dir) / files.FOLDER / loose_chat["id"] / "notes.txt"
     assert loose.read_bytes() == b"hello\n"
+    (got,) = files.resolve(loose_chat, [{"role": "user", "content": "x", "attachments": ["notes.txt"]}])
+    assert got["path"] == str(loose) and got["cache"] == str(loose.parent / files.CACHE)
     _upload(client, run, chat["id"], "notes.txt")
     inside = proj["dir"] / files.FOLDER / chat["id"] / "notes.txt"
     assert custom_programs.unregistered(proj["dir"], [str(inside), str(loose)]) == [str(loose)]
@@ -134,6 +136,8 @@ def test_a_turn_resolves_stored_names_only(client, run, proj, chat, monkeypatch)
     assert [(a["handle"], a["current"], a["path"]) for a in got] == [
         ("old.txt", False, str(folder / "old.txt")), ("plot.png", True, str(folder / "plot.png")),
         ("map.mrc", True, str(folder / "map.mrc"))]
+    assert {a["cache"] for a in got} == {str(folder / files.CACHE)}            # where PDF text is kept
+    assert _upload(client, run, chat["id"], files.CACHE).json()["id"] == "text"       # no upload takes that name
     assert got[0]["size"] == 6
     assert turn([{"role": "user", "content": "plain"}]) is None                   # an old chat: nothing is sent
     many = [{"id": f"{k}.txt"} for k in range(files.MAX_PER_MESSAGE + 3)]
