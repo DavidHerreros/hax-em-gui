@@ -120,6 +120,27 @@ def test_resolve_project(ready):
         r("", none, name="nosuch")
 
 
+def test_turn_project(ready, monkeypatch):
+    """What a turn creates goes into the project its message or the runs it uses point to."""
+    a, b = projects.create("spike_turn"), projects.create("adh_turn")
+    jobs = [{"id": "j1", "program": "hetsiren", "name": "spike_motion", "project_id": a["id"],
+             "workdir": str(projects.dir_for(a["id"]) / "hetsiren_001")},
+            {"id": "j2", "program": "hetsiren", "name": None, "project_id": b["id"], "workdir": None}]
+    monkeypatch.setattr(manager, "list", lambda **k: jobs)
+    t = assistant_tools.turn_project
+    assert t("refine the poses in spike_turn", b["id"]) == a["id"]              # named, no word "project"
+    assert t(f"do it on the {b['name']} project", a["id"]) == b["id"]
+    assert t("refine these", b["id"], [jobs[0]]) == a["id"]                      # the attached run's project
+    assert t("compare these", b["id"], jobs) == b["id"]                          # runs of two projects: the chat's
+    assert t("refine these", None, [], jobs[1]) == b["id"]                       # the page's job
+    assert t("make a mask from spike_motion") == a["id"]                         # a job by name
+    assert t(f"look at {jobs[0]['workdir']}") == a["id"]                         # a run folder
+    assert t("what does hetsiren do?") is None                                   # a program is not a job
+    assert t("run it on spike_turn.xmd") is None                                 # a file name
+    assert t("refine the poses", b["id"]) == b["id"]
+    assert t(f"in {a['name']} and from {b['name']}", "chat") == "chat"           # two named: asked later
+
+
 def test_place_annotates_proposals(ready):
     from hax_assistant.interaction import ScriptedInteraction
     p = projects.create("place_tools")

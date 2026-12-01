@@ -37,6 +37,7 @@ STOPPABLE = ACTIVE - {"cancelling"}
 ALL = "all of them"
 LIST_MAX = 25
 _stopping: set[str] = set()
+_IN_RE = r"\b(?:in|into|on|inside|from)\s+(?:(?:the|my|our)\s+)?"
 _MINE_RE = re.compile(r"\b(?:my|our|existing)\s+(?:[\w.-]+\s+){0,2}project\b|\bproject\s+(?:called|named)\b", re.I)
 
 
@@ -50,11 +51,43 @@ def _listed() -> list[dict[str, Any]]:
 def named_projects(text: str) -> tuple[list[dict[str, Any]], bool]:
     """The GUI projects ``text`` names (by name or id, not inside a path), and whether it asks
     for an existing project at all."""
-    if not text or not re.search(r"\bprojects?\b", text, re.I):
+    if not text:
         return [], False
-    found = [p for p in _listed() if any(re.search(rf"(?<![\w./-]){re.escape(k)}(?![\w/-])", text, re.I)
+    if re.search(r"\bprojects?\b", text, re.I):
+        before, after, mine = r"(?<![\w./-])", r"(?![\w/-])", bool(_MINE_RE.search(text))
+    else:       # without the word, only "in/into/on/inside/from <project>", and not a file name
+        before, after, mine = _IN_RE, r"(?![\w/-]|\.\w)", False
+    found = [p for p in _listed() if any(re.search(rf"{before}{re.escape(k)}{after}", text, re.I)
                                          for k in {p["id"], p["name"]} if k)]
-    return found, bool(found or _MINE_RE.search(text))
+    return found, bool(found or mine)
+
+
+def turn_project(text: str, chat_project: str | None = None, attached: list[dict[str, Any]] | tuple = (),
+                 route_job: dict[str, Any] | None = None) -> str | None:
+    """The project a chat turn works in, so what it creates lands there: the one project its message
+    names, else the one its attached runs are in, else the chat's, else the one the page's job, a
+    folder in the message or a job the message names is in. None when nothing says."""
+    found, _ = named_projects(text)
+    if len(found) == 1:
+        return found[0]["id"]
+    homes = {j.get("project_id") for j in attached if j.get("project_id")}
+    if len(homes) == 1:
+        return homes.pop()
+    if chat_project or len(found) > 1 or not text:      # several named: resolve_project asks
+        return chat_project
+    if route_job and route_job.get("project_id"):
+        return route_job["project_id"]
+    homes = set()
+    for p in _listed():
+        folder = projects.dir_for(p["id"])
+        if folder and re.search(rf"(?<![\w.-]){re.escape(str(folder))}(?![\w.-])", text):
+            homes.add(p["id"])
+    if not homes:           # a job named by its id, run folder name or own name (not just its program)
+        for j in manager.list(limit=1_000_000):
+            keys = {j["id"], Path(j["workdir"]).name if j.get("workdir") else "", j.get("name") or ""} - {"", j["program"]}
+            if j.get("project_id") and any(re.search(rf"(?<![\w./-]){re.escape(k)}(?![\w/-])", text, re.I) for k in keys):
+                homes.add(j["project_id"])
+    return homes.pop() if len(homes) == 1 else None
 
 
 def resolve_project(text: str, interaction, default: str | None = None, name: str | None = None) -> str | None:

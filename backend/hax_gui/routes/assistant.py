@@ -543,11 +543,15 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
             # them streams each run's metadata, so they are bounded
             extra_jobs = attached[1:FACTS_RUNS]
             allow_actions = assistant_actions.actions_enabled()
-            project_id = req.get("project_id") or None      # the chat's project
             route_job_id = req.get("route_job_id") or None  # the job of the page the chat is on
             chat_id = req.get("chat_id") or None            # what this turn launches or watches is linked to it
             last_user = next((m.get("content") or "" for m in reversed(messages)
                               if isinstance(m, dict) and m.get("role") == "user"), "")
+            # where this turn's new jobs and workflows go: the project the message or its runs point to,
+            # else the chat's
+            project_id = assistant_tools.turn_project(
+                last_user if isinstance(last_user, str) else "", req.get("project_id") or None, attached,
+                manager.get(route_job_id) if isinstance(route_job_id, str) and route_job_id else None)
 
             # Run the blocking LLM stream off the event loop, funnel events back.
             # A cancel Event lets a client "stop" actually halt generation (the
