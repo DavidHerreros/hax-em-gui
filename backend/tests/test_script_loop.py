@@ -73,7 +73,8 @@ def test_one_job_from_approval_to_green_and_its_outputs_wire_from_the_passing_at
     assert "ZeroDivisionError" in card["loop_attempts"][1]["error"] and "+x = 1 / 0" in card["loop_attempts"][1]["diff"]
     assert card["loop_attempts"][2]["note"] == "split by row parity instead" and "-x = 1 / 0" in card["loop_attempts"][2]["diff"]
     assert card["budget"]["used_turns"] == 2 and card["job"]["status"] == "succeeded"
-    assert _status_lines(cid)[-1] == "Job “Split even/odd (script task)”: succeeded: 2 of 2 outputs wirable."
+    blocks = [m for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "work"]
+    assert not _status_lines(cid) and len(blocks) == 1 and blocks[0]["work"]["line"].endswith("· 3 attempts · passed")
     texts = [m["content"] for m in _lines(cid)]
     assert not [x for x in texts if "Continue" in x or "revisions left" in x]       # never asked to continue
     workdir = jobs[0]["workdir"]

@@ -8,7 +8,12 @@ attempts and revisions, from the settings). Any later version inside the envelop
 before running it. A version outside the envelope pauses the loop with the card at the end of the chat; the user's
 click continues the same job. The loop ends when an attempt passes (the job succeeds), the budget is used (paused:
 the user may resume it), the model gives up (explicitly, or by submitting the same code again), the user stops or
-rejects it, or nobody answers in time (the job fails). Nothing here deletes or moves a file."""
+rejects it, or nobody answers in time (the job fails). A loop that makes no progress pauses as stuck (the same error
+again and again, code it already ran, revision turns that bring no version). Nothing here deletes or moves a file.
+
+The task's working block, one posted message in its chat where the loop started, says what is happening: steps the
+server writes from what really happened (attempts, errors, the model's tool calls and words in its revision turns,
+versions, pauses), changed in place and frozen when the job ends."""
 
 from __future__ import annotations
 
@@ -16,13 +21,15 @@ import asyncio
 import difflib
 import json
 import os
+import re
 import stat
 import threading
 import time
 import uuid
 from typing import Any
 
-from . import custom_programs, projects, settings_store
+from . import custom_programs, events, projects, settings_store
+from . import chats as chat_store
 from .jobs import ACTIVE, manager
 
 CONTROL, NEXT = "control", "next.json"
@@ -31,6 +38,11 @@ HEARTBEAT_S = 300                   # a "keep waiting" to the job while a revisi
 WAIT_FOR_MODEL_S = 3600             # a failed attempt with no new version and nobody revising: the job ends
 WAIT_FOR_USER_S = 6 * 3600          # a pause for the user's click (envelope, budget): the job ends after it
 DIFF_LINES, DIFF_CHARS, ERROR_CHARS = 200, 8000, 4000
+SAME_HINT, SAME_STUCK, IDLE_STUCK = 3, 5, 3     # the same error n times: a hint, a pause; turns without a version
+WORK_STEPS, STEP_CHARS = 200, 300               # the working block keeps this many steps, each this long
+STUCK_HINT = ("The same error {n} times in a row: the fixes are not addressing its cause. Re-read the inputs and the "
+              "declaration, try a different approach, or give up with the reason (give_up_script).")
+_EXC = re.compile(r"\b[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt|Fault)\b")
 _followers: set[str] = set()
 _control_lock = threading.Lock()
 
@@ -104,6 +116,126 @@ def _fresh_budget() -> dict[str, Any]:
     s = settings_store.scripts()
     return {"run_s": 60 * s["scripts_budget_minutes"], "turns": s["scripts_budget_turns"], "used_s": 0.0,
             "used_turns": 0}
+
+
+# ── stuck: the same error, again and again ──────────────────────────────────
+def error_line(error: str) -> str:
+    """The last exception line of an attempt's log section (else its last line that is not the launcher's)."""
+    lines = [ln.strip() for ln in (error or "").splitlines() if ln.strip() and "[custom]" not in ln]
+    return next((ln for ln in reversed(lines) if _EXC.search(ln)), lines[-1] if lines else "")
+
+
+def signature(reasons: list, error: str, workdir: str | None) -> str:
+    """A failed attempt's error, comparable across attempts: its reasons and last exception line, with the paths
+    under the job folder, hex addresses and numbers (line numbers too) normalised."""
+    text = " | ".join(reasons) + " || " + error_line(error)
+    if workdir:
+        text = re.sub(re.escape(workdir.rstrip("/")) + r"[^\s'\"),:]*", "<job path>", text)
+    return re.sub(r"\d+", "#", re.sub(r"0x[0-9a-fA-F]+", "0x#", text))
+
+
+def same_errors(task: dict[str, Any]) -> int:
+    """How many attempts in a row, up to the last one and since the last resume, failed with the same error."""
+    tail = (task.get("attempts") or [])[int(task.get("stuck_from") or 0):]
+    k = 0
+    for a in reversed(tail):
+        if a["outcome"] != "failed" or a.get("sig") is None or a.get("sig") != tail[-1].get("sig"):
+            break
+        k += 1
+    return k
+
+
+def _first_why(a: dict[str, Any]) -> str:
+    """Why an attempt failed, in one line: its first reason and its last meaningful error line."""
+    why = (a.get("reasons") or [None])[0] or (f"exit code {a['returncode']}" if a.get("returncode") else "")
+    line = error_line(a.get("error") or "")
+    return " — ".join(x for x in (why, line) if x) or "no error message"
+
+
+# ── the working block in the chat ────────────────────────────────────────────
+def _title(task: dict[str, Any]) -> str:
+    return task["proposals"][-1]["decl"]["title"] if task.get("proposals") else "the script"
+
+
+def work_line(task: dict[str, Any]) -> str:
+    """The block's one line: live while the job works, then how it ended."""
+    w, att = task.get("work") or {}, task.get("attempts") or []
+    n = len(att)
+    if w.get("ended"):
+        secs = max(0.0, (w.get("ended_at") or 0) - (w.get("started") or 0))
+        took = f"{secs:.0f} s" if secs < 60 else f"{secs / 60:.0f} min"
+        return f"Worked {took} · {n} attempt{'s' if n != 1 else ''} · {w['ended']}"
+    title, st, last = _title(task), task.get("status"), att[-1] if att else None
+    if st == "paused":
+        why = next((s["text"] for s in reversed(w.get("steps") or []) if s.get("kind") == "pause"), "Paused")
+        head = f"{why} ({title})"
+    elif st == "awaiting":
+        head = f"{title}: waiting for your click on its card"
+    elif last is None:
+        head = f"Working on {title}: starting…"
+    elif last["outcome"] == "running":
+        head = f"Working on {title}: attempt {last['n']} running…"
+    elif last["outcome"] == "passed":
+        head = f"Working on {title}: attempt {last['n']} passed, finishing…"
+    else:
+        head = f"Working on {title}: fixing attempt {last['n']}…"
+    failed, same, b = sum(1 for a in att if a["outcome"] == "failed"), same_errors(task), budget(task)
+    return " · ".join([head] + ([f"{failed} failed"] if failed else [])
+                      + ([f"same error {same} times"] if same >= SAME_HINT else [])
+                      + [f"{max(0.0, b['run_s'] - b['used_s']) / 60:.1f} of {b['run_s'] / 60:g} min left"])
+
+
+def tool_text(name: str, args: dict[str, Any]) -> str:
+    """A tool call as a step: its name and a short summary of its arguments."""
+    parts = []
+    for k, v in (args or {}).items():
+        if k == "code":
+            parts.append(f"code: {len(str(v).splitlines())} lines")
+        elif k == "declaration" and isinstance(v, dict):
+            parts.append(f"declaration: {v.get('name')}")
+        elif isinstance(v, (dict, list)):
+            parts.append(f"{k}: {len(v)} item{'s' if len(v) != 1 else ''}")
+        else:
+            s = " ".join(str(v).split())
+            parts.append(f"{k}: {s[:60] + '…' if len(s) > 60 else s}")
+    return f"Used {name}" + (f" ({', '.join(parts)})" if parts else "")
+
+
+def work(task_id: str, text: str | None = None, kind: str = "step") -> None:
+    """Add a step to the task's working block (``text``: what really happened, written here) and show the block:
+    posted once, at the end of the chat where the loop starts, then changed in place (it never moves)."""
+    S = _scripts()
+    with S._card_lock:
+        def add(t: dict[str, Any]) -> None:
+            w = t.setdefault("work", {"started": time.time(), "steps": [], "earlier": 0})
+            if text:
+                cut = " ".join(text.split())
+                w["steps"].append({"at": time.strftime("%H:%M:%S"), "kind": kind,
+                                   "text": cut if len(cut) <= STEP_CHARS else cut[:STEP_CHARS - 1] + "…"})
+                extra = len(w["steps"]) - WORK_STEPS
+                if extra > 0:
+                    del w["steps"][:extra]
+                    w["earlier"] = int(w.get("earlier") or 0) + extra
+        task = S.update(task_id, add)
+        if task is None or not task.get("chat_id"):
+            return
+        cid, w, line = task["chat_id"], task["work"], work_line(task)
+        ended = bool(w.get("ended"))
+        msg = {"content": f"{_title(task)}: {line}" if ended else line, "work": {     # content: what the model reads
+            "task_id": task_id, "line": line, "state": "ended" if ended else task["status"],
+            "steps": w["steps"], "earlier": int(w.get("earlier") or 0),
+            "stoppable": not ended and task["status"] in ("running", "paused", "awaiting")}}
+        if w.get("mid"):
+            if chat_store.manager.patch_posted(cid, w["mid"], **msg) is None:
+                return                                  # the chat is gone
+        else:
+            mid = uuid.uuid4().hex[:12]
+            msgs = (chat_store.manager.get(cid) or {}).get("messages") or []
+            if chat_store.manager.post(cid, {"role": "assistant", "posted": "work", "id": mid,
+                                             "after": S._end_after(msgs), **msg}) is None:
+                return
+            S.update(task_id, lambda t: t["work"].__setitem__("mid", mid))
+    events.publish({"kind": "chat", "chat_id": cid})
 
 
 # ── the control file (the GUI's side) ────────────────────────────────────────
@@ -189,7 +321,8 @@ async def start_job(task_id: str, n: int) -> None:
         job_id=job["id"], status="running",
         message=f"Running {where} as the job “{job.get('name')}”: the assistant fixes the script in this job until "
                 f"it works, within what you approved ({budget_text(t)}).")))
-    S._post(task_id)
+    work(task_id, f"Attempt 1 started: version {prog.version}, approved by your click", "start")
+    S._post(task_id)                                 # the card goes after the block, to the end
     ensure_follower(task_id)
 
 
@@ -222,6 +355,8 @@ async def run_version(task_id: str, n: int, click: bool) -> dict[str, Any] | str
         t.pop("revise", None)
     task = S.update(task_id, queued)
     _send(task_id, version=prog.version)
+    work(task_id, f"Attempt {len(task['attempts'])} started: version {prog.version}"
+         + (", approved by your click" if click else ""), "start")
     S._post(task_id)
     return task
 
@@ -245,10 +380,17 @@ async def revise(task_id: str, prop: dict[str, Any], cancel=None, started: list 
         _pause(task, budget_used(task))
         raise S.ScriptError(f"{budget_used(task)}: the task is paused until the user resumes it on its card")
     last = S._rev(task, attempts[-1]["proposal"]) if attempts else None
-    if last and dl.digest(prop["decl"], prop["code"]) == dl.digest(last["decl"], last["code"]):
+    digest = dl.digest(prop["decl"], prop["code"])
+    if last and digest == dl.digest(last["decl"], last["code"]):
         await give_up(task_id, "the same code was submitted again, so the assistant has no new fix")
         return {"status": "failed", "task_id": task_id, "note": "That was the same code as the attempt that failed: "
                 "the task's job ended. Tell the user what blocks it."}
+    cycle = next((a for a in attempts[:-1] if dl.digest(S._rev(task, a["proposal"])["decl"],
+                                                        S._rev(task, a["proposal"])["code"]) == digest), None)
+    if cycle:
+        why = f"stuck: this version is the code of attempt {cycle['n']}, which failed (the fixes go round in a circle)"
+        _pause(task, why)
+        raise S.ScriptError(f"{why}; the task is paused until the user resumes it on its card")
     env = envelope_of(task, prop)
     if env["gpu"] != task["envelope"]["gpu"]:
         raise S.ScriptError("a different GPU need cannot run in this task's job: propose it as a new task (without "
@@ -264,19 +406,23 @@ async def revise(task_id: str, prop: dict[str, Any], cancel=None, started: list 
                     program=None, job_id=None)
         t["proposals"].append(prop)
         t["budget"] = {**budget(t), "used_turns": budget(t)["used_turns"] + 1}
+        t["idle_turns"] = 0                          # a version came
         if not inside:
             changes = dl.envelope_changes(env, t["envelope"]) or ["approval is asked for every version"]
             t.update(status="awaiting", pending={"kind": "envelope", "changes": changes}, message=(
                 "This version changes what you approved: " + "; ".join(changes) + ". Approve it to continue the "
                 "same job, or reject it to end the task."))
         got["n"] = prop["n"]
-    S.update(task_id, add)
+    task = S.update(task_id, add)
     if not inside:
+        work(task_id, f"Version submitted as revision {got['n']}: it changes what you approved ("
+             + "; ".join(task["pending"]["changes"]) + "), so it waits for your click on the card", "wait")
         S._post(task_id)
         return {"status": "awaiting_approval", "task_id": task_id, "revision": got["n"],
                 "said_to_user": "a card at the end of the chat asks the user to approve what this version changes: "
                                 + "; ".join(S.get(task_id)["pending"]["changes"]) + "; the job waits",
                 "notes": prop["notes"]}
+    work(task_id, f"Version submitted as revision {got['n']}: {prop.get('note') or '(no change note)'}", "submit")
     done = await run_version(task_id, got["n"], click=False)
     if isinstance(done, str):
         S.update(task_id, lambda t: S._rev(t, got["n"]).__setitem__("state", "unstored"))
@@ -311,8 +457,15 @@ async def outcome(task_id: str, n: int, cancel=None) -> dict[str, Any]:
         return {**head, "status": "succeeded", "outputs": S._checks(job) if job else {},
                 "note": "It worked: say what it produced (the output checks above), then go on with the user's "
                         "request."}
-    return {**head, "status": "failed", "reasons": a.get("reasons") or [], "log_tail": a.get("error") or "",
-            "budget": budget_text(task),
+    work(task_id, f"Reading the error of attempt {n} in the turn", "read")
+    failed = {**head, "status": "failed", "reasons": a.get("reasons") or [], "log_tail": a.get("error") or "",
+              "budget": budget_text(task)}
+    if task["status"] == "paused":
+        return {**failed, "note": f"It FAILED and the task is paused: {task.get('message')} Tell the user; only "
+                                  "they can resume it, on its card."}
+    if same_errors(task) >= SAME_HINT:
+        failed["stuck"] = STUCK_HINT.format(n=same_errors(task))
+    return {**failed,
             "note": (f"It FAILED: never say it works. Fix the script and submit it with propose_script and task_id "
                      f"\"{task_id}\": it runs at once in the same job while its inputs, outputs (kind and number), "
                      "network, GPU and limits stay as approved; say in one short sentence what you changed and why "
@@ -369,27 +522,43 @@ async def _attempt_ended(task_id: str, a: dict[str, Any], job: dict[str, Any]) -
     n, passed = a["n"], bool(a.get("passed"))
     error = "" if passed else error_tail(job, n)
     reasons = [str(r)[:500] for r in (a.get("reasons") or [])][:10]
+    sig = None if passed else signature(reasons, error, job.get("workdir"))
 
     def ended(t: dict[str, Any]) -> None:
         mine = t["attempts"][n - 1]
         mine.update(outcome="passed" if passed else "failed", reasons=reasons, error=error,
-                    seconds=a.get("seconds"), returncode=a.get("returncode"))
+                    seconds=a.get("seconds"), returncode=a.get("returncode"), sig=sig)
         t["budget"] = {**budget(t), "used_s": budget(t)["used_s"] + float(a.get("seconds") or 0)}
         S._rev(t, mine["proposal"])["run"] = "succeeded" if passed else "failed"
     task = S.update(task_id, ended)
+    took = f" in {a['seconds']:g} s" if a.get("seconds") is not None else ""
+    if passed:
+        made = S._outputs_text(S._checks(job))
+        work(task_id, f"Attempt {n} passed{took}" + (f": {made}" if made else ""), "pass")
+    else:
+        work(task_id, f"Attempt {n} failed{took}: {_first_why(task['attempts'][n - 1])}", "fail")
+    same = 0 if passed else same_errors(task)
+    if same >= SAME_HINT:
+        work(task_id, f"Same error {same} times in a row", "warn")
     S._post(task_id)
     S.refresh_lines(job["id"])                       # the chat's lines for this job say what the attempt did
-    if not passed and task["attempts"][n - 1].get("in_turn") != "waiting":
+    if passed:
+        return
+    if same >= SAME_STUCK and task["status"] == "running":     # also inside a turn: no further version runs
+        _pause(task, f"stuck: the same error {same} times in a row ({_first_why(task['attempts'][n - 1])[:200]})")
+    elif task["attempts"][n - 1].get("in_turn") != "waiting":
         next_step(task_id)
 
 
 def _pause(task: dict[str, Any], why: str) -> None:
     S = _scripts()
-    S.update(task["id"], lambda t: t.update(status="paused", message=f"Paused: {why}. Resume on this card gives it "
-                                                                     "a fresh budget in the same job."))
+    task = S.update(task["id"], lambda t: t.update(status="paused", message=f"Paused: {why}. Resume on this card "
+                                                                            "gives it a fresh budget in the same job."))
+    n = len(task.get("attempts") or [])
+    work(task["id"], f"Paused: {why}", "pause")
     S._post(task["id"])
-    S._say(task["chat_id"], f"**The script task paused:** {why}. Its job waits; Resume on its card continues it "
-                            "in the same job, Stop ends it.")
+    S._say(task["chat_id"], f"**The script task paused:** {why} (after {n} attempt{'s' if n != 1 else ''}). Its "
+                            "job waits; Resume on its card continues it in the same job, Stop ends it.")
 
 
 def next_step(task_id: str) -> None:
@@ -418,10 +587,51 @@ def next_step(task_id: str) -> None:
 
 
 def turn_spent(task_id: str) -> None:
-    """A revision turn ended without a new version and without giving up: it counts, and the loop goes on."""
+    """A revision turn ended without a new version and without giving up: it counts, and the loop goes on (after
+    IDLE_STUCK such turns in a row it pauses as stuck)."""
     S = _scripts()
-    S.update(task_id, lambda t: t.__setitem__("budget", {**budget(t), "used_turns": budget(t)["used_turns"] + 1}))
+
+    def spent(t: dict[str, Any]) -> None:
+        t["budget"] = {**budget(t), "used_turns": budget(t)["used_turns"] + 1}
+        t["idle_turns"] = int(t.get("idle_turns") or 0) + 1
+    task = S.update(task_id, spent)
+    k = task["idle_turns"]
+    work(task_id, f"No new version in that turn ({k} in a row)", "warn")
+    if k >= IDLE_STUCK:
+        _pause(task, f"stuck: {k} revision turns in a row brought no new version")
+        return
     next_step(task_id)
+
+
+def _finish_work(task_id: str, ok: bool) -> None:
+    """The job ended: the block freezes, and a failure ends with one line in the chat (a success goes on with the
+    success turn)."""
+    S = _scripts()
+    first: dict[str, Any] = {}
+
+    def end(t: dict[str, Any]) -> None:
+        w = t.get("work")
+        if w is None or w.get("ended"):
+            return
+        w["ended"] = ("passed" if ok else "stopped" if t["status"] == "stopped"
+                      else "gave up" if "gave up" in (t.get("message") or "") else "failed")
+        w["ended_at"] = time.time()
+        first["yes"] = True
+    task = S.update(task_id, end)
+    if not first:
+        return
+    if ok:
+        work(task_id)
+        return
+    work(task_id, f"Ended: {task.get('message') or 'the job ended'}", "end")
+    n = len(task.get("attempts") or [])
+    att = f"{n} attempt{'s' if n != 1 else ''}"
+    S._say(task["chat_id"], f"**The script task “{_title(task)}” was stopped by you** after {att}."
+           if task["status"] == "stopped" else
+           f"**The script task “{_title(task)}” ended without a working version** after {att}. "
+           + (task.get("message") or ""))
+    if task.get("replaced_by") and (S.get(task["replaced_by"]) or {}).get("status") == "awaiting":
+        S._post(task["replaced_by"])                 # the new task's card stays the last message
 
 
 async def _job_ended(task_id: str, job: dict[str, Any] | None, rec: dict[str, Any]) -> None:
@@ -431,8 +641,8 @@ async def _job_ended(task_id: str, job: dict[str, Any] | None, rec: dict[str, An
     last = "; ".join(rec.get("reasons") or []) or (f"the job ended as {job['status']}" if job else "the job is gone")
     seen: dict[str, Any] = {}
 
-    def ended(t: dict[str, Any]) -> None:
-        seen["in_turn"] = bool(t.get("attempts")) and t["attempts"][-1].get("in_turn") == "waiting"
+    def ended(t: dict[str, Any]) -> None:           # a turn that read the passing attempt reports it itself
+        seen["in_turn"] = bool(t.get("attempts")) and t["attempts"][-1].get("in_turn") in ("waiting", "seen")
         if t["status"] in ("stopped", "rejected") or (t["status"] == "failed" and t.get("message")):
             return
         if ok:
@@ -446,6 +656,7 @@ async def _job_ended(task_id: str, job: dict[str, Any] | None, rec: dict[str, An
     S._post(task_id)
     if job is not None:
         S.refresh_lines(job["id"])
+    _finish_work(task_id, ok)
     if ok and not seen["in_turn"]:
         S._success_turn(task["chat_id"], task["project_id"], job, depth=0)
 
@@ -477,19 +688,24 @@ def resume(task_id: str) -> None:
     if task["status"] != "paused" or not alive(task):
         raise S.ScriptError("nothing to resume: its job has ended" if task["status"] == "paused" else
                             "this task is not paused")
-    S.update(task_id, lambda t: t.update(status="running", budget=_fresh_budget(), message=None))
+    S.update(task_id, lambda t: t.update(status="running", budget=_fresh_budget(), message=None, idle_turns=0,
+                                         stuck_from=len(t.get("attempts") or [])))
+    work(task_id, "Resumed by you: a fresh budget and stuck count", "start")
     S._post(task_id)
     next_step(task_id)
 
 
 def restore() -> None:
-    """After a restart: follow every task's job that is still alive (the launcher outlived the server)."""
+    """After a restart: follow every task's job that is still alive (the launcher outlived the server), and end
+    the tasks whose job ended meanwhile."""
     S = _scripts()
     for task in S._load().values():
         if is_loop(task) and alive(task):
             ensure_follower(task["id"])
             if task.get("revise") and task["status"] == "running":
                 S._queue_revision(task)
+        elif is_loop(task) and task.get("job_id") and task["status"] in ("running", "paused", "awaiting"):
+            ensure_follower(task["id"])              # it sees the job ended: the task, card and block say how
 
 
 def card(task: dict[str, Any]) -> dict[str, Any]:

@@ -137,28 +137,37 @@ class _Nobody:
             self.notes.append(text)
 
 
-async def _turn(rec: dict[str, Any], prompt: str) -> bool:
-    """One server-started turn in the chat; False when the model could not be run (it is said in the chat)."""
-    from . import assistant_tools
+async def _turn(rec: dict[str, Any], prompt: str, reply: dict | None = None, on_tool=None) -> bool:
+    """One server-started turn in the chat; False when the model could not be run (it is said in the chat). With
+    ``reply`` nothing is posted: the reply (``text``, ``notes``, or ``error``) goes there; ``on_tool(name, args)``
+    hears each tool call."""
+    from . import assistant_scripts, assistant_tools
     chat_id = rec["chat_id"]
     assistant_monitor.turn_started(chat_id)          # reviews and other continuations wait for it
     try:
         cancel, inter, started = threading.Event(), _Nobody(), []
-        tools = assistant_tools.chat_tools(asyncio.get_running_loop(), inter, cancel, rec.get("project_id"),
+        aloop = asyncio.get_running_loop()
+        tools = assistant_tools.chat_tools(aloop, inter, cancel, rec.get("project_id"),
                                            chat_id=chat_id, depth=rec["depth"] + 1, started=started)
         history = [{"role": m["role"], "content": m["content"]}
                    for m in ((chat_store.manager.get(chat_id) or {}).get("messages") or [])[-20:]
                    if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
+        told = (lambda name, args: aloop.call_soon_threadsafe(on_tool, name, args)) if on_tool else None
         try:
             text, _ = await asyncio.to_thread(assistant_monitor._run_review,
                                               history + [{"role": "user", "content": prompt}], inter, tools, cancel,
-                                              rec.get("project_id"))
+                                              rec.get("project_id"), on_tool=told)
         except Exception as exc:  # noqa: BLE001 - the user can still go on by hand
+            if reply is not None:
+                reply["error"] = str(exc)
+                return False
             _post(chat_id, f"The assistant could not go on by itself ({exc}). Its plan was: {rec['note']}",
                   next={"prompt": prompt, "shown": f"Continue: {rec['note']}", "used": False})
             return False
-        _post(chat_id, "\n\n".join([text.strip() or "(no reply)"] + inter.notes))
-        from . import assistant_scripts
+        if reply is not None:
+            reply.update(text=text.strip(), notes=list(inter.notes))
+        else:
+            _post(chat_id, "\n\n".join([text.strip() or "(no reply)"] + inter.notes))
         assistant_scripts.after_turn(chat_id, started, rec.get("followed"))   # what the runs really did
         return True
     finally:

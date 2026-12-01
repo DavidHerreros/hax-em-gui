@@ -703,7 +703,9 @@ async def _revision_turn(task_id: str) -> None:
 
 async def _loop_revision_turn(task_id: str) -> None:
     """The model's turn to fix the last failed attempt of a task's job. Within the budget a turn that brings no
-    new version (and does not give up) is followed by another one: never a "continue?" question."""
+    new version (and does not give up) is followed by another one: never a "continue?" question. What the turn does
+    and says goes into the task's working block; its reply is a chat message only when it is the outcome (the
+    attempt it ran passed), when it asks for the user's click (a changed envelope), or when it starts another task."""
     from . import assistant_continue
     from . import assistant_script_loop as loop
     task = get(task_id)
@@ -712,26 +714,36 @@ async def _loop_revision_turn(task_id: str) -> None:
     before, replaced, asked = len(task["proposals"]), task.get("replaced_by"), task["revise"].get("queued")
     rec = {"chat_id": task["chat_id"], "project_id": task["project_id"], "depth": 0, "note": "fix the script",
            "followed": [task["job_id"]]}
-    ran = False
+    loop.work(task_id, f"Reading the error of attempt {task['attempts'][-1]['n']}", "read")
+    ran, reply = False, {}
     try:
-        ran = await assistant_continue._turn(rec, _loop_prompt(task))
+        ran = await assistant_continue._turn(rec, _loop_prompt(task), reply=reply,
+                                             on_tool=lambda name, args: loop.work(task_id, loop.tool_text(name, args),
+                                                                                  "tool"))
     finally:                                         # this turn's request only: the turn may have queued the next
         task = update(task_id, lambda t: t.pop("revise", None) if (t.get("revise") or {}).get("queued") == asked
                       else None)
+    said = "\n\n".join(x for x in [reply.get("text") or ""] + reply.get("notes", []) if x.strip())
+    if said:
+        loop.work(task_id, f"The assistant: {said}", "model")
     if task is None:
         return
+    last = (task.get("attempts") or [{}])[-1]
     if not ran and task["status"] == "running":      # the model could not be run: a pause, not a spin
-        update(task_id, lambda t: t.update(status="paused", message="Paused: the assistant's model could not be run "
-                                                                    "for its revision. Resume on this card tries "
-                                                                    "again in the same job."))
-        _post(task_id)
+        loop._pause(task, "the assistant's model could not be run for its revision"
+                    + (f" ({reply['error'][:200]})" if reply.get("error") else ""))
     elif task.get("replaced_by") != replaced:        # the model moved to another program: this job ends
-        await loop.give_up(task_id, f"it proposed a different program instead (task {task['replaced_by']})")
-        _say(task["chat_id"], "The assistant proposed a different program instead of fixing this one: it is a new "
-                              "task, waiting for your approval on its card below.")
+        if said:
+            _say(task["chat_id"], said)
+        await loop.give_up(task_id, "it proposed a different program instead: a new task, waiting for your approval "
+                                    "on its card below")
+    elif last.get("outcome") == "passed" and last.get("in_turn") == "seen":
+        _say(task["chat_id"], said or "It worked.")  # the outcome, read in this turn
     elif len(task["proposals"]) == before and task["status"] == "running":
         loop.turn_spent(task_id)
     elif task["status"] == "awaiting":              # the card says what changes: it goes under the model's answer
+        if said:
+            _say(task["chat_id"], said)
         _post(task_id)
 
 
@@ -741,10 +753,12 @@ def _loop_prompt(task: dict[str, Any]) -> str:
     a = task["attempts"][-1]
     prop = _rev(task, a["proposal"])
     decl = {k: v for k, v in prop["decl"].items() if k != "provenance"}
+    same = loop.same_errors(task)
     return (f"[automatic: attempt {a['n']} of your script task {task['id']} failed] It ran version {a['version']} in "
             f"the task's job {task['job_id']}" + (f": {'; '.join(a.get('reasons') or [])}" if a.get("reasons") else "")
             + f".\nThe end of its log:\n```\n{a.get('error') or '(no log)'}\n```\n"
-            f"The script that ran:\n```python\n{_source(prop.get('program'), prop['code'])}\n```\n"
+            + (loop.STUCK_HINT.format(n=same) + "\n" if same >= loop.SAME_HINT else "")
+            + f"The script that ran:\n```python\n{_source(prop.get('program'), prop['code'])}\n```\n"
             f"Its declaration:\n```json\n{json.dumps(decl, indent=1)}\n```\n"
             f"Its inputs, as given:\n{_inputs_text(decl, prop['values'], prop['params'])}\n"
             f"Fix it and submit it with propose_script and task_id \"{task['id']}\" (change_note: what you changed "
@@ -1208,6 +1222,8 @@ def post_line(chat_id: str, job_id: str) -> None:
     after = len(own) + (1 if own and own[-1].get("role") == "user" else 0)
     mid = uuid.uuid4().hex[:12]
     task = _loop_task_of(job_id)
+    if task and (task.get("work") or {}).get("mid"):
+        return                                       # the task's working block says what its job does
     attempt = len(task.get("attempts") or []) if task else None      # a task's job: its latest attempt, for good
     if chat_store.manager.post(chat_id, {"role": "assistant", "content": _line_text(job, attempt),
                                          "posted": "job_status", "id": mid, "job_id": job_id, "after": after}) is None:

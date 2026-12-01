@@ -3,7 +3,8 @@
 //   node backend/tests/check_script_card.mjs        (exits 1 on a failed check)
 // States, the buttons each offers, the revisions a per-task approval still covers, and that a chat's cards
 // come from its posted messages (so they survive switching chats and reloading).
-import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU, isCardStub, isLiveCard, stubText, attemptLine, budgetLine }
+import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU, isCardStub, isLiveCard, stubText, attemptLine, budgetLine,
+         isWorkBlock, workState }
   from "../hax_gui/frontend/js/views/scriptCardState.js";
 import { placeReply } from "../hax_gui/frontend/js/views/chatOrder.js";
 import { outputsOfKind, defaultOutput, needsChoice, inputLabel } from "../hax_gui/frontend/js/views/customPorts.js";
@@ -199,6 +200,27 @@ ok(!cardState(task("running", three, { attempts: [att(1, "failed"), att(2, "runn
 ok(!cardState(task("failed", three, { attempts: [att(1, "failed", { removed: true })] })).canTidy,
   "nothing left to clean: no button");
 ok(!cardState(task("failed", three, { attempts: [att(1, "cancelled")] })).canTidy, "only failed attempts count");
+
+// a script task's working block: one live line, its steps, the oldest counted, Stop until it has ended
+const steps = [{ at: "10:00:01", kind: "start", text: "Attempt 1 started: version 1" },
+               { at: "10:00:03", kind: "fail", text: "Attempt 1 failed: exit code 1 — ZeroDivisionError: division by zero" },
+               { at: "10:00:04", kind: "tool", text: "Used propose_script (code: 3 lines)" }];
+const block = (state, extra = {}) => ({ posted: "work", id: "w1", content: "line", work: { task_id: "t1",
+  line: "Working on Split: attempt 2 running… · 1 failed · 29.9 of 30 min left", state, steps, earlier: 0,
+  stoppable: state !== "ended", ...extra } });
+ok(isWorkBlock(block("running")) && !isWorkBlock({ posted: "script", script: {} }) && !isWorkBlock({ posted: "work" }),
+  "a working block is a posted message of its own kind");
+let wb = workState(block("running"));
+ok(wb.live && !wb.ended && wb.canStop && wb.taskId === "t1" && wb.line.startsWith("Working on Split: attempt 2"),
+  "while the job works: the live line and Stop");
+ok(wb.steps.length === 3 && wb.steps[0].text === "10:00:01  Attempt 1 started: version 1" && !wb.steps[0].warn
+   && wb.steps[1].warn && !wb.steps[2].warn && wb.earlier === null, "the steps in order, a failure marked");
+ok(!workState(block("paused")).live && workState(block("paused")).canStop, "paused: not live, still stoppable");
+wb = workState(block("ended", { line: "Worked 4 min · 3 attempts · passed", earlier: 7 }));
+ok(wb.ended && !wb.live && !wb.canStop && wb.line === "Worked 4 min · 3 attempts · passed", "ended: frozen, no Stop");
+ok(wb.earlier === "… 7 earlier steps" && workState(block("running", { earlier: 1 })).earlier === "… 1 earlier step",
+  "the steps no longer kept are counted");
+ok(!workState(block("ended", { stoppable: true })).canStop, "an ended block never offers Stop");
 
 console.log(failed ? `${failed} check(s) failed` : "all checks passed");
 process.exit(failed ? 1 : 0);

@@ -25,7 +25,7 @@ import { loadCommands, customCommands, findCommand, expandCommand, onCommandsCha
          slashMenu, openCommandEditor } from "./assistantCommands.js";
 import { setFloating } from "./assistantFloat.js";
 import { onJobEvent } from "../events.js";
-import { cardState, CHOICES, gpuChoice, isCardStub, isLiveCard, stubText } from "./scriptCardState.js";
+import { cardState, CHOICES, gpuChoice, isCardStub, isLiveCard, isWorkBlock, stubText, workState } from "./scriptCardState.js";
 import { placeReply } from "./chatOrder.js";
 import { fileChip, isImage, showable, refusal, rememberThumb, MAX_FILES, PRIVACY, NO_PROJECT, NOT_SHOWN } from "./chatFiles.js";
 
@@ -88,6 +88,7 @@ function resolved(rec) { if (rec && !rec.resolved) { rec.resolved = true; change
 // Messages the server posts into a chat (the run monitor's findings, the assistant's reviews of them),
 // also while no browser shows it: merged into its record at their place; unread unless on screen.
 const serverUnread = new Set();   // chats with unseen posted messages and no record here
+const openBlocks = new Set();     // the working blocks the user expanded (each update re-renders them)
 let listening = false;
 function listen() {
   if (listening) return;
@@ -586,6 +587,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         continue;
       }
       if (m.script) { scriptCard(m); continue; }   // the card says it all, from the task's current state
+      if (isWorkBlock(m)) { workBlock(m); continue; }
       bubble(m.role, m.content, m.shown, m.attachments);
       if (m.watch) findingCard(m);
       if (m.next && !m.next.used) nextStepCard(m);
@@ -881,6 +883,28 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     };
     api.scriptTask(m.script.task_id).then(fill)
       .catch((e) => slot.replaceChildren(h("span", { class: "chat-action-warn" }, "Could not load it: " + errText(e))));
+  }
+
+  // ── a script task's working block: one line while it works, its steps when opened (the thinking disclosure) ──
+  function workBlock(m) {
+    const w = workState(m), chat = active;
+    const stop = w.canStop ? h("button", { class: "btn small ghost chat-work-stop", title: "Stop the task's job",
+      onclick: async (e) => {
+        e.preventDefault();                 // a click in the summary would toggle the block
+        e.currentTarget.disabled = true;
+        try { await api.scriptDecide(w.taskId, "stop"); } catch (err) { toastError(err, "Not done."); }
+        refreshPosted(chat.id);
+      } }, "Stop") : null;
+    const step = (text, warn) => h("div", { class: "chat-step" + (warn ? " warn" : "") },
+      h("span", { class: "chat-step-dot" }), h("span", null, text));
+    const list = h("div", { class: "chat-steps" }, w.earlier ? step(w.earlier) : null,
+      ...w.steps.map((s) => step(s.text, s.warn)));
+    const block = h("details", { class: "chat-activity chat-work", open: openBlocks.has(m.id) || null,
+      ontoggle: (e) => { if (e.currentTarget.open) openBlocks.add(m.id); else openBlocks.delete(m.id); } },
+      h("summary", { class: "chat-step" + (w.live ? " live" : "") }, h("span", { class: "chat-step-dot" }),
+        h("span", null, w.line), stop), list);
+    log.appendChild(h("div", { class: "chat-msg assistant" }, block));
+    list.scrollTop = list.scrollHeight;     // the latest steps in view
   }
 
   // ── client-side commands (never sent to the model) ────────────────────

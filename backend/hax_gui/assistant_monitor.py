@@ -307,7 +307,7 @@ def _describe(p: dict[str, Any]) -> str:
 
 
 def _run_review(messages: list[dict], interaction: ReviewInteraction, tools: list,
-                cancel: threading.Event, project_id: str | None = None) -> tuple[str, list[dict]]:
+                cancel: threading.Event, project_id: str | None = None, on_tool=None) -> tuple[str, list[dict]]:
     text, calls = [], []
     known = assistant_bridge.project_notes(project_id)          # the project's notes, as background
     for ev in assistant_bridge.stream_events(messages, grounded=False, interaction=interaction, tools=tools,
@@ -318,6 +318,8 @@ def _run_review(messages: list[dict], interaction: ReviewInteraction, tools: lis
             text.append(ev.get("delta") or "")
         elif ev.get("type") == "tool":
             calls.append({"name": ev.get("name"), "args": ev.get("args") or {}})
+            if on_tool is not None:                 # told before the tool runs
+                on_tool(calls[-1]["name"], calls[-1]["args"])
     return "".join(text), calls
 
 

@@ -528,7 +528,7 @@ def test_assistant_paths_never_delete():
     hits = []
     for rel in ("assistant.py", "watch.py", "assistant_actions.py", "assistant_workflows.py", "assistant_tools.py",
                 "assistant_monitor.py", "assistant_scripts.py", "assistant_continue.py", "custom_programs.py",
-                "assistant_script_tidy.py", "routes/custom.py"):
+                "assistant_script_tidy.py", "assistant_script_loop.py", "routes/custom.py"):
         allowed = _WF_ALLOWED.get(rel)
         for n, line in enumerate((BACKEND / rel).read_text().splitlines(), 1):
             if _DESTRUCTIVE.search(allowed.sub("", line) if allowed else line):
@@ -564,7 +564,7 @@ def test_the_only_deletion_is_the_tidy_up_of_failed_attempts():
 def test_seed_state_only_where_a_relaunched_step_takes_its_place():
     import ast
     files = ("assistant.py", "watch.py", "assistant_actions.py", "assistant_workflows.py", "assistant_tools.py",
-             "assistant_monitor.py", "routes/assistant.py")
+             "assistant_monitor.py", "assistant_script_loop.py", "routes/assistant.py")
     hits = [(rel, n) for rel in files for n, line in enumerate((BACKEND / rel).read_text().splitlines(), 1)
             if "seed_state(" in line]
     assert [rel for rel, _ in hits] == ["assistant_workflows.py"], hits

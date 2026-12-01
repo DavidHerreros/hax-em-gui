@@ -108,6 +108,19 @@ export const isCardStub = (m) => Boolean(m && m.posted === "script" && m.stub &&
 export const isLiveCard = (task, m) => Boolean(task && m && (!task.mid || task.mid === m.id));
 export const stubText = (task) => `This task continues in the card below — revision ${((task && task.proposals) || []).length}.`;
 
+// A script task's working block (posted by the server, changed in place): its line, live while the job works, the
+// steps (the oldest ones counted), and Stop while there is something to stop.
+export const isWorkBlock = (m) => Boolean(m && m.posted === "work" && m.work);
+export function workState(m) {
+  const w = (m && m.work) || {};
+  const n = w.earlier || 0;
+  return { taskId: w.task_id || null, line: w.line || (m && m.content) || "", live: w.state === "running",
+           ended: w.state === "ended", earlier: n ? `… ${n} earlier step${n === 1 ? "" : "s"}` : null,
+           steps: (w.steps || []).map((s) => ({ text: s.at ? `${s.at}  ${s.text}` : s.text,
+                                                 warn: ["fail", "warn", "pause", "end"].includes(s.kind) })),
+           canStop: Boolean(w.stoppable) && w.state !== "ended" };
+}
+
 // The script tasks a chat's history shows cards for, in order (posted by the server, so they survive switches).
 export function scriptTaskIds(history) {
   return (history || []).filter((m) => m && m.posted === "script" && m.script && m.script.task_id)

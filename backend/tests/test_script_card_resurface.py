@@ -187,13 +187,14 @@ def test_the_users_scenario_the_card_moves_to_the_end_and_the_failures_are_state
     assert job["name"] == "One mask per decoded state (script task)" and job["status"] == "running"
     assert [a["outcome"] for a in assistant_scripts.get(t2)["attempts"]] == ["failed"] * 3
     shown = _shown(cid)
-    claim = next(i for i, m in enumerate(shown) if m.get("content") == "Done: one mask per decoded state is written.")
-    assert shown[claim + 1]["posted"] == "job_status" and shown[claim + 1]["content"].startswith(
-        "Job “One mask per decoded state (script task)”: attempt 3 failed")
+    steps = [s["text"] for m in shown if m.get("posted") == "work" and m["work"]["task_id"] == t2
+             for s in m["work"]["steps"]]
+    claim = steps.index("The assistant: Done: one mask per decoded state is written.")   # in the task's block
+    assert next(x for x in reversed(steps[:claim]) if x.startswith("Attempt ")).startswith("Attempt 3 failed")
+    assert not [m for m in shown if m.get("content") == "Done: one mask per decoded state is written."]
 
     # the correction changes the outputs: the job waits for a click, the card is the last message
-    assert shown[-3]["content"] == "They failed: the masks need a folder output. I proposed a correction in a card."
-    assert shown[-2]["content"] == "Job “One mask per decoded state (script task)”: attempt 3 failed — see the card."
+    assert shown[-2]["content"] == "They failed: the masks need a folder output. I proposed a correction in a card."
     assert shown[-1]["script"] == {"task_id": t2, "status": "awaiting", "rev": 4}
     assert len(_cards(cid, t2)) == 1                                              # one live card per task
     assert all(m["script"] is None for m in shown if (m.get("stub") or {}).get("task_id") == t2)

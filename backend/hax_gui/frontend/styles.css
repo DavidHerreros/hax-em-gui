@@ -1389,6 +1389,9 @@ body.vwin-dragging iframe { pointer-events: none; }
 .chat-file-error { color: var(--err); font-size: 12px; }
 .chat-attempts { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .chat-card-stub { color: var(--muted); font-size: 12.5px; font-style: italic; padding: 0 4px; }
+.chat-work .chat-steps { max-height: 320px; overflow-y: auto; }
+.chat-work .chat-step.warn { color: var(--warn); }
+.chat-work-stop { padding: 0 6px; font-size: 12px; }
 .chat-composer.drop { border-color: var(--brand); border-style: dashed; background: var(--active-bg); }
 
 /* proposed-action card in the chat log */

@@ -49,7 +49,7 @@ def test_a_quick_failure_is_fixed_in_the_same_turn(client, run, proj, scripts_on
     assert first["status"] == "failed" and "Traceback" in first["log_tail"] and "revisions left" in first["budget"]
     assert second["status"] == "succeeded" and second["outputs"] == {"even": "wirable", "odd": "wirable"}
     assert [m["content"] for m in _lines(cid)] == ["Works now."]           # no failure line, no second turn
-    assert _status_lines(cid) == ["Job “Split even/odd (script task)”: succeeded: 2 of 2 outputs wirable."]
+    assert not _status_lines(cid)                                          # its working block says it
     assert len(_jobs(proj["id"])) == 1 and [a["outcome"] for a in t["attempts"]] == ["failed", "failed", "passed"]
 
 
@@ -66,12 +66,11 @@ def test_a_success_claim_is_corrected_and_the_loop_goes_on(client, run, proj, sc
     _settle(run, timeout=180)
     assert _tool_results(be, 3)[-1]["status"] == "still_running" and "do not describe it as a success" in \
         _tool_results(be, 3)[-1]["note"]
-    lines = [m for m in chat_store.manager.get(cid)["messages"] if m.get("posted") in ("continue", "job_status")]
-    texts = [m["content"] for m in lines]
-    claim = texts.index("It works now.")                       # the model's claim; the line under it says failed
-    assert texts[claim + 1] == "Job “Split even/odd (script task)”: attempt 2 failed — see the card."
-    assert texts.count("Done: it wrote even.xmd and odd.xmd.") == 1             # the success turn, once
-    assert "Job “Split even/odd (script task)”: succeeded: 2 of 2 outputs wirable." in texts
+    steps = [s["text"] for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "work"
+             for s in m["work"]["steps"]]
+    claim = steps.index("The assistant: It works now.")        # the model's claim, in the block; the server's says failed
+    assert next(x for x in steps[claim:] if x.startswith("Attempt 2 ")).startswith("Attempt 2 failed")
+    assert [m["content"] for m in _lines(cid)] == ["Done: it wrote even.xmd and odd.xmd."]   # the success turn, once
     assert assistant_scripts.get(tid)["status"] == "succeeded" and not be.replies and len(_jobs(proj["id"])) == 1
 
 
@@ -86,7 +85,9 @@ def test_a_task_the_user_stopped_gets_no_follow_up(client, run, proj, scripts_on
     run(stop())
     _settle(run)
     t = assistant_scripts.get(tid)
-    assert t["status"] == "stopped" and len(be.calls) == 2 and not _lines(cid)
+    assert t["status"] == "stopped" and len(be.calls) == 2                       # no model turn: one server line
+    assert [m["content"] for m in _lines(cid)] == ["**The script task “Split even/odd” was stopped by you** after 1 "
+                                                   "attempt."]
     assert manager.get(t["job_id"])["status"] == "cancelled"
 
 
