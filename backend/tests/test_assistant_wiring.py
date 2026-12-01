@@ -518,13 +518,17 @@ _DESTRUCTIVE = re.compile(
     r"replace_job_id|restart_running|\.rerun\(|_clear_run_folder|_purge_dataset_cache|recreate_ssd")
 # The assistant's workflow module saves, validates, reads and starts workflows, and seeds the run_state
 # of one (where a relaunched step takes its place: see the test below); nothing else.
-_WF_ALLOWED = {"assistant_workflows.py": re.compile(r"wf_manager\.(save|validate|run|get|seed_state)\(")}
+_WF_ALLOWED = {"assistant_workflows.py": re.compile(r"wf_manager\.(save|validate|run|get|seed_state)\("),
+               "assistant_continue.py": re.compile(r"wf_manager\.get\("),          # reads a workflow's status
+               # the one deletion the user approved: failed attempts of a script task, in _remove only (below)
+               "assistant_script_tidy.py": re.compile(r"(?<![\w.])manager\.delete\(jid\)|wf_manager\.(forget_job|list)\(")}
 
 
 def test_assistant_paths_never_delete():
     hits = []
     for rel in ("assistant.py", "watch.py", "assistant_actions.py", "assistant_workflows.py", "assistant_tools.py",
-                "assistant_monitor.py"):
+                "assistant_monitor.py", "assistant_scripts.py", "assistant_continue.py", "custom_programs.py",
+                "assistant_script_tidy.py", "routes/custom.py"):
         allowed = _WF_ALLOWED.get(rel)
         for n, line in enumerate((BACKEND / rel).read_text().splitlines(), 1):
             if _DESTRUCTIVE.search(allowed.sub("", line) if allowed else line):
@@ -535,6 +539,26 @@ def test_assistant_paths_never_delete():
     assert not re.search(r"rmtree|os\.remove\b|\.unlink\(|rmdir", routes)
     assert _DESTRUCTIVE.search("wf_manager.delete(wid)") and _DESTRUCTIVE.search("wf_manager.stop(wid)")
     assert not _DESTRUCTIVE.search(_WF_ALLOWED["assistant_workflows.py"].sub("", "wf_manager.run(wid)"))
+    assert _DESTRUCTIVE.search(_WF_ALLOWED["assistant_script_tidy.py"].sub("", "manager.delete(job_id)"))
+
+
+def test_the_only_deletion_is_the_tidy_up_of_failed_attempts():
+    """Exactly one delete call on the assistant paths: manager.delete in assistant_script_tidy._remove, reached
+    through tidy(task_id, by) and nothing that takes a path or a job id."""
+    import ast
+    import inspect
+    from hax_gui import assistant_script_tidy
+    tree = ast.parse((BACKEND / "assistant_script_tidy.py").read_text())
+    calls = [(fn.name, ast.unparse(c.func)) for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
+             for c in ast.walk(fn) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+             and re.search(r"delete|rmtree|remove\b|unlink|rmdir|rename|forget", c.func.attr)]
+    assert sorted(calls) == [("_remove", "manager.delete"), ("_remove", "wf_manager.forget_job")], calls
+    assert list(inspect.signature(assistant_script_tidy.tidy).parameters) == ["task_id", "by"]
+    users = [f.relative_to(BACKEND).as_posix() for f in BACKEND.rglob("*.py")
+             if re.search(r"assistant_script_tidy\.(tidy|_remove)\b", f.read_text())]
+    assert users == ["assistant_scripts.py"]                       # tidy_attempts: _wait's success and the route
+    with pytest.raises(ValueError):
+        assistant_script_tidy.tidy("t", "model")
 
 
 def test_seed_state_only_where_a_relaunched_step_takes_its_place():

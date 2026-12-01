@@ -30,6 +30,7 @@ class ScriptsSettings(BaseModel):
     network: bool | None = None
     approval: str | None = None
     acknowledge_missing: bool = False
+    tidy_failed: bool | None = None
 
 
 @router.get("/api/assistant/scripts", dependencies=[Depends(auth)])
@@ -56,6 +57,8 @@ def scripts_update(body: ScriptsSettings) -> dict[str, Any]:
         change.update(scripts_enabled=True, scripts_allow_degraded=bool(sb["missing"]))
     elif body.enabled is False:
         change.update(scripts_enabled=False, scripts_network=False, scripts_allow_degraded=False)
+    if body.tidy_failed is not None:
+        change["scripts_tidy_failed"] = bool(body.tidy_failed)
     if body.network is not None:
         if body.network and not (change.get("scripts_enabled") or settings_store.scripts()["scripts_enabled"]):
             raise HTTPException(409, "switch scripts on first")
@@ -95,6 +98,17 @@ def script_task(task_id: str) -> dict[str, Any]:
     if task is None:
         raise HTTPException(404, "no such script task")
     return assistant_scripts.public(task)
+
+
+@router.post("/api/assistant/scripts/tasks/{task_id}/tidy", dependencies=[Depends(auth)])
+async def script_tidy(task_id: str) -> dict[str, Any]:
+    """The user's click: remove this task's failed attempts that pass every check (assistant_script_tidy)."""
+    if assistant_scripts.get(task_id) is None:
+        raise HTTPException(404, "no such script task")
+    result = await assistant_scripts.tidy_attempts(task_id, "user")
+    if result["refused"]:
+        raise HTTPException(409, result["refused"])
+    return {**assistant_scripts.public(assistant_scripts.get(task_id)), "tidy_result": result}
 
 
 class Decision(BaseModel):

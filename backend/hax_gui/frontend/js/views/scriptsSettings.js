@@ -49,6 +49,10 @@ export function ScriptsBlock() {
         toggle("I accept these and want to switch scripts on anyway", ack, false, (v) => { ack = v; render(); })) : null,
       s.scripts_enabled ? h("div", { style: { marginLeft: "24px", marginTop: "8px" } },
         toggle("Scripts may use the network", s.scripts_network, false, (on) => put({ network: on })),
+        toggle("Remove failed attempts automatically once a later attempt works", s.scripts_tidy_failed, false,
+          (on) => put({ tidy_failed: on })),
+        h("div", { class: "field-help" }, "Only a task's own failed run folders, checked one by one; their error logs "
+          + "stay on its card, and the stored versions of the script are kept."),
         h("div", { class: "field-help" }, s.network_warning),
         h("div", { class: "row", style: { gap: "8px", alignItems: "center", marginTop: "10px" } },
           h("span", null, "Approval"),

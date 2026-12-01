@@ -104,14 +104,16 @@ def test_a_failed_run_is_revised_and_runs_again(client, run, proj, scripts_on, p
     t = assistant_scripts.public(assistant_scripts.get(tid))
     assert t["status"] == "succeeded" and t["auto_revisions"] == 1
     lines = [m["content"] for m in _lines(cid)]
-    assert lines == ["**The run failed (attempt 1).** Reading the error and revising — 5 automatic revisions left.",
-                     "Fixed the indexing and ran it again."]
+    assert lines[0] == "**The run failed (attempt 1).** Reading the error and revising — 5 automatic revisions left."
+    assert sorted(lines[1:]) == ["Fixed the indexing and ran it again.",          # with the tidy-up of attempt 1
+                                 "Removed 1 failed attempt of this task (their error logs are kept on the card)."]
     prompt = [m for m in be.calls[2] if m.role == "user"][-1].content       # the revision turn's prompt
     assert "Traceback" in prompt and "voxel_size" in prompt and BROKEN.strip().splitlines()[-1] in prompt
     assert f'"name": "split_it"' in prompt and f"- md (particles): {particles}" in prompt and tid in prompt
-    names = [manager.get(a["job_id"])["name"] for a in t["attempts"]]
-    assert names == ["Split even/odd (v1, attempt 1, failed)", "Split even/odd (v2, attempt 2)"]
-    assert [(a["attempt"], a["status"]) for a in t["attempts"]] == [(1, "failed"), (2, "succeeded")]
+    assert manager.get(t["attempts"][1]["job_id"])["name"] == "Split even/odd (v2, attempt 2)"
+    assert [(a["attempt"], a["status"], a["removed"]) for a in t["attempts"]] == [(1, "failed", True),
+                                                                                (2, "succeeded", False)]
+    assert "voxel_size" in t["attempts"][0]["log"]                         # its error log is kept on the card
 
 
 def test_revisions_stop_when_the_approval_is_used_up_and_say_so(client, run, proj, scripts_on, particles, model):
@@ -127,7 +129,9 @@ def test_revisions_stop_when_the_approval_is_used_up_and_say_so(client, run, pro
     assert t["status"] == "failed" and t["auto_revisions"] == assistant_scripts.MAX_REVISIONS and not be.replies
     last = _lines(cid)[-1]
     assert "The 5 automatic revisions your approval covers are used" in last["content"] and last["next"]["prompt"]
-    assert len([a for a in assistant_scripts.public(t)["attempts"] if a["status"] == "failed"]) == 6
+    attempts = assistant_scripts.public(t)["attempts"]
+    assert len([a for a in attempts if a["status"] == "failed"]) == 6
+    assert manager.get(attempts[0]["job_id"])["name"] == "Split even/odd (v1, attempt 1, failed)"
 
 
 def test_a_revision_that_changes_permissions_waits_for_a_click(client, run, proj, scripts_on, particles, model):

@@ -108,5 +108,25 @@ ok(c.gpu.ranOn === "the CPU (no GPU)", "'no GPU' shows as the CPU");
 ok(cardState(task("awaiting", [prop(1, "awaiting", { network: true, network_reason: "fetches a map" })])).networkReason
   === "fetches a map", "the network line carries the model's reason");
 
+// runs of a task: removed failed attempts keep their log; kept ones say why; the clean-up button
+const att = (n, status, extra = {}) => ({ attempt: n, revision: n, job_id: `j${n}`, status, removed: false, kept: null,
+                                          log: null, ...extra });
+const runs = [att(1, null, { removed: true, log: "Traceback: boom" }), att(2, "failed", { kept: "another job uses its outputs" }),
+              att(3, "succeeded")];
+c = cardState(task("succeeded", three, { attempts: runs, tidy_failed: true }));
+ok(c.runs[0].text === "attempt 1 (revision 1), job j1 — failed, removed (log kept)" && c.runs[0].log === "Traceback: boom",
+  "a removed attempt keeps its log on the card");
+ok(c.runs[1].text.endsWith("— failed, kept: another job uses its outputs") && c.runs[1].log === null, "a kept one says why");
+ok(c.runs[2].text.endsWith("— succeeded"), "the attempt that worked");
+ok(!c.canTidy, "success already tidied (setting on): no button");
+ok(cardState(task("succeeded", three, { attempts: runs, tidy_failed: false })).canTidy, "setting off: the button");
+ok(cardState(task("failed", three, { attempts: [att(1, "failed"), att(2, "failed")], tidy_failed: true })).canTidy,
+  "ended without success: the button");
+ok(!cardState(task("running", three, { attempts: [att(1, "failed"), att(2, "running")] })).canTidy,
+  "a run still active: no button");
+ok(!cardState(task("failed", three, { attempts: [att(1, "failed", { removed: true })] })).canTidy,
+  "nothing left to clean: no button");
+ok(!cardState(task("failed", three, { attempts: [att(1, "cancelled")] })).canTidy, "only failed attempts count");
+
 console.log(failed ? `${failed} check(s) failed` : "all checks passed");
 process.exit(failed ? 1 : 0);

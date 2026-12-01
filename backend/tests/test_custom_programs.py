@@ -164,7 +164,7 @@ def test_settings_need_the_sandbox_and_an_acknowledgement(client, run, scripts_o
 
 
 def test_no_tool_or_assistant_path_changes_the_scripts_settings_or_approves():
-    keys = re.compile(r"scripts_(enabled|network|approval|allow_degraded|data_folders)")
+    keys = re.compile(r"scripts_(enabled|network|approval|allow_degraded|data_folders|tidy_failed)")
     for f in sorted(HAX_GUI.rglob("*.py")):
         rel = f.relative_to(HAX_GUI).as_posix()
         text = f.read_text()

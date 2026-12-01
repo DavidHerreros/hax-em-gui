@@ -772,13 +772,20 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         ...c.missing.map((x) => h("div", { class: "chat-action-warn" }, `⚠ Not protected here: ${x}`)),
         ...c.notes.map((x) => h("div", { class: "chat-action-warn" }, x)),
         c.message ? h("div", { class: "chat-wf-why" }, c.message) : null,
-        (task.attempts || []).length ? row("Runs", ...task.attempts.map((a) => h("div", null,
-          `attempt ${a.attempt || "?"} (revision ${a.revision}): job ${a.job_id} — ${a.status || "unknown"}`))) : null,
+        c.runs.length ? row("Runs", ...c.runs.map((r) => r.log
+          ? h("details", null, h("summary", null, r.text), h("pre", { class: "chat-code" }, r.log)) : h("div", null, r.text))) : null,
         c.coveredLeft ? h("div", { class: "muted" }, `A revision after a failed run can run without asking you, ${c.coveredLeft} more time(s), while it keeps these inputs, outputs, needs and network.`) : null,
         ...c.versions.map((v) => h("details", { open: v.open || null }, h("summary", { class: "muted" },
           `Code, revision ${v.n}` + (v.version ? ` (stored as version ${v.version})` : "") + ` — ${v.state}`),
           h("pre", { class: "chat-code" }, v.code))),
         h("div", { class: "chat-action-actions" }, ...c.buttons.map(decide), c.canStop ? decide("stop") : null,
+          c.canTidy ? h("button", { class: "btn small secondary", title: "Remove the run folders of the failed attempts "
+            + "(their error logs stay on this card); the stored versions of the script are kept",
+            onclick: async (e) => {
+              e.currentTarget.disabled = true;
+              try { fill(await api.scriptTidy(task.id)); } catch (err) { toastError(err, "Not done."); }
+              refreshPosted(chat.id);
+            } }, "Clean up failed attempts") : null,
           h("span", { class: "muted chat-action-note" }, "custom · unverified method"))]);
     };
     api.scriptTask(m.script.task_id).then(fill)

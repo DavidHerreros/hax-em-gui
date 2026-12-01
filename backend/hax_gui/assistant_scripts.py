@@ -155,11 +155,14 @@ def _post(task: dict[str, Any]) -> None:
 def public(task: dict[str, Any]) -> dict[str, Any]:
     """The task as the card shows it; the user's settings now, for the buttons."""
     s = settings_store.scripts()
+    tidy = task.get("tidy") or {}
     attempts = [{"attempt": p.get("attempt"), "revision": p["n"], "job_id": p["job_id"],
-                 "status": (manager.get(p["job_id"]) or {}).get("status") or p.get("run")}
+                 "status": (manager.get(p["job_id"]) or {}).get("status") or p.get("run"),
+                 "removed": bool((tidy.get(p["job_id"]) or {}).get("removed")),
+                 "kept": (tidy.get(p["job_id"]) or {}).get("kept"), "log": (tidy.get(p["job_id"]) or {}).get("log")}
                 for p in task["proposals"] if p.get("job_id")]
     return {**task, "attempts": attempts, "mode": s["scripts_approval"], "enabled": s["scripts_enabled"],
-            "max_revisions": MAX_REVISIONS,
+            "max_revisions": MAX_REVISIONS, "tidy_failed": s["scripts_tidy_failed"],
             "gpus": [{**g, "label": custom_programs.gpu_label(g)} for g in custom_programs.gpu_options()]
             if any(p.get("gpu_needed") for p in task["proposals"]) else []}
 
@@ -359,6 +362,8 @@ async def _wait(task_id: str, job_id: str) -> None:
                                                 f"the checks and can be wired" + (f" ({', '.join(bad)} did not)"
                                                                                    if bad else "") + ".")
         _post(task)
+        if settings_store.scripts()["scripts_tidy_failed"]:      # the earlier failed attempts are not needed now
+            await tidy_attempts(task_id, "auto")
         return
     attempt = prop.get("attempt") or 1
     if job is not None and job.get("name") and not job["name"].endswith(", failed)"):
@@ -368,6 +373,21 @@ async def _wait(task_id: str, job_id: str) -> None:
     _post(task)
     if job is not None:
         _after_failure(task, job, attempt)
+
+
+async def tidy_attempts(task_id: str, by: str) -> dict[str, Any]:
+    """Remove the task's failed attempts that pass every check (assistant_script_tidy), then say so."""
+    from . import assistant_script_tidy
+    result = await asyncio.to_thread(assistant_script_tidy.tidy, task_id, by)
+    task = get(task_id)
+    if task is not None and not result["refused"]:
+        _post(task)
+        n, kept = len(result["removed"]), len(result["kept"])
+        if n or (kept and by == "user"):
+            _say(task["chat_id"], (f"Removed {n} failed attempt{'s' if n != 1 else ''} of this task (their error logs "
+                                   "are kept on the card)." if n else "No failed attempt was removed.")
+                 + (f" {kept} kept: the card says why." if kept else ""))
+    return result
 
 
 def _after_failure(task: dict[str, Any], job: dict[str, Any], attempt: int) -> None:

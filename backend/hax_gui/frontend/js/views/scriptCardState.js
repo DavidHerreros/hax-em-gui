@@ -43,7 +43,21 @@ export function cardState(task) {
     coveredLeft: ["running", "failed"].includes(task.status) ? coveredLeft : 0,
     versions: props.map((p) => ({ n: p.n, state: p.state, version: p.version || null, job: p.job_id || null,
                                   code: p.code, open: p === cur && awaiting })),
+    runs: (task.attempts || []).map(runLine),
+    // the user's tidy-up of failed attempts: when nothing runs, and success did not already do it
+    canTidy: !["running"].includes(task.status) && !(task.attempts || []).some((a) => ACTIVE.includes(a.status))
+      && (task.status !== "succeeded" || !task.tidy_failed)
+      && (task.attempts || []).some((a) => a.status === "failed" && !a.removed),
   };
+}
+
+const ACTIVE = ["pending", "queued", "running", "cancelling"];
+// One run of the task on its card: removed failed attempts keep their log; left ones say why.
+export function runLine(a) {
+  const head = `attempt ${a.attempt || "?"} (revision ${a.revision}), job ${a.job_id}`;
+  if (a.removed) return { text: `${head} — failed, removed (log kept)`, log: a.log || "" };
+  if (a.kept && a.status !== "succeeded") return { text: `${head} — ${a.status || "failed"}, kept: ${a.kept}`, log: null };
+  return { text: `${head} — ${a.status || "unknown"}`, log: null };
 }
 
 // The GPU question of a waiting proposal that asks for one: the detected GPUs and "No GPU". Nothing is
