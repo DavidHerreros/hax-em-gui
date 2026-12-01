@@ -21,6 +21,7 @@ from .. import chats as chat_store
 from .. import ollama as ollama_manager_mod
 from ..config import is_loopback_host, settings
 from ..jobs import manager
+from .. import projects
 from ..projects import ProjectsRootUnset
 from .artifacts import _resolve_run_artifacts
 from .shared import auth, ws_authorized as _ws_authorized
@@ -567,6 +568,9 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
             # Lets the session ask the user mid-turn; the worker blocks until the
             # answer frame arrives or the turn is cancelled.
             interaction = assistant_bridge.ChatInteraction(lambda kind, val, post=post: post((kind, val)), cancel)
+            if project_id and req.get("project_id") and project_id != req["project_id"]:   # never moved silently
+                post(("status", f"Working in the project “{(projects.get(project_id) or {}).get('name') or project_id}”"
+                                " (named in your message or by the runs it uses)"))
 
             started: list = []                              # sandboxed jobs this turn's tools started
 

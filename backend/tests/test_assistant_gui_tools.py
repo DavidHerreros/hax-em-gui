@@ -141,6 +141,20 @@ def test_turn_project(ready, monkeypatch):
     assert t(f"in {a['name']} and from {b['name']}", "chat") == "chat"           # two named: asked later
 
 
+def test_a_turn_moved_to_another_project_says_so(ready, monkeypatch):
+    """A chat of one project whose message names another works there, and the first frame says it."""
+    a, _ = projects.create("moved_from"), projects.create("moved_to")
+    monkeypatch.setattr(assistant_bridge, "stream_events", lambda *x, **k: iter(()))
+    with TestClient(app).websocket_connect("ws://127.0.0.1/ws/assistant/chat") as ws:
+        ws.send_json({"messages": [{"role": "user", "content": "refine the poses in moved_to"}], "turn": 1,
+                      "project_id": a["id"]})
+        assert "moved_to" in ws.receive_json()["status"]
+        assert ws.receive_json() == {"done": True, "turn": 1}
+        ws.send_json({"messages": [{"role": "user", "content": "refine the poses"}], "turn": 2,   # its own project
+                      "project_id": a["id"]})
+        assert ws.receive_json() == {"done": True, "turn": 2}
+
+
 def test_place_annotates_proposals(ready):
     from hax_assistant.interaction import ScriptedInteraction
     p = projects.create("place_tools")
