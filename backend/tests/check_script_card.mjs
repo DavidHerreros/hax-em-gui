@@ -223,6 +223,15 @@ ok(wb.ended && !wb.live && !wb.canStop && wb.line === "Worked 4 min · 3 attempt
 ok(wb.earlier === "… 7 earlier steps" && workState(block("running", { earlier: 1 })).earlier === "… 1 earlier step",
   "the steps no longer kept are counted");
 ok(!workState(block("ended", { stoppable: true })).canStop, "an ended block never offers Stop");
+// a launched job's or workflow's block: the same block, keyed by its session, with nothing to stop from it
+const run = { posted: "work", id: "w2", content: "x", work: { session_id: "s1", line: "Job “train”: running 3 min",
+  state: "running", steps: [{ at: "10:02:00", kind: "warn", text: "Check-in: silent: its log has not grown for 2 min" }],
+  earlier: 0 } };
+wb = workState(run);
+ok(isWorkBlock(run) && wb.key === "s1" && wb.taskId === null && wb.live && wb.steps[0].warn
+   && !wb.canStop && !wb.canStopAttempt && !wb.canStopSnippet, "a run's block: its own key, live, no Stop");
+ok(workState(block("running")).key === "t1" && workState({ posted: "work", work: {} }).key === null,
+  "a task's block keeps the task as its key");
 
 // expected results before approval, the result of the job, and the user's accept of a result kept on a pause
 const expected = [{ name: "masks", lines: ["as many files as input states", "each file a valid mask (the box of input states)",

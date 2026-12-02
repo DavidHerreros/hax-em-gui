@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
 
 from . import assistant as assistant_bridge
 from . import adapters, assistant_continue, assistant_monitor, assistant_scripts, assistant_workflows, custom_programs
-from . import projects
+from . import assistant_job_session, projects
 from . import settings_store, watch
 from .assistant_workflows import WATCHED
 from .command import ValidationError
@@ -331,14 +332,16 @@ def notes_tools(project_id: str | None) -> list:
 
 def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id: str | None = None,
                chat_id: str | None = None, review: dict[str, Any] | None = None, depth: int = 0,
-               report=None, started: list | None = None) -> list:
+               report=None, started: list | None = None, steps=None) -> list:
     """list_jobs, watch_run, plan_workflow, launch_workflow, check/launch_custom_workflow, select_states,
     launch_job, stop_run and relaunch_run for one chat turn;
     ``project_id`` is the chat's project, ``chat_id`` the chat (what it launches or watches is linked to
     it). ``review``: the assistant reviewing a monitor finding (assistant_monitor): it acts only on that
     job, an OK it needs becomes an Apply in the chat, and it launches nothing. ``depth``: how many
     automatic next steps led to this turn (assistant_continue). ``report`` (a turn on the chat socket)
-    builds a job's PDF report and has the page download it; ``None`` names the attached run's job."""
+    builds a job's PDF report and has the page download it; ``None`` names the attached run's job. ``steps``
+    (assistant_job_session.TurnSteps): the turn's steps, which a hax job or workflow it launches takes into its
+    working block; every launch of one first checks its inputs (a mismatch refuses it, until ``checked``)."""
     from hax_assistant import safety
     from hax_assistant.agent import Tool
     from hax_assistant.interaction import Cancelled, Question
@@ -375,6 +378,59 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
             return {"then": "not set: this chat is not saved"}
         on_loop(assistant_continue.arm(kind, target_id, chat_id, then, depth, pid))
         return {"then": "set: this chat goes on with your note once the run has succeeded"}
+
+    inputs: dict[str, dict] = {}
+
+    def prelaunch(program: str, args: dict) -> dict | None:
+        """The pre-launch check of a hax job's inputs, once per turn and arguments (None: a custom program's)."""
+        if custom_programs.is_custom(program):
+            return None
+        key = json.dumps([program, args], sort_keys=True, default=str)
+        if key not in inputs:
+            from hax_assistant.custom.access import _hidden_in_home
+            flags = ("md", "vol", "mask", "latents_file", "reload", "nn_path", "z_space")
+            hidden = [v for f in flags for v in (args.get(f) if isinstance(args.get(f), list) else [args.get(f)])
+                      if isinstance(v, str) and v.strip() and (not os.path.isabs(v) or _hidden_in_home(v))]
+            found = assistant_bridge.check_inputs({k: v for k, v in args.items() if k not in flags or not (
+                set(v if isinstance(v, list) else [v]) & set(hidden))})     # never looks into hidden folders of the home
+            found["not_checked"] = list(found.get("not_checked") or []) + [f"{v}: not a path looked at" for v in hidden]
+            inputs[key] = found
+        return inputs[key]
+
+    def checked_inputs(runs: list) -> tuple[list[str], list[str]]:
+        """The pre-launch check of (label, program, args) runs: the mismatches, said with their numbers, and the
+        rest of what it found (what it measured, notes, what it could not check)."""
+        bad, said = [], []
+        for label, program, args in runs:
+            found = prelaunch(str(program or ""), args or {})
+            if found:
+                bad += [f"{label}{m}" for m in found.get("mismatch") or []]
+                said += [f"{label}{x}" for x in (found.get("facts") or [])] + \
+                    [f"{label}note: {x}" for x in found.get("notes") or []] + \
+                    [f"{label}not checked: {x}" for x in found.get("not_checked") or []]
+        return bad, said
+
+    def refused_inputs(runs: list, a: dict) -> str | None:
+        bad, _ = checked_inputs(runs)
+        if not bad or (a.get("checked") or "").strip():
+            return None
+        if steps is not None:
+            steps.add("Pre-launch check refused the launch: " + "; ".join(bad), "warn")
+        return ("pre-launch check of the inputs: " + "; ".join(bad) + ". Correct the arguments; if you checked "
+                "that they are right as they are, launch again with checked: why")
+
+    def request_text() -> str:
+        from . import assistant_context
+        return assistant_scripts._request(chat_id) or assistant_context.last_user_text(chat_id)
+
+    def follow_run(kind: str, target: str, pid: str | None, name: str, runs: list, a: dict) -> dict:
+        """The launched run's working block and follower; what its pre-launch check found, for the tool result."""
+        bad, said = checked_inputs(runs)
+        why = (a.get("checked") or "").strip()
+        note = f"Launched despite the pre-launch check ({'; '.join(bad)}); checked: {why}" if bad and why else ""
+        on_loop(assistant_job_session.start(kind, target, chat_id, pid, name, request=request_text(),
+                                            precheck=said, steps=steps, note=note))
+        return {"precheck": said + ([f"launched as checked: {why}"] if note else [])} if said or note else {}
 
     def then_line(a: dict) -> str:
         return f"\nWhen it has succeeded: {a['then']}" if (a.get("then") or "").strip() else ""
@@ -417,7 +473,11 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         return (f"create and start this workflow in {where_text(out)} (its steps run as new jobs there; "
                 f"nothing that exists is changed):\n{out['plan']['describe']}") + then_line(a)
 
-    def launch_workflow(ctx, request, project=None, name=None, gpu=None, then=None):
+    def template_runs(a: dict) -> list:
+        _, out = preview(a)                    # planned once per turn; a plan that fails is refused with its reason
+        return [(f"step “{st['title']}”: ", st["program"], st["args"]) for st in out["steps"]]
+
+    def launch_workflow(ctx, request, project=None, name=None, gpu=None, then=None, checked=None):
         if cancel.is_set():
             return STOPPED
         if review:
@@ -429,10 +489,13 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                                       fingerprint=out["fingerprint"], chat_id=chat_id))
         except assistant_workflows.CreateError as exc:
             return {"status": "not_created", "reason": exc.detail}
+        seen = follow_run("workflow", made["workflow_id"], made["project_id"], made["name"],
+                          template_runs({"request": request, "project": project, "name": name, "gpu": gpu}),
+                          {"checked": checked}) if made["started"] else {}
         return {"status": "started" if made["started"] else "saved_not_started", "run_error": made.get("run_error"),
                 "project": {"id": made["project_id"], "name": (projects.get(made["project_id"]) or {}).get("name")},
                 "workflow": {"id": made["workflow_id"], "name": made["name"]},
-                "steps": on_loop(assistant_workflows.step_jobs(made["workflow_id"])),
+                "steps": on_loop(assistant_workflows.step_jobs(made["workflow_id"])), **seen,
                 "note": "a step gets its job and run folder when it starts; list_jobs shows them, and stop_run or "
                         "relaunch_run take a job id, run folder, job name or the project",
                 **(follow_up("workflow", made["workflow_id"], then, made["project_id"]) if made["started"] else {})}
@@ -467,9 +530,10 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
             return None
 
     def job_refusal(a: dict) -> str | None:
-        """Why a sandboxed program may not take these inputs from the model (asked before any confirmation)."""
+        """Why a sandboxed program may not take these inputs from the model, or a hax job's inputs do not match
+        (asked before any confirmation)."""
         if not custom_programs.is_custom(a.get("program")):
-            return None
+            return refused_inputs([("", a.get("program"), a.get("args") or {})], a)
         try:
             custom_programs.check_registered(a["program"], a.get("args") or {}, projects.dir_for(job_project(a)))
         except custom_programs.CustomError as e:
@@ -487,7 +551,7 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                 f"that exists is changed): {flags}" + (f" on GPU {a['gpu']}" if a.get("gpu") not in (None, "") else "")
                 + then_line(a) + (custom_programs.click_text(check) if check else ""))
 
-    def launch_job(ctx, program, args, project=None, name=None, gpu=None, then=None):
+    def launch_job(ctx, program, args, project=None, name=None, gpu=None, then=None, checked=None):
         if cancel.is_set():
             return STOPPED
         if review:
@@ -532,7 +596,7 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                             "program": program, "args": args, "decided_by":
                                             "auto" if decision == "proceed" else "user",
                                             "autonomy": ctx.autonomy_level or assistant_bridge.autonomy_level(),
-                                            "via": "hax-gui"})
+                                            "via": "hax-gui", **({"checked": checked} if checked else {})})
         except Exception:  # noqa: BLE001 - the audit trail is best-effort
             pass
         if sandboxed:                                  # its outcome, when quick, is read in this turn
@@ -544,8 +608,9 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                      else "kept: the one message about its result carries your note"} if (then or "").strip() else {})
             return {**done, "job": {"id": job["id"], "name": _name(job), "run_dir": job.get("workdir")},
                     "project": (projects.get(pid) or {}).get("name"), **kept}   # one owner: no second follow-up
+        seen = follow_run("job", job["id"], pid, _name(job), [("", program, args)], {"checked": checked})
         return {"status": job["status"], "job": {"id": job["id"], "name": _name(job), "run_dir": job.get("workdir")},
-                "project": (projects.get(pid) or {}).get("name"),
+                "project": (projects.get(pid) or {}).get("name"), **seen,
                 "note": "list_jobs shows when it has succeeded; launch the step that reads its outputs only then",
                 **follow_up("job", job["id"], then, pid)}
 
@@ -589,7 +654,7 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
             raise ValueError(f"there is no project “{project}”")
         return p["id"]
 
-    def checked(a: dict) -> tuple[dict, list[str]]:
+    def graph_of(a: dict) -> tuple[dict, list[str]]:
         """The designed workflow, wired and checked once per turn: its wiring, the new-job guard on every
         step and the validation each step's job submission gets."""
         key = json.dumps([a.get("steps"), a.get("edges"), a.get("project"), a.get("gpu")], sort_keys=True, default=str)
@@ -610,14 +675,14 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         return built[key]
 
     def check_custom_workflow(ctx, steps, edges=None, project=None, gpu=None):
-        out, errors = checked({"steps": steps, "edges": edges, "project": project, "gpu": gpu})
+        out, errors = graph_of({"steps": steps, "edges": edges, "project": project, "gpu": gpu})
         return {"ok": not errors, "errors": errors,
                 "steps": [{"step": s["title"], "program": s["program"], "args": s["args"], "wired": s["wired"],
                            "inherited": s["inherited"]} for s in out["steps"]]}
 
     def describe_custom(a: dict) -> str:
         try:
-            out, errors = checked(a)
+            out, errors = graph_of(a)
             pid = graph_project(a.get("project"))
         except Exception as e:  # noqa: BLE001
             return f"create the workflow “{a.get('name')}” ({e})"
@@ -631,7 +696,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                 + (f"\nIt has errors, so it would not be created: {'; '.join(errors)}" if errors else "") + then_line(a))
 
     def workflow_refusal(a: dict) -> str | None:
-        """The first sandboxed step whose inputs the model may not give (asked before any confirmation)."""
+        """The first sandboxed step whose inputs the model may not give, or the hax steps' inputs that do not match
+        (asked before any confirmation)."""
         pid = graph_project(a.get("project"))
         for n in a.get("steps") or []:
             if custom_programs.is_custom(n.get("program")):
@@ -640,7 +706,14 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                                      projects.dir_for(pid) if pid else None)
                 except custom_programs.CustomError as e:
                     return f"step {n.get('id')}: {e}"
-        return None
+        return refused_inputs(graph_runs(a), a)
+
+    def graph_runs(a: dict) -> list:
+        try:
+            out, _ = graph_of(a)
+        except Exception:  # noqa: BLE001 - launch_custom_workflow says what is wrong
+            return []
+        return [(f"step “{st['title']}”: ", st["program"], st["args"]) for st in out["steps"]]
 
     def workflow_clicks(a: dict) -> list:
         """The custom steps of a designed workflow that make its launch ask the user at every level."""
@@ -652,12 +725,12 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                 out.append((n.get("id"), n, c))
         return out
 
-    def launch_custom_workflow(ctx, name, steps, edges=None, project=None, gpu=None, then=None):
+    def launch_custom_workflow(ctx, name, steps, edges=None, project=None, gpu=None, then=None, checked=None):
         if cancel.is_set():
             return STOPPED
         if review:
             return {"status": "not_executed", "reason": "a review of a finding launches no workflow"}
-        out, errors = checked({"steps": steps, "edges": edges, "project": project, "gpu": gpu})
+        out, errors = graph_of({"steps": steps, "edges": edges, "project": project, "gpu": gpu})
         if errors:
             return {"status": "not_created", "errors": errors}
         auto = assistant_bridge.decide_launch() == "proceed"
@@ -683,10 +756,13 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         for _, n, _ in clicked:
             custom_programs.remember_inputs(custom_programs.program(n["program"]), n.get("args") or {},
                                             projects.dir_for(made["project_id"]))
+        seen = follow_run("workflow", made["workflow_id"], made["project_id"], made["name"],
+                          [(f"step “{st['title']}”: ", st["program"], st["args"]) for st in out["steps"]],
+                          {"checked": checked}) if made["started"] else {}
         return {"status": "started" if made["started"] else "saved_not_started", "run_error": made.get("run_error"),
                 "project": {"id": made["project_id"], "name": (projects.get(made["project_id"]) or {}).get("name")},
                 "workflow": {"id": made["workflow_id"], "name": made["name"]},
-                "steps": on_loop(assistant_workflows.step_jobs(made["workflow_id"])),
+                "steps": on_loop(assistant_workflows.step_jobs(made["workflow_id"])), **seen,
                 **(follow_up("workflow", made["workflow_id"], then, made["project_id"]) if made["started"] else {})}
 
     def chosen(a: dict, verb: str) -> tuple[list[dict], str | None]:
@@ -753,7 +829,13 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         found, why = chosen({"job": job, "run_dir": run_dir}, "watch")
         if why:
             return {"status": "not_watched", "reason": why}
-        return {"status": "unwatched" if stop else "watching", "message": on_loop(_watch_line(found[0], chat_id, stop))}
+        said = on_loop(_watch_line(found[0], chat_id, stop))
+        if stop:
+            on_loop(assistant_job_session.unfollow("job", found[0]["id"], "No longer followed from this chat"))
+        else:
+            on_loop(assistant_job_session.start("job", found[0]["id"], chat_id, found[0].get("project_id"),
+                                                _name(found[0]), launched=False, steps=steps))
+        return {"status": "unwatched" if stop else "watching", "message": said}
 
     def stop_run(ctx, job=None, run_dir=None):
         if cancel.is_set():
@@ -822,6 +904,7 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                                             "add it to; omit for the chat's project, or a new one"},
                "name": {"type": "string", "description": "workflow name"},
                "gpu": {"type": "string", "description": "GPU index"}}
+    checked_arg = {"type": "string", "description": "why refused inputs are right"}
     then_arg = {"type": "string", "description": "your note for what to do once this run has succeeded (e.g. "
                                               "select the states on the predict job and decode them): this chat "
                                               "goes on with it then, by itself under autonomy auto"}
@@ -850,8 +933,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                         "Takes a minute or two. job: the training, predict or decode job; omit for the attached run.",
         {"job": {"type": "string", "description": "the job: job id, job name or run folder"}}, []),
         write_report)] if report else []
-    # custom scripts (only when the user switched them on; never while reviewing a finding)
-    script_tools = [] if review else assistant_scripts.tools(loop, cancel, project_id, chat_id, started=started)
+    # custom scripts (only when the user switched them on); a review gets the read-only looks alone
+    script_tools = assistant_scripts.tools(loop, cancel, project_id, chat_id, started=started, looks_only=bool(review))
     return report_tool + script_tools + ([] if review else notes_tools(project_id)) + [
         Tool(spec("list_jobs", "The jobs of a GUI project (default: the chat's project; all projects when it has "
                                "none), newest first: id, name, program, status, run folder, workflow step, and "
@@ -872,8 +955,9 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                      "projects (or a new one) and start it in the GUI's workflow engine; its steps "
                                      "run as new jobs of that project. Returns the project, the workflow and each "
                                      "step's job.",
-                  {**wf_args, "then": then_arg}, ["request"]),
-             launch_workflow, side_effect="launch", describe=describe_launch, owned=lambda a: True),
+                  {**wf_args, "then": then_arg, "checked": checked_arg}, ["request"]),
+             launch_workflow, side_effect="launch", describe=describe_launch, owned=lambda a: True,
+             refuse=lambda a: refused_inputs(template_runs(a), a)),
         Tool(spec("check_custom_workflow", "Check a workflow you design without creating anything: the errors, "
                                            "and each step's arguments and wiring. Its steps, edges and project are "
                                            "as for launch_custom_workflow.",
@@ -888,8 +972,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                             "hetsiren train -> hetsiren predict on reload; train -> modart on "
                                             "motion_correction). The GUI sets every output folder. State selection "
                                             "is not a step: after the predict job, use select_states and launch_job.",
-                  {"name": {"type": "string", "description": "workflow name"}, **graph_args, "then": then_arg},
-                  ["name", "steps"]),
+                  {"name": {"type": "string", "description": "workflow name"}, **graph_args, "then": then_arg,
+                   "checked": checked_arg}, ["name", "steps"]),
              launch_custom_workflow, side_effect="launch", describe=describe_custom, refuse=workflow_refusal,
              # a custom step reading unapproved data asks; one that may use a GPU asks which, in the tool itself
              owned=lambda a: not (clicks := workflow_clicks(a)) or any(c["gpu"] for _, _, c in clicks)),
@@ -904,8 +988,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
              select_states),
         Tool(spec("launch_job", "Launch one hax program as a new job of one of the user's GUI projects, in its own "
                                 "new run folder: the GUI sets --output_path and the SSD scratch folder, so never pass "
-                                "them, nor --config. The arguments are validated as a job submitted in the GUI; "
-                                "check the program's flags with program_reference first. For a chain of steps, "
+                                "them, nor --config. The arguments are validated as a job submitted in the GUI. "
+                                "For a chain of steps, "
                                 "launch the next one once the previous job has succeeded (list_jobs).",
                   {"program": {"type": "string", "description": "the hax program, e.g. decode_states_from_latents"},
                    "args": {"type": "object", "description": "flag name (no dashes) -> value; a list for a "
@@ -913,7 +997,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                    "project": {"type": "string", "description": "the GUI project (name or id); omit for the "
                                                                 "chat's project, or the project its paths are in"},
                    "name": {"type": "string", "description": "job name"},
-                   "gpu": {"type": "string", "description": "GPU index"}, "then": then_arg}, ["program", "args"]),
+                   "gpu": {"type": "string", "description": "GPU index"}, "then": then_arg, "checked": checked_arg},
+                  ["program", "args"]),
              launch_job, side_effect="launch", describe=describe_job, refuse=job_refusal,
              # a custom program reading unapproved data asks; one that may use a GPU asks which, in the tool itself
              owned=lambda a: not (c := job_click(a)) or c["gpu"]),

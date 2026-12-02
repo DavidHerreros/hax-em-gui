@@ -148,6 +148,16 @@ def _short_task_jobs(monkeypatch):
     monkeypatch.setattr(assistant_script_loop, "REVIEW", False)     # on in test_script_review.py
 
 
+@pytest.fixture(autouse=True)
+def _runs_unfollowed():
+    """No launched run's follower outlives its test (it would start a check-in or review in the next one)."""
+    yield
+    from hax_gui import assistant_job_session
+    for task in list(assistant_job_session._tasks):
+        task.cancel()
+    assistant_job_session._followers.clear()
+
+
 @pytest.fixture()
 def md_file():
     """A (fake) metadata file: jobs launch from its folder, so it must exist."""

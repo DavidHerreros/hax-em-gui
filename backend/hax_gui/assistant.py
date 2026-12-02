@@ -230,6 +230,16 @@ def data_facts(path: str) -> dict:
         return {}
 
 
+def check_inputs(args: dict) -> dict:
+    """The pre-launch check of a hax job's inputs (hax_assistant.prelaunch): mismatches with their numbers, notes,
+    what was measured and what was not checked. Never raises; unavailable means "not checked"."""
+    try:
+        from hax_assistant import prelaunch
+        return prelaunch.check_inputs(args or {})
+    except Exception as exc:  # noqa: BLE001 - a check that cannot run never refuses
+        return {"mismatch": [], "notes": [], "facts": [], "not_checked": [f"the inputs ({exc})"]}
+
+
 # -- run monitoring (deterministic rules + remedies, no LLM) -----------------
 def _schema():
     """The assistant's schema index if cheaply available (None otherwise)."""
@@ -540,7 +550,7 @@ def stream_events(messages: list[dict], grounded: bool = True,
     compaction in the turn. Otherwise ``messages`` is the conversation (``server_prompt`` added at its end).
     """
     session = _get()
-    notes = scratch_note() + ("\n" + custom_programs.scripts_note() if session.tier == "free" else "")
+    notes = scratch_note() + ("\n" + JOBS_NOTE + "\n" + custom_programs.scripts_note() if session.tier == "free" else "")
     turn = None
     if chat_id and session.tier == "free" and chat_store.manager.get(chat_id) is not None:
         from . import assistant_context
@@ -585,6 +595,11 @@ def project_notes(project_id: Optional[str]) -> str:
         return notes.read(folder) if folder is not None else ""
     except (notes.NotesError, OSError, projects.ProjectsRootUnset):
         return ""
+
+
+JOBS_NOTE = ("Hax jobs and workflows: look at the inputs first (inspect_data); a launch refused for inputs that do not "
+             "match takes checked: why they are right. The server follows a run you launch and asks you to review it "
+             "with evidence when it ends, before you say it worked.")
 
 
 def scratch_note() -> str:

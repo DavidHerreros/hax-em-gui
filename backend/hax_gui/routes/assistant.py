@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .. import assistant as assistant_bridge
 from .. import assistant_actions, assistant_continue, assistant_monitor, assistant_scripts, assistant_tools
-from .. import assistant_attachments
+from .. import assistant_attachments, assistant_job_session
 from .. import assistant_script_loop as script_loop
 from .. import assistant_workflows
 from .. import gpus as gpus_mod
@@ -618,12 +618,13 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
                                 "delivery": f"downloaded by the user's browser as {_report_name(target)}; "
                                             "it is not in the run folder, so give no path for it"}
 
+                    task = assistant_scripts.alive_task(chat_id)   # a turn on a working task: more rounds, its steps
+                    steps = None if task else assistant_job_session.TurnSteps(loop)   # else a run it launches takes them
                     tools = assistant_tools.chat_tools(loop, interaction, cancel, project_id, chat_id, report=report,
-                                                       started=started)
+                                                       started=started, steps=steps)
                     known = assistant_bridge.project_notes(project_id)     # the project's notes, as background
                     files = assistant_attachments.resolve(chat_store.manager.get(chat_id) if chat_id else None,
                                                           messages)           # stored names -> the chat's files
-                    task = assistant_scripts.alive_task(chat_id)   # a turn on a working task: more rounds, its steps
                     gen = assistant_bridge.stream_events(messages, grounded=grounded, run=run,
                                                          **({"runs": runs} if len(runs) > 1 else {}),
                                                          **({"project_notes": known} if known else {}),
@@ -644,6 +645,10 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
                                                         if etype == "tool" else
                                                         (script_loop.work, task, f"The assistant: {ev.get('text')}",
                                                          "model")))
+                        elif etype == "tool":                               # or in a launched run's block
+                            steps.tool(ev.get("name"), ev.get("args") or {})
+                        elif etype == "note":
+                            steps.note(ev.get("text") or "")
                         if etype == "tool":
                             continue
                         if etype in ("status", "note"):

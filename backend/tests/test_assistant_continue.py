@@ -25,7 +25,9 @@ pytestmark = pytest.mark.skipif(not assistant_bridge.available(), reason="hax_as
 
 @pytest.fixture(autouse=True)
 def quick(monkeypatch):
+    from hax_gui import assistant_job_session
     monkeypatch.setattr(assistant_continue, "POLL_S", 0.05)
+    monkeypatch.setattr(assistant_job_session, "POLL_S", 0.05)
 
 
 @pytest.fixture
@@ -83,7 +85,7 @@ def test_job_then_goes_on_by_itself_at_auto(client, run, project, md_file, ready
     cid = _chat()
     be, s = model(("launch_job", {"program": "filter_latents", "args": {"latents": str(md_file)},
                                   "project": project["name"], "then": "tell the user the filtering is done"}),
-                  "Launched.", "The filtering is done.")
+                  "Launched.", "It ran.", "The filtering is done.")       # the run's review speaks first
     _turn(run, s, "filter the latents, then tell me", cid)
     launched = be.tool_result()
     assert launched["then"].startswith("set"), launched
@@ -91,7 +93,9 @@ def test_job_then_goes_on_by_itself_at_auto(client, run, project, md_file, ready
     _settle(run)
     went_on = be.calls[-1][-1].content
     assert "has succeeded" in went_on and "tell the user the filtering is done" in went_on
-    assert [m["content"] for m in _posted(cid)] == ["The filtering is done."]
+    review, went = [m["content"] for m in _posted(cid)]
+    assert review.startswith("**Job “filter_latents” — succeeded**") and "**Not verified**" in review
+    assert went == "The filtering is done."
     assert assistant_continue._load() == {}
 
 
@@ -102,7 +106,7 @@ def test_workflow_then_goes_on_by_itself_at_auto(client, run, project, data, stu
     steps, edges = _design(data)
     be, s = model(("launch_custom_workflow", {"name": "chain", "steps": steps[:2], "edges": edges[:1],
                                               "project": project["name"], "then": "select the states and decode"}),
-                  "Started.", ("list_jobs", {}), "Both steps succeeded; selecting the states next.")
+                  "Started.", "Reviewed.", ("list_jobs", {}), "Both steps succeeded; selecting the states next.")
     _turn(run, s, "train and predict, then decode", cid)
     assert be.tool_result()["then"].startswith("set")
     _settle(run, timeout=90.0)

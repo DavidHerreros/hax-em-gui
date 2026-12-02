@@ -131,7 +131,7 @@ def test_an_invented_path_gets_a_way_to_a_real_one_and_logs_are_read_by_job(clie
                                       "inputs": {"md": str(inside)}}), "Approve it.")
     tid = _start(run, s, be, cid, proj, d, inside)
     _until(run, lambda: (assistant_scripts.get(tid)["attempts"] or [{}])[0].get("outcome") == "failed")
-    got = _tool(run, proj["id"], cid, "read_custom_job", job=assistant_scripts.get(tid)["job_id"], log_lines=40)
+    got = _tool(run, proj["id"], cid, "read_job", job=assistant_scripts.get(tid)["job_id"], log_lines=40)
     assert got["record"]["attempts"][0]["n"] == 1 and got["run_folder"].endswith(got["job"])
     assert "reading" in got["log_tail"] and len(got["log_tail"].splitlines()) <= 40
     run(assistant_scripts.decide(tid, "stop"))

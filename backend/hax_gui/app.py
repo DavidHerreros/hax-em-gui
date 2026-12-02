@@ -25,7 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from . import assistant as assistant_bridge
-from . import assistant_continue, assistant_monitor, assistant_scripts
+from . import assistant_continue, assistant_job_session, assistant_monitor, assistant_scripts
 from . import chats as chat_store
 from . import children
 from . import ollama as ollama_manager_mod
@@ -152,6 +152,7 @@ async def _on_startup(app: FastAPI) -> None:
     app.state.monitor_restore = asyncio.create_task(assistant_monitor.restore())
     app.state.continue_restore = asyncio.create_task(assistant_continue.restore())   # chats waiting on a run
     app.state.scripts_restore = asyncio.create_task(assistant_scripts.restore())     # script tasks' running jobs
+    app.state.sessions_restore = asyncio.create_task(assistant_job_session.restore())   # launched runs, followed
     # TensorBoard/viewer children a crashed server left behind keep holding their
     # ports (and, for landscape viewers, GPU memory) — kill them now, off the loop.
     app.state.child_reap = asyncio.create_task(asyncio.to_thread(children.reap_orphans))

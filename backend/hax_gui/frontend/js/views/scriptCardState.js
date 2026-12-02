@@ -163,13 +163,14 @@ export function clearedLine(r) {
     + (r.left && r.left.length ? ` Left: ${r.left.join("; ")}.` : "");
 }
 
-// A script task's working block (posted by the server, changed in place): its line, live while the job works, the
-// steps (the oldest ones counted), and Stop while there is something to stop.
+// A script task's (or a launched run's) working block (posted by the server, changed in place): its line, live while
+// the job works, the steps (the oldest ones counted), and Stop while there is something to stop.
 export const isWorkBlock = (m) => Boolean(m && m.posted === "work" && m.work);
 export function workState(m) {
   const w = (m && m.work) || {};
   const n = w.earlier || 0;
-  return { taskId: w.task_id || null, line: w.line || (m && m.content) || "", live: w.state === "running",
+  return { taskId: w.task_id || null, key: w.task_id || w.session_id || null, line: w.line || (m && m.content) || "",
+           live: w.state === "running",
            ended: w.state === "ended", earlier: n ? `… ${n} earlier step${n === 1 ? "" : "s"}` : null,
            steps: (w.steps || []).map((s) => ({ text: s.at ? `${s.at}  ${s.text}` : s.text,
                                                  warn: ["fail", "warn", "pause", "end"].includes(s.kind),

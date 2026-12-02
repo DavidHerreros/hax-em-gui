@@ -105,10 +105,14 @@ async def _wait(key: str) -> None:
         _post(rec["chat_id"], f"**Next step not started** — {what} ended as {status}, so the assistant did not go "
                               f"on with: {rec['note']}")
         return
+    from . import assistant_job_session
+    while assistant_job_session.review_state(rec["kind"], rec["id"]) == "pending":   # its review speaks first
+        await asyncio.sleep(POLL_S)
+    problems = assistant_job_session.review_state(rec["kind"], rec["id"]) == "problems"
     prompt = (f"[automatic: a run you launched has finished] {what} has succeeded. Your note for this moment: "
               f"{rec['note']}\nGo on with it now, with your tools (list_jobs shows the jobs and their run folders), "
               "and say briefly what you did.")
-    auto = assistant_bridge.autonomy_level() == "auto" and rec["depth"] < MAX_CHAIN
+    auto = assistant_bridge.autonomy_level() == "auto" and rec["depth"] < MAX_CHAIN and not problems
     try:
         auto = auto and assistant_bridge.tier() == "free"
     except Exception:  # noqa: BLE001 - no model: the user continues
@@ -116,7 +120,8 @@ async def _wait(key: str) -> None:
     if auto:
         assistant_monitor.when_free(rec["chat_id"], lambda: _spawn(_turn(rec, prompt)))
         return
-    why = (f" It went on by itself {MAX_CHAIN} times in a row, so this step waits for you."
+    why = (" Its review found a point not met (above), so this step waits for you." if problems else
+           f" It went on by itself {MAX_CHAIN} times in a row, so this step waits for you."
            if rec["depth"] >= MAX_CHAIN and assistant_bridge.autonomy_level() == "auto" else "")
     _post(rec["chat_id"], f"**Next step** — {what} has succeeded. The assistant's plan for now: {rec['note']}{why}",
           next={"prompt": prompt, "shown": f"Continue: {rec['note']}", "used": False})
@@ -138,23 +143,39 @@ class _Nobody:
 
 
 async def _turn(rec: dict[str, Any], prompt: str, reply: dict | None = None, on_tool=None, on_note=None,
-                cancel: threading.Event | None = None, on_step=None, images: list | None = None) -> bool:
+                cancel: threading.Event | None = None, on_step=None, images: list | None = None,
+                review: dict | None = None, extra: list | None = None) -> bool:
     """One server-started turn in the chat; False when the model could not be run (it is said in the chat). With
     ``reply`` nothing is posted: the reply (``text``, ``notes``, or ``error``) goes there; ``on_tool(name, args)``
-    hears each tool call, ``on_note(text)`` what the model says between them; ``rec["max_steps"]``: its rounds."""
-    from . import assistant_scripts, assistant_tools
+    hears each tool call, ``on_note(text)`` what the model says between them; ``rec["max_steps"]``: its rounds.
+    ``review``: a turn about one run with the monitor review's gates (assistant_tools.chat_tools), plus ``extra``
+    tools; otherwise a run it launches takes the turn's steps into its working block."""
+    from . import assistant_job_session, assistant_scripts, assistant_tools
     chat_id = rec["chat_id"]
     assistant_monitor.turn_started(chat_id)          # reviews and other continuations wait for it
     try:
-        cancel, inter, started = cancel or threading.Event(), _Nobody(), []
+        cancel, started = cancel or threading.Event(), []
+        inter = _Nobody() if review is None else assistant_monitor.ReviewInteraction(cancel)
         aloop = asyncio.get_running_loop()
-        tools = assistant_tools.chat_tools(aloop, inter, cancel, rec.get("project_id"),
-                                           chat_id=chat_id, depth=rec["depth"] + 1, started=started)
+        steps = assistant_job_session.TurnSteps(aloop) if review is None else None
+        tools = assistant_tools.chat_tools(aloop, inter, cancel, rec.get("project_id"), chat_id=chat_id,
+                                           depth=rec["depth"] + 1, started=started, review=review,
+                                           steps=steps) + list(extra or [])
         history = [{"role": m["role"], "content": m["content"]}
                    for m in ((chat_store.manager.get(chat_id) or {}).get("messages") or [])[-20:]
                    if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
-        told = (lambda name, args: aloop.call_soon_threadsafe(on_tool, name, args)) if on_tool else None
-        noted = (lambda text: aloop.call_soon_threadsafe(on_note, text)) if on_note else None
+
+        def told(name, args):
+            if steps is not None:
+                steps.tool(name, args)
+            if on_tool is not None:
+                aloop.call_soon_threadsafe(on_tool, name, args)
+
+        def noted(text):
+            if steps is not None:
+                steps.note(text)
+            if on_note is not None:
+                aloop.call_soon_threadsafe(on_note, text)
         stepped = (lambda text: aloop.call_soon_threadsafe(on_step, text)) if on_step else None
         try:
             text, _ = await asyncio.to_thread(assistant_monitor._run_review, history, inter, tools, cancel,

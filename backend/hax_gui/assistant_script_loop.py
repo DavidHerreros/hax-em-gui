@@ -254,6 +254,29 @@ def tool_step(task_id: str, name: str, args: dict[str, Any]) -> None:
         looked(task_id, {"kind": name, "what": shorten(" ".join(str(v) for v in (args or {}).values()), 200)})
 
 
+def add_step(w: dict[str, Any], text: str, kind: str = "step", detail: dict | None = None) -> None:
+    """One step into a working block's record ``w``; beyond WORK_STEPS the oldest are counted, not kept."""
+    w["steps"].append({"at": time.strftime("%H:%M:%S"), "kind": kind, "text": shorten(text, STEP_CHARS),
+                       **({"detail": detail} if detail else {})})
+    extra = len(w["steps"]) - WORK_STEPS
+    if extra > 0:
+        del w["steps"][:extra]
+        w["earlier"] = int(w.get("earlier") or 0) + extra
+
+
+def show_block(cid: str, mid: str | None, msg: dict[str, Any]) -> str | None:
+    """A working block (``msg``: content and work) changed in place, or first posted at the end of the chat; its
+    message id, None when the chat is gone."""
+    if mid:
+        return mid if chat_store.manager.patch_posted(cid, mid, **msg) is not None else None
+    mid = uuid.uuid4().hex[:12]
+    msgs = (chat_store.manager.get(cid) or {}).get("messages") or []
+    if chat_store.manager.post(cid, {"role": "assistant", "posted": "work", "id": mid,
+                                     "after": _scripts()._end_after(msgs), **msg}) is None:
+        return None
+    return mid
+
+
 def work(task_id: str, text: str | None = None, kind: str = "step", detail: dict | None = None,
          after_end: bool = False) -> None:
     """Add a step to the task's working block (``text``: what really happened, written here) and show the block:
@@ -265,12 +288,7 @@ def work(task_id: str, text: str | None = None, kind: str = "step", detail: dict
             w = t.setdefault("work", {"started": time.time(), "steps": [], "earlier": 0})
             # an ended block takes no new step, but the words closing a success
             if text and (not w.get("ended") or after_end or t.get("status") == "succeeded"):
-                w["steps"].append({"at": time.strftime("%H:%M:%S"), "kind": kind, "text": shorten(text, STEP_CHARS),
-                                   **({"detail": detail} if detail else {})})
-                extra = len(w["steps"]) - WORK_STEPS
-                if extra > 0:
-                    del w["steps"][:extra]
-                    w["earlier"] = int(w.get("earlier") or 0) + extra
+                add_step(w, text, kind, detail)
         task = S.update(task_id, add)
         if task is None or not task.get("chat_id"):
             return
@@ -283,15 +301,10 @@ def work(task_id: str, text: str | None = None, kind: str = "step", detail: dict
             "attempt_running": not ended and bool(task.get("attempts"))
             and task["attempts"][-1]["outcome"] == "running",
             "snippet_running": task_id in _snippet_live}}
-        if w.get("mid"):
-            if chat_store.manager.patch_posted(cid, w["mid"], **msg) is None:
-                return                                  # the chat is gone
-        else:
-            mid = uuid.uuid4().hex[:12]
-            msgs = (chat_store.manager.get(cid) or {}).get("messages") or []
-            if chat_store.manager.post(cid, {"role": "assistant", "posted": "work", "id": mid,
-                                             "after": S._end_after(msgs), **msg}) is None:
-                return
+        mid = show_block(cid, w.get("mid"), msg)
+        if mid is None:
+            return                                      # the chat is gone
+        if not w.get("mid"):
             S.update(task_id, lambda t: t["work"].__setitem__("mid", mid))
             msgs = (chat_store.manager.get(cid) or {}).get("messages") or []
             if task.get("mid") and not S._at_end(msgs, task["mid"], mid):
@@ -572,14 +585,14 @@ async def outcome(task_id: str, n: int, cancel=None) -> dict[str, Any]:
 
 REVIEW_NOTE = ("It met every expectation the user approved, but it is not final yet: judge it against what the user "
                "asked for, with evidence. For each acceptance point, look at the result in this review (a snippet "
-               "that reads the output folder, inspect_data, read_hax_source, read_custom_job, view_map) and record "
+               "that reads the output folder, inspect_data, read_hax_source, read_job, view_map) and record "
                "check_result(task_id \"{task_id}\", point, verdict met|not_met|cannot_tell, evidence citing what you "
                "looked at, e.g. \"snippet 4: 20 files, each a mask within [0, 1]\"). accept_result is refused until "
                "every point has a verdict and none is not_met; after two tries without evidence record cannot_tell "
                "with the reason. When a point is not met, submit a fixed version with propose_script and task_id "
                "\"{task_id}\" (change_note: what was wrong), or correct a wrong expectation the same way. Any cause "
                "you give the user must come from a check, or be called a hypothesis.")
-LOOK_TOOLS = ("inspect_data", "read_hax_source", "read_custom_job", "view_map", "find_files")
+LOOK_TOOLS = ("inspect_data", "read_hax_source", "read_job", "view_map", "find_files", "analyze_run")
 VERDICTS, EVIDENCE_TRIES, MAX_POINTS = ("met", "not_met", "cannot_tell"), 2, 12
 NO_VISION = "figure not looked at by a vision model"
 RELAPSE = ("attempt {n} now meets what attempt {k} failed ({why}): check that the fix changed the data and not only "
@@ -713,17 +726,13 @@ def _cited(evidence: str, seen: list) -> list[str]:
     return out
 
 
-def check_result(task_id: str, point: Any, verdict: str, evidence: str) -> dict[str, Any]:
-    """The review's verdict on one acceptance point, with its evidence: met and not_met must cite something looked
-    at in this review; a mismatch with a number hax reports must be read in the hax source or the run's files first;
-    cannot_tell says why."""
-    S = _scripts()
-    task = S.get(task_id)
-    rc, n = task.get("review_check") or {}, task.get("candidate")
-    if not rc or rc.get("attempt") != n or task.get("accepted"):
-        raise S.ScriptError("no result of this task is under review now")
+def judge(rc: dict[str, Any], point: Any, verdict: str, evidence: str, how: str) -> tuple[dict | None, str | None]:
+    """One verdict on a point of a review record ``rc`` (a script attempt's or a run's): the point by its number or
+    words (a new one when the points may be derived); met and not_met cite a look of this review (``how`` says how
+    to look); a mismatch with a number hax reports is read in the hax source or the run's files first; cannot_tell
+    says why. Returns the point (None: no such point) and why the verdict is refused (None: recorded in ``rc``)."""
     if verdict not in VERDICTS:
-        raise S.ScriptError("verdict is met, not_met or cannot_tell")
+        return None, "verdict is met, not_met or cannot_tell"
     pts, key = rc["points"], " ".join(str(point or "").split())
     i = int(key) - 1 if key.isdigit() and 0 < int(key) <= len(pts) else next(
         (k for k, p in enumerate(pts) if p["point"].casefold() == key.casefold()), None)
@@ -731,8 +740,8 @@ def check_result(task_id: str, point: Any, verdict: str, evidence: str) -> dict[
         pts.append({"point": key[:300], "source": "derived", "verdict": None, "evidence": "", "tries": 0})
         i = len(pts) - 1
     if i is None:
-        raise S.ScriptError("not an acceptance point of this result; they are: "
-                            + "; ".join(f"{k + 1}. {p['point']}" for k, p in enumerate(pts)))
+        return None, ("not a point of this review; they are: "
+                      + "; ".join(f"{k + 1}. {p['point']}" for k, p in enumerate(pts)))
     p, ev = pts[i], " ".join(str(evidence or "").split())[:400]
     cited = _cited(ev, rc.get("looked") or [])
     why = None
@@ -742,17 +751,31 @@ def check_result(task_id: str, point: Any, verdict: str, evidence: str) -> dict[
         p["tries"] += 1
         seen = ", ".join(sorted({f"snippet {x['n']}" if x["kind"] == "snippet" else x["kind"]
                                  for x in rc.get("looked") or []})) or "nothing yet"
-        why = ("the evidence must cite what you looked at in this review: run a snippet on the output and cite "
-               "\"snippet N\", or call inspect_data, read_hax_source, read_custom_job or view_map and name it "
-               f"(looked at so far: {seen})" + (". You tried twice: if you cannot get evidence, record cannot_tell "
-                                                 "with the reason" if p["tries"] >= EVIDENCE_TRIES else ""))
+        why = (f"the evidence must cite what you looked at in this review: {how} (looked at so far: {seen})"
+               + (". You tried twice: if you cannot get evidence, record cannot_tell with the reason"
+                  if p["tries"] >= EVIDENCE_TRIES else ""))
     elif p["source"] == "reproduces" and verdict == "not_met" and not any(
-            x["kind"] in ("read_hax_source", "read_custom_job", "inspect_data") for x in rc.get("looked") or []):
+            x["kind"] in ("read_hax_source", "read_job", "inspect_data") for x in rc.get("looked") or []):
         why = ("a mismatch with the number hax reports must be resolved by reading the hax source (read_hax_source) "
-               "or the run's files (inspect_data, read_custom_job) before it is explained: read them, then record "
+               "or the run's files (inspect_data, read_job) before it is explained: read them, then record "
                "the verdict citing them")
     if why is None:
         p.update(verdict=verdict, evidence=ev, cited=cited)
+    return p, why
+
+
+def check_result(task_id: str, point: Any, verdict: str, evidence: str) -> dict[str, Any]:
+    """The review's verdict on one acceptance point of the task's candidate (judge)."""
+    S = _scripts()
+    task = S.get(task_id)
+    rc, n = task.get("review_check") or {}, task.get("candidate")
+    if not rc or rc.get("attempt") != n or task.get("accepted"):
+        raise S.ScriptError("no result of this task is under review now")
+    p, why = judge(rc, point, verdict, evidence, "run a snippet on the output and cite \"snippet N\", or call "
+                                                  "inspect_data, read_hax_source, read_job or view_map and name it")
+    if p is None:
+        raise S.ScriptError(why.replace("a point of this review", "an acceptance point of this result"))
+    pts, ev, cited = rc["points"], p["evidence"] if why is None else "", p.get("cited")
 
     def keep(t: dict[str, Any]) -> None:
         t["review_check"]["points"] = pts
@@ -769,9 +792,12 @@ def check_result(task_id: str, point: Any, verdict: str, evidence: str) -> dict[
 
 
 def checked_text(task: dict[str, Any]) -> str:
-    """What the review checked, as the user reads it before the model's own words: each point with its verdict and
+    return review_text(task.get("review_check") or {})
+
+
+def review_text(rc: dict[str, Any]) -> str:
+    """What a review checked, as the user reads it before the model's own words: each point with its verdict and
     evidence, then what was not verified."""
-    rc = task.get("review_check") or {}
     pts = rc.get("points") or []
     done = [f"- {p['point']} — {p['verdict'].replace('_', ' ')}: {p['evidence']}" for p in pts
             if p.get("verdict") in ("met", "not_met")]

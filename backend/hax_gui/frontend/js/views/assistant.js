@@ -1036,7 +1036,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
                   control(w.canStop, "stop", "Stop", "Stop the task's job")];
     const step = (text, warn) => h("div", { class: "chat-step" + (warn ? " warn" : "") },
       h("span", { class: "chat-step-dot" }), h("span", null, text));
-    const key = w.taskId || m.id;           // the block keeps its state when it moves under its card
+    const key = w.key || m.id;              // the block keeps its state when it moves under its card
     const detailed = (s) => h("details", { class: "chat-step-detail", open: openSteps.has(`${key}|${s.text}`) || null,
       ontoggle: (e) => { if (e.currentTarget.open) openSteps.add(`${key}|${s.text}`); else openSteps.delete(`${key}|${s.text}`); } },
       h("summary", { class: "chat-step" + (s.warn ? " warn" : "") }, h("span", { class: "chat-step-dot" }),

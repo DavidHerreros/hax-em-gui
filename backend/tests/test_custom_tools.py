@@ -254,7 +254,7 @@ def test_saving_and_hiding_tools_is_the_users_click_only(run, proj, scripts_on):
         names = {t.spec.name for t in assistant_scripts.tools(loop, cancel, proj["id"], None)}
     finally:
         loop.close()
-    assert not any("tool" in n and n != "list_custom_programs" for n in names - {"read_custom_job"})
+    assert not any("tool" in n and n != "list_custom_programs" for n in names - {"read_job"})
     from hax_gui import assistant_tools
     from hax_assistant.interaction import ScriptedInteraction
 

@@ -352,7 +352,7 @@ def invented(paths: list) -> None:
     if bad:
         raise ScriptError(f"{bad!r} is not a path you were given: the part {INVENTED} stands for a folder or file name "
                           "you made up. Use a path from a tool result: inspect_data on a folder you know lists its "
-                          "files, list_jobs gives each job's run folder, read_custom_job gives a custom job's log")
+                          "files, list_jobs gives each job's run folder, read_job gives a job's log")
 
 
 async def _restart(task_id: str) -> None:
@@ -1156,10 +1156,11 @@ ORIGINS = {"builtin": "built-in operation", "tool": "saved tool", "project": "pr
 
 
 def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_id: str | None,
-          model: str | None = None, started: list | None = None) -> list:
-    """propose_script, propose_command, accept_result, give_up_script, list_custom_programs, read_custom_job and
-    script_tasks; only the last three when scripts are off (built-in operations still run). None of them runs code
-    without the user's click: after it, a next version inside the approved envelope runs in the task's one job."""
+          model: str | None = None, started: list | None = None, looks_only: bool = False) -> list:
+    """propose_script, propose_command, accept_result, give_up_script and the other script tools; when scripts are
+    off only list_custom_programs, script_tasks and the read-only looks (read_job, inspect_data, read_hax_source),
+    which ``looks_only`` (a server's review turn) gives alone. None of them runs code without the user's click:
+    after it, a next version inside the approved envelope runs in the task's one job."""
     enabled = settings_store.scripts()["scripts_enabled"]
     from hax_assistant.agent import Tool
     from hax_assistant.custom import CONTRACT, INPUT_TYPES, OUTPUT_TYPES
@@ -1290,19 +1291,24 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
             out["images"] = f"{len(shown)} PNG file(s) follow in the next message"
         return out
 
-    def read_custom_job(ctx, job, log_lines=None):
+    def read_job(ctx, job, log_lines=None):
         j = manager.get(job)
         if j is None and project_id:
             j = next((x for x in manager.list_for_project(project_id) if x.get("name") == job), None)
-        if j is None or not custom_programs.is_custom(j.get("program")):
-            raise ValueError("not a job of a custom program (list_jobs shows the jobs)")
+        if j is None:
+            raise ValueError("not a job of the GUI (list_jobs shows the jobs)")
+        k = max(1, min(int(log_lines or LOG_LINES), 1000))
+        if not custom_programs.is_custom(j.get("program")):
+            return {"job": j["id"], "program": j["program"], "status": j["status"], "run_folder": j.get("workdir"),
+                    "log_tail": "\n".join(manager.tail(j["id"], k))[-LOG_BYTES:],
+                    **({"note": NOT_YET} if j["status"] in ACTIVE else
+                       {"note": "It did NOT work: never say it works."} if j["status"] != "succeeded" else {})}
         pkg = custom_programs._pkg()
         rec = pkg.read_results(j["workdir"]) or {}
         if rec.get("state") == "review":             # a task's candidate: its attempt's outputs and summary
             a = next((x for x in rec.get("attempts") or [] if x.get("n") == rec.get("candidate")), {})
             rec = {**rec, "outputs": a.get("outputs"), "summary": a.get("summary"),
                    "output_folder": f"{j['workdir']}/{a.get('output_dir')}"}
-        k = max(1, min(int(log_lines or LOG_LINES), 1000))
         attempts = [{x: a.get(x) for x in ("n", "version", "passed", "reasons", "summary", "review", "output_dir")}
                     for a in (rec.get("attempts") or [])[-10:]]
         return {"job": j["id"], "status": j["status"], "gpu": f"GPU {j['gpu']}" if j.get("gpu") else "none (CPU)",
@@ -1331,18 +1337,32 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
     note_arg = {"type": "string", "description": "for a next version: what you changed and why, in one sentence"}
     purpose_arg = {"type": "string", "description": "what you want to find out, in a few words (shown to the user)"}
     proj = {"type": "string", "description": "the GUI project (name or id); omit for the chat's project"}
-    listing = [
+    looks = [
+        Tool(spec("read_job", "A job of the GUI, by its id or name (never guess its paths): status, run folder, the "
+                              "end of its log (log_lines, at most 1000) and, for a custom program, its output checks "
+                              "and results record (attempts, why each failed, a refusal or crash). Read-only.",
+                  {"job": {"type": "string", "description": "job id or name"},
+                   "log_lines": {"type": "integer", "description": "how many last lines of its log (default 200)"}},
+                  ["job"]), read_job),
+        Tool(spec("inspect_data", "Facts about a data file or folder of the project: particle metadata (columns, "
+                                  "rows, image box, pixel size), a map or mask (box, voxel, statistics, hard-masked), "
+                                  "a .npy, a folder, text. Read-only.",
+                  {"path": {"type": "string", "description": "absolute path"}, "purpose": purpose_arg,
+                   "project": proj}, ["path"]), inspect_data),
+        Tool(spec("read_hax_source", "How hax computes something, from its installed source: pattern searches it (a "
+                                     "regex; glob narrows the files), path reads a file (e.g. utils/fsc.py) from line "
+                                     "start to end; no argument lists the package. Read-only.",
+                  {"pattern": {"type": "string"}, "glob": {"type": "string"}, "path": {"type": "string"},
+                   "start": {"type": "integer"}, "end": {"type": "integer"}, "purpose": purpose_arg}, []),
+             read_hax_source),
+    ]
+    if looks_only:
+        return looks
+    listing = looks + [
         Tool(spec("list_custom_programs", "The built-in metadata operations (split, filter, sample, merge particle "
                                           "sets), the saved tools and the project's approved custom programs: name, "
                                           "inputs, params, outputs. Prefer a built-in, then a saved tool, then a new "
                                           "script. Read-only.", {"project": proj}, []), list_custom_programs),
-        Tool(spec("read_custom_job", "A custom program's job, by its id or name (never guess its paths): status, "
-                                     "run folder, the output checks, its results record (attempts, why each failed, "
-                                     "a refusal or crash) and the end of its log (log_lines, at most 1000). "
-                                     "Read-only.",
-                  {"job": {"type": "string", "description": "job id or name"},
-                   "log_lines": {"type": "integer", "description": "how many last lines of its log (default 200)"}},
-                  ["job"]), read_custom_job),
         Tool(spec("script_tasks", "This chat's script tasks as the server records them: id, title, status, revision, "
                                   "the attempts in its job, the budget left, and where each card is. Use it to answer "
                                   "whether a card waits for the user; a card that waits for approval and is no longer "
@@ -1395,7 +1415,7 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
                   {"task_id": {"type": "string"}}, ["task_id"]), attempt_status),
         Tool(spec("check_result", "In a review: your verdict on one acceptance point of the result (its number or "
                                   "its words), with the evidence you looked at in this review: met and not_met cite "
-                                  "it (\"snippet 4: ...\", inspect_data, read_hax_source, read_custom_job, "
+                                  "it (\"snippet 4: ...\", inspect_data, read_hax_source, read_job, "
                                   "view_map, a figure shown); cannot_tell says why.",
                   {"task_id": {"type": "string"}, "point": {"type": "string"},
                    "verdict": {"type": "string", "enum": ["met", "not_met", "cannot_tell"]},
@@ -1408,20 +1428,6 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
                                   "usefully): it fails as stopped, and its job waits for your next version.",
                   {"task_id": {"type": "string"}, "reason": {"type": "string", "description": "why, in a sentence"}},
                   ["task_id", "reason"]), stop_attempt),
-        Tool(spec("inspect_data", "Look at a data file or folder of the user's (the data a script may read): "
-                                  "particle metadata (columns, rows, first rows, image stacks), a map or mask (box, "
-                                  "voxel size, statistics, whether it looks hard-masked), a .npy, a folder, text. "
-                                  "Read-only; use it before writing a script that reads the data.",
-                  {"path": {"type": "string", "description": "absolute path"}, "purpose": purpose_arg,
-                   "project": proj}, ["path"]), inspect_data),
-        Tool(spec("read_hax_source", "Read the installed hax package's Python source: search it with pattern (a "
-                                     "regular expression; glob narrows the files), or read path (relative to the "
-                                     "package, e.g. utils/fsc.py) from line start to end; no argument lists the "
-                                     "package. Use it to see how hax computes something a script must reproduce or "
-                                     "reuse (program_reference gives a program's arguments). Read-only.",
-                  {"pattern": {"type": "string"}, "glob": {"type": "string"}, "path": {"type": "string"},
-                   "start": {"type": "integer"}, "end": {"type": "integer"}, "purpose": purpose_arg}, []),
-             read_hax_source),
         Tool(spec("run_snippet", "Run a few lines of Python for an APPROVED script task of this chat, to try "
                                  "something before or while writing its script: it reads what the task's script may "
                                  "read (and the outputs of its attempts), writes only the task's scratch folder (kept "

@@ -312,7 +312,8 @@ def test_socket_passes_gui_tools_and_places_proposals(project, monkeypatch, read
                       "project_id": "the-chats"})
         assert ws.receive_json()["action"]["project_id"] == "the-chats"
         assert ws.receive_json() == {"done": True, "turn": 2}
-    assert seen["tools"] == ["write_report", "list_custom_programs", "read_custom_job", "script_tasks", "remember",
+    assert seen["tools"] == ["write_report", "read_job", "inspect_data", "read_hax_source", "list_custom_programs",
+                             "script_tasks", "remember",
                              "rewrite_notes",
                              "list_jobs", "watch_run", "plan_workflow", "launch_workflow", "check_custom_workflow",
                              "launch_custom_workflow", "select_states",
