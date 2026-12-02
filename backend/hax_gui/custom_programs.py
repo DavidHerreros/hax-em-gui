@@ -349,21 +349,30 @@ def scripts_note() -> str:
         return ("Custom scripts are OFF in this GUI: you cannot write or run scripts or shell commands. When hax "
                 "lacks something, say so and tell the user they can switch scripts on in Settings → Assistant → "
                 "Scripts. " + BUILTIN_NOTE.replace(", then a saved tool (tool.*), then a new script", ""))
-    mode = ("the user's click approves the task's envelope (its inputs with their paths, outputs in kind and "
-            "number, network, GPU and limits); every next version inside it runs at once in the task's one job, so "
-            "fix or rewrite the code like a developer until an attempt works, within the budget of "
-            f"{s['scripts_budget_minutes']} minutes of run time and {s['scripts_budget_turns']} revisions; a change "
-            "of the envelope waits for the user's click" if s["scripts_approval"] == "task" else
-            "every version needs the user's click; the task keeps its one job meanwhile")
-    return (BUILTIN_NOTE + " Custom scripts are ON: when no hax program does what is needed, propose a Python script "
-            "(propose_script) or one shell command (propose_command); the user approves it on a card, then it runs "
-            "in a sandbox as the task's one job in the project and becomes a program of it, wirable to other jobs. "
-            f"Approval: {mode}. When it cannot work, say so with give_up_script instead of answering without a next "
-            f"version. Network for scripts: {'allowed when a script declares it' if s['scripts_network'] else 'off'}. "
-            "A GPU only when the CPU would be impractical: declare needs.gpu with needs.gpu_reason; the user is "
-            "asked whether it gets one and which (never pass a gpu yourself for a custom program), and may say no, "
-            "so it should work on the CPU too. Never claim a GPU was granted, or that a script ran, before its job "
-            "says so.")
+    mode = (f"every version inside it runs at once in the task's one job (budget: {s['scripts_budget_minutes']} "
+            f"minutes of run time and {s['scripts_budget_turns']} revisions); a change of the envelope waits for a "
+            "click" if s["scripts_approval"] == "task" else
+            "every version waits for the user's click (snippets are off in this mode)")
+    try:
+        from hax_assistant.custom.workbench import sandbox_packages
+        packages = sandbox_packages()
+    except Exception:  # noqa: BLE001 - the list is a help, not a gate
+        packages = "numpy, scipy, mrcfile, matplotlib, jax"
+    return (BUILTIN_NOTE + " Custom scripts are ON: when no hax program does it, work like a developer and show each "
+            "step. 1) Look first: inspect_data on the inputs; read_hax_source when the script must reproduce or reuse "
+            "what hax computes. 2) Propose the task (propose_script) with each output's expect, the results the request "
+            "implies (one mask per decoded state: a folder output with files_as the states input, each a mask with "
+            "their box), and a short plan; the code can come after approval. The user's click approves the envelope: "
+            f"{mode}. 3) After approval try the uncertain parts with run_snippet, then submit the whole script. 4) "
+            "Check the result with evidence before accept_result: when hax already reported a number the script "
+            "recomputes (a global FSC, say), compare with it first and treat a mismatch as a bug in the script until "
+            "shown otherwise. Never state a cause you have not tested when a snippet can test it, and never quote a "
+            "number you did not read from a tool result this turn; if it cannot work, give_up_script with the reason. "
+            f"The sandbox's Python has {packages}. Network for scripts: "
+            f"{'allowed when a script declares it' if s['scripts_network'] else 'off'}. A GPU only when the CPU would "
+            "be impractical (needs.gpu with needs.gpu_reason); the user decides whether it gets one (never pass a gpu "
+            "yourself for a custom program), so it should work on the CPU too. "
+            "Never claim a GPU was granted, or that a script ran, before its job says so.")
 
 
 # ── data a program was approved to read ──────────────────────────────────────

@@ -137,10 +137,10 @@ class _Nobody:
             self.notes.append(text)
 
 
-async def _turn(rec: dict[str, Any], prompt: str, reply: dict | None = None, on_tool=None) -> bool:
+async def _turn(rec: dict[str, Any], prompt: str, reply: dict | None = None, on_tool=None, on_note=None) -> bool:
     """One server-started turn in the chat; False when the model could not be run (it is said in the chat). With
     ``reply`` nothing is posted: the reply (``text``, ``notes``, or ``error``) goes there; ``on_tool(name, args)``
-    hears each tool call."""
+    hears each tool call, ``on_note(text)`` what the model says between them; ``rec["max_steps"]``: its rounds."""
     from . import assistant_scripts, assistant_tools
     chat_id = rec["chat_id"]
     assistant_monitor.turn_started(chat_id)          # reviews and other continuations wait for it
@@ -153,10 +153,12 @@ async def _turn(rec: dict[str, Any], prompt: str, reply: dict | None = None, on_
                    for m in ((chat_store.manager.get(chat_id) or {}).get("messages") or [])[-20:]
                    if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
         told = (lambda name, args: aloop.call_soon_threadsafe(on_tool, name, args)) if on_tool else None
+        noted = (lambda text: aloop.call_soon_threadsafe(on_note, text)) if on_note else None
         try:
             text, _ = await asyncio.to_thread(assistant_monitor._run_review,
                                               history + [{"role": "user", "content": prompt}], inter, tools, cancel,
-                                              rec.get("project_id"), on_tool=told)
+                                              rec.get("project_id"), on_tool=told, on_note=noted,
+                                              max_steps=rec.get("max_steps"))
         except Exception as exc:  # noqa: BLE001 - the user can still go on by hand
             if reply is not None:
                 reply["error"] = str(exc)
@@ -169,7 +171,8 @@ async def _turn(rec: dict[str, Any], prompt: str, reply: dict | None = None, on_
         else:
             _post(chat_id, "\n\n".join(([rec["head"]] if rec.get("head") else []) + [text.strip() or "(no reply)"]
                                        + inter.notes))
-        assistant_scripts.after_turn(chat_id, started, rec.get("followed"))   # what the runs really did
+        assistant_scripts.after_turn(chat_id, started, rec.get("followed"),  # what the runs really did
+                                     text if reply is None else None)
         return True
     finally:
         assistant_monitor.turn_ended(chat_id)

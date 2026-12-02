@@ -124,7 +124,7 @@ def test_a_failed_attempt_is_revised_and_runs_again_in_the_same_job(client, run,
     prompt = [m for m in be.calls[2] if m.role == "user"][-1].content       # the revision turn's prompt
     assert "Traceback" in prompt and "voxel_size" in prompt and BROKEN.strip().splitlines()[-1] in prompt
     assert f'"name": "split_it"' in prompt and f"- md (particles): {particles}" in prompt and tid in prompt
-    assert "give_up_script" in prompt and "revisions left" in prompt                     # the budget, said once
+    assert "give_up_script" in prompt and "revisions used" in prompt                     # the budget, said once
     jobs = _custom_jobs(proj["id"])
     assert len(jobs) == 1 and jobs[0]["name"] == "Split even/odd (script task)" and jobs[0]["status"] == "succeeded"
     assert "voxel_size" in t["loop_attempts"][0]["error"]                  # its error log is kept on the card

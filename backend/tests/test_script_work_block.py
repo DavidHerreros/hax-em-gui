@@ -128,11 +128,12 @@ def test_the_block_keeps_its_last_steps_short_and_counts_the_others(client, proj
                              "proposals": [{"n": 1, "state": "approved", "decl": decl("long"), "code": "", "values": {},
                                             "params": {}}]})
     for k in range(loop.WORK_STEPS + 5):
-        loop.work("longblock", f"step {k} " + "x" * 400)
+        loop.work("longblock", f"step {k} " + "word " * 400)
     b = _blocks(cid)
     assert len(b) == 1 and b[0]["work"]["earlier"] == 5 and len(b[0]["work"]["steps"]) == loop.WORK_STEPS
-    assert b[0]["work"]["steps"][0]["text"].startswith("step 5 ") and b[0]["work"]["steps"][-1]["text"].endswith("x…")
-    assert all(len(s["text"]) == loop.STEP_CHARS for s in b[0]["work"]["steps"])
+    assert b[0]["work"]["steps"][0]["text"].startswith("step 5 ") and b[0]["work"]["steps"][-1]["text"].endswith(
+        "word …")                                                                # cut between words, never inside one
+    assert all(loop.STEP_CHARS - 10 < len(s["text"]) <= loop.STEP_CHARS for s in b[0]["work"]["steps"])
 
 
 def test_a_job_that_ended_while_the_server_was_away_ends_its_task_at_restart(client, run, proj, scripts_on, particles,

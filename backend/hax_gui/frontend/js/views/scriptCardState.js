@@ -18,6 +18,8 @@ export function kindLabel(kind) {
 }
 
 export const REPLACED = "Replaced by a newer proposal, in a card further down: this one can no longer be approved.";
+export const PLAN_NOTE = "No code yet: once you approve, the assistant writes and tests it inside what this card shows, "
+  + "and each version appears on this card as it is written.";
 export function cardState(task) {
   const props = (task && task.proposals) || [];
   const cur = props[props.length - 1];
@@ -44,7 +46,7 @@ export function cardState(task) {
       : (task.gpu != null ? `GPU ${task.gpu}` : "the CPU (no GPU)") } : null,
     missing: cur.missing || [], notes: cur.notes || [],
     // a replaced proposal cannot be approved; a job waiting on a changed envelope: continue or end it
-    buttons: awaiting && !task.replaced_by ? (looping ? ["approve_run", "reject"] : ["approve_run", "save", "reject"])
+    buttons: awaiting && !task.replaced_by ? (looping || cur.plan ? ["approve_run", "reject"] : ["approve_run", "save", "reject"])
       : task.status === "paused" && looping ? (task.candidate ? ["accept", "resume"] : ["resume"]) : [],
     labels: looping ? LOOP_CHOICES : {},
     canStop: looping ? ["running", "awaiting", "paused"].includes(task.status) && Boolean(task.job)
@@ -59,7 +61,10 @@ export function cardState(task) {
     // a failed run may come back revised and run without a click, at most this many times
     coveredLeft: ["running", "failed"].includes(task.status) ? coveredLeft : 0,
     versions: props.map((p) => ({ n: p.n, state: p.state, version: p.version || null, job: p.job_id || null,
-                                  code: p.code, open: p === cur && awaiting })),
+                                  code: p.plan || p.code, plan: Boolean(p.plan), open: p === cur && awaiting })),
+    // a plan approved before any code exists: the code is written and tested after the click, inside the envelope
+    plan: cur.plan || null,
+    planNote: cur.plan && awaiting ? PLAN_NOTE : null,
     runs: (task.attempts || []).map(runLine),
     // the user's tidy-up of failed attempts: when nothing runs, and success did not already do it
     canTidy: !["running"].includes(task.status) && !(task.attempts || []).some((a) => ACTIVE.includes(a.status))
@@ -91,8 +96,8 @@ export function attemptLine(a) {
 }
 export function budgetLine(b) {
   const minutes = (s) => (s / 60).toFixed(1).replace(/\.0$/, "");
-  return `${minutes(Math.max(0, b.run_s - b.used_s))} of ${minutes(b.run_s)} min of run time and `
-    + `${Math.max(0, b.turns - b.used_turns)} of ${b.turns} revisions left`;
+  return `${minutes(b.used_s)} of ${minutes(b.run_s)} min of run time used, ${minutes(Math.max(0, b.run_s - b.used_s))} `
+    + `min left; ${b.used_turns} of ${b.turns} revisions used, ${Math.max(0, b.turns - b.used_turns)} left`;
 }
 // One run of the task on its card: removed failed attempts keep their log; left ones say why.
 export function runLine(a) {
@@ -133,7 +138,9 @@ export function workState(m) {
   return { taskId: w.task_id || null, line: w.line || (m && m.content) || "", live: w.state === "running",
            ended: w.state === "ended", earlier: n ? `… ${n} earlier step${n === 1 ? "" : "s"}` : null,
            steps: (w.steps || []).map((s) => ({ text: s.at ? `${s.at}  ${s.text}` : s.text,
-                                                 warn: ["fail", "warn", "pause", "end"].includes(s.kind) })),
+                                                 warn: ["fail", "warn", "pause", "end"].includes(s.kind),
+                                                 detail: s.detail ? { code: String(s.detail.code || ""),
+                                                                      output: String(s.detail.output || "") } : null })),
            canStop: Boolean(w.stoppable) && w.state !== "ended" };
 }
 

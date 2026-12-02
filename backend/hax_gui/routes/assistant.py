@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .. import assistant as assistant_bridge
 from .. import assistant_actions, assistant_continue, assistant_monitor, assistant_scripts, assistant_tools
 from .. import assistant_attachments
+from .. import assistant_script_loop as script_loop
 from .. import assistant_workflows
 from .. import gpus as gpus_mod
 from .. import chats as chat_store
@@ -573,11 +574,12 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
                                 " (named in your message or by the runs it uses)"))
 
             started: list = []                              # sandboxed jobs this turn's tools started
+            said: list = []                                 # the reply's text, as streamed
 
             def _worker(messages=messages, grounded=grounded, run=run, runs=runs, job=job, started=started,
                         extra_jobs=extra_jobs, allow_actions=allow_actions, cancel=cancel, post=post,
                         interaction=interaction, project_id=project_id, last_user=last_user,
-                        route_job_id=route_job_id, chat_id=chat_id) -> None:
+                        route_job_id=route_job_id, chat_id=chat_id, said=said) -> None:
                 # EVERYTHING inside the try, including building the generator:
                 # session construction (docs index load, embedder init) can
                 # raise, and with it outside the try neither ("error") nor the
@@ -621,18 +623,27 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
                     known = assistant_bridge.project_notes(project_id)     # the project's notes, as background
                     files = assistant_attachments.resolve(chat_store.manager.get(chat_id) if chat_id else None,
                                                           messages)           # stored names -> the chat's files
+                    task = assistant_scripts.alive_task(chat_id)   # a turn on a working task: more rounds, its steps
                     gen = assistant_bridge.stream_events(messages, grounded=grounded, run=run,
                                                          **({"runs": runs} if len(runs) > 1 else {}),
                                                          **({"project_notes": known} if known else {}),
                                                          **({"attachments": files} if files else {}),
+                                                         **({"max_steps": script_loop.TASK_ROUNDS} if task else {}),
                                                          allow_actions=allow_actions,
                                                          interaction=interaction, tools=tools)
                     for ev in gen:
                         if cancel.is_set():
                             break
                         etype = ev.get("type")
-                        if etype == "status":
-                            payload = ("status", ev.get("text"))
+                        if etype in ("tool", "note") and task:              # in the task's working block too
+                            loop.call_soon_threadsafe(*((script_loop.tool_step, task, ev.get("name"), ev.get("args") or {})
+                                                        if etype == "tool" else
+                                                        (script_loop.work, task, f"The assistant: {ev.get('text')}",
+                                                         "model")))
+                        if etype == "tool":
+                            continue
+                        if etype in ("status", "note"):
+                            payload = ("status", script_loop.shorten(ev.get("text"), 300))
                         elif etype == "action" and (ev.get("action") or {}).get("kind") == "watch_run":
                             payload = ("token", assistant_tools.watch_reply(ev["action"], last_user, route_job_id,
                                                                             project_id, chat_id, loop))
@@ -641,6 +652,7 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
                                                                        interaction, project_id, route_job_id))
                         else:
                             payload = ("token", ev.get("delta"))
+                            said.append(ev.get("delta") or "")
                         post(payload)
                 except Exception as exc:  # noqa: BLE001 - report, keep socket alive
                     post(("error", str(exc)))
@@ -651,7 +663,8 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
                         except Exception:  # noqa: BLE001 - the sentinel must go out
                             pass
                     try:            # the server states what the runs this turn started really did
-                        loop.call_soon_threadsafe(assistant_scripts.after_turn, chat_id, list(started))
+                        loop.call_soon_threadsafe(assistant_scripts.after_turn, chat_id, list(started), None,
+                                                  "".join(said))
                     except RuntimeError:  # the loop is gone (shutdown)
                         pass
                     post(("done", None))

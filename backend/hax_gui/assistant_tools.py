@@ -522,7 +522,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
             custom_programs.remember_inputs(custom_programs.program(program), args, origin)
         assistant_monitor.link(job["id"], chat_id)
         sandboxed = custom_programs.is_custom(program) and bool(chat_id)
-        assistant_scripts.follow(job, chat_id, loop, depth=depth, in_turn=sandboxed)   # its outcome reaches this chat
+        assistant_scripts.follow(job, chat_id, loop, depth=depth, in_turn=sandboxed,   # its outcome reaches this chat
+                                 then=then if sandboxed else None)
         if sandboxed and started is not None:
             started.append(job["id"])
         asyncio.run_coroutine_threadsafe(_adopt(job["id"], origin, program in WATCHED and args.get("mode") == "train"), loop)
@@ -539,8 +540,10 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                 done = assistant_scripts.wait_launched(job["id"], cancel, on_loop)
             except ValueError:                         # the turn was stopped meanwhile
                 done = {"status": "still_running", "note": assistant_scripts.NOT_YET}
+            kept = ({"then": "its result is here: do your note now, in this turn" if done["status"] != "still_running"
+                     else "kept: the one message about its result carries your note"} if (then or "").strip() else {})
             return {**done, "job": {"id": job["id"], "name": _name(job), "run_dir": job.get("workdir")},
-                    "project": (projects.get(pid) or {}).get("name"), **follow_up("job", job["id"], then, pid)}
+                    "project": (projects.get(pid) or {}).get("name"), **kept}   # one owner: no second follow-up
         return {"status": job["status"], "job": {"id": job["id"], "name": _name(job), "run_dir": job.get("workdir")},
                 "project": (projects.get(pid) or {}).get("name"),
                 "note": "list_jobs shows when it has succeeded; launch the step that reads its outputs only then",

@@ -70,7 +70,7 @@ export function ScriptsBlock() {
             h("option", { value: "task", selected: s.scripts_approval === "task" || null },
               "per task (one click covers every version with the same inputs, outputs, network, GPU and limits)"),
             h("option", { value: "execution", selected: s.scripts_approval === "execution" || null },
-              "per version (every new version asks)"))),
+              "per version (every new version asks; the assistant cannot try code in snippets)"))),
         s.scripts_allow_degraded ? h("div", { class: "asst-status warn" },
           "Switched on with protections missing on this machine (you accepted them).") : null) : null,
       sb.gpu ? h("div", { class: "field-help", style: { marginTop: "8px" } }, `GPU: ${sb.gpu}`) : null,

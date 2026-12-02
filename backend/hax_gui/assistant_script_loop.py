@@ -46,7 +46,9 @@ WAIT_FOR_USER_S = 6 * 3600          # a pause for the user's click (envelope, bu
 DIFF_LINES, DIFF_CHARS, ERROR_CHARS = 200, 8000, 4000
 SAME_HINT, SAME_STUCK, IDLE_STUCK = 3, 5, 3     # the same error n times: a hint, a pause; turns without a version
 REVIEW, REVIEW_REJECTS = True, 3                # a passing attempt is reviewed (free tier); results it may reject
-WORK_STEPS, STEP_CHARS = 200, 300               # the working block keeps this many steps, each this long
+SNIPPETS, SCRATCH_FACTOR = 60, 4                # snippets per approval; their scratch: this many times the outputs
+TASK_ROUNDS = 60                                # tool rounds of a turn that works on an approved task (else 16)
+WORK_STEPS, STEP_CHARS = 200, 1000              # the working block keeps this many steps, each this long
 STUCK_HINT = ("The same error {n} times in a row: the fixes are not addressing its cause. Re-read the inputs and the "
               "declaration, try a different approach, or give up with the reason (give_up_script).")
 _EXC = re.compile(r"\b[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt|Fault)\b")
@@ -105,9 +107,21 @@ def budget(task: dict[str, Any]) -> dict[str, Any]:
 
 
 def budget_text(task: dict[str, Any]) -> str:
+    """Used and left, said so (a bare "29.6 of 30" was read as nearly used up)."""
     b = budget(task)
-    return (f"{max(0.0, b['run_s'] - b['used_s']) / 60:.1f} of {b['run_s'] / 60:g} minutes of run time and "
-            f"{max(0, b['turns'] - b['used_turns'])} of {b['turns']} revisions left")
+    return (f"{b['used_s'] / 60:.1f} of {b['run_s'] / 60:g} min of run time used, "
+            f"{max(0.0, b['run_s'] - b['used_s']) / 60:.1f} min left; {b['used_turns']} of {b['turns']} revisions "
+            f"used, {max(0, b['turns'] - b['used_turns'])} left")
+
+
+def shorten(text: Any, limit: int = 2000) -> str:
+    """Model text the server keeps shorter: whole, or cut at the end of a sentence (else of a word) with "…"."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - 2]
+    end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "), cut.rfind("; "))
+    return (cut[:end + 1] if end > limit // 2 else cut[:cut.rfind(" ")] if " " in cut else cut) + " …"
 
 
 def budget_used(task: dict[str, Any]) -> str | None:
@@ -179,7 +193,7 @@ def work_line(task: dict[str, Any]) -> str:
     elif st == "awaiting":
         head = f"{title}: waiting for your click on its card"
     elif last is None:
-        head = f"Working on {title}: starting…"
+        head = f"Working on {title}: writing the code…"
     elif last["outcome"] == "running":
         head = f"Working on {title}: attempt {last['n']} running…"
     elif last["outcome"] == "passed":
@@ -189,7 +203,7 @@ def work_line(task: dict[str, Any]) -> str:
     failed, same, b = sum(1 for a in att if a["outcome"] == "failed"), same_errors(task), budget(task)
     return " · ".join([head] + ([f"{failed} failed"] if failed else [])
                       + ([f"same error {same} times"] if same >= SAME_HINT else [])
-                      + [f"{max(0.0, b['run_s'] - b['used_s']) / 60:.1f} of {b['run_s'] / 60:g} min left"])
+                      + [f"{b['used_s'] / 60:.1f} of {b['run_s'] / 60:g} min used"])
 
 
 def tool_text(name: str, args: dict[str, Any]) -> str:
@@ -208,7 +222,13 @@ def tool_text(name: str, args: dict[str, Any]) -> str:
     return f"Used {name}" + (f" ({', '.join(parts)})" if parts else "")
 
 
-def work(task_id: str, text: str | None = None, kind: str = "step") -> None:
+def tool_step(task_id: str, name: str, args: dict[str, Any]) -> None:
+    """A tool call of a turn working on the task, as a step (a snippet writes its own, with its code and output)."""
+    if name != "run_snippet":
+        work(task_id, tool_text(name, args), "tool")
+
+
+def work(task_id: str, text: str | None = None, kind: str = "step", detail: dict | None = None) -> None:
     """Add a step to the task's working block (``text``: what really happened, written here) and show the block:
     posted once, at the end of the chat where the loop starts, then changed in place (it never moves)."""
     S = _scripts()
@@ -216,9 +236,8 @@ def work(task_id: str, text: str | None = None, kind: str = "step") -> None:
         def add(t: dict[str, Any]) -> None:
             w = t.setdefault("work", {"started": time.time(), "steps": [], "earlier": 0})
             if text:
-                cut = " ".join(text.split())
-                w["steps"].append({"at": time.strftime("%H:%M:%S"), "kind": kind,
-                                   "text": cut if len(cut) <= STEP_CHARS else cut[:STEP_CHARS - 1] + "…"})
+                w["steps"].append({"at": time.strftime("%H:%M:%S"), "kind": kind, "text": shorten(text, STEP_CHARS),
+                                   **({"detail": detail} if detail else {})})
                 extra = len(w["steps"]) - WORK_STEPS
                 if extra > 0:
                     del w["steps"][:extra]
@@ -289,11 +308,13 @@ def _store(task: dict[str, Any], prop: dict[str, Any], env: dict[str, Any], clic
     prog = custom.save_version(folder, prop["decl"], prop["code"],
                                {"chat_id": task["chat_id"], "model": task.get("model"), "task_id": task["id"]})
     return custom.approve(prog, how, network_allowed=prop["network"], gpu_allowed=prop.get("gpu_needed", False),
-                          envelope=env, run={"values": prop["values"], "params": prop["params"]}, click=click)
+                          envelope=env, run={"values": prop["values"], "params": prop["params"]}, click=click,
+                          plan=bool(prop.get("plan")))
 
 
 async def start_job(task_id: str, n: int) -> None:
-    """The user approved revision ``n``: store it with its envelope and start the task's one job (attempt 1)."""
+    """The user approved revision ``n``: store it with its envelope and start the task's one job (attempt 1). A
+    plan (no code yet) is stored as a version that never runs: its job waits for the first version."""
     S = _scripts()
     task = S.get(task_id)
     prop = S._rev(task, n)
@@ -308,11 +329,13 @@ async def start_job(task_id: str, n: int) -> None:
         S._post(task_id)
         return
 
+    plan = bool(prop.get("plan"))
+
     def approved(t: dict[str, Any]) -> None:
         S._rev(t, n).update(state="approved", program=prog.name, version=prog.version, approved_how="by your click")
-        t.update(loop=True, envelope=env, budget=_fresh_budget(), control={"seq": 0}, pending=None,
-                 attempts=[{"n": 1, "proposal": n, "version": prog.version, "program": prog.name, "outcome": "running",
-                            "note": prop.get("note") or ""}])
+        t.update(loop=True, envelope=env, budget=_fresh_budget(), control={"seq": 0}, pending=None, snippets=0,
+                 attempts=[] if plan else [{"n": 1, "proposal": n, "version": prog.version, "program": prog.name,
+                                            "outcome": "running", "note": prop.get("note") or ""}])
     task = S.update(task_id, approved)
     custom_programs.loop_launch(prog.name, True, REVIEW and _free())
     try:
@@ -329,11 +352,16 @@ async def start_job(task_id: str, n: int) -> None:
     where = f"on GPU {job['gpu']}" if job.get("gpu") else "on the CPU"
     S.update(task_id, lambda t: (S._rev(t, n).__setitem__("job_id", job["id"]), t.update(
         job_id=job["id"], status="running",
-        message=f"Running {where} as the job “{job.get('name')}”: the assistant fixes the script in this job until "
-                f"it works, within what you approved ({budget_text(t)}).")))
-    work(task_id, f"Attempt 1 started: version {prog.version}, approved by your click", "start")
+        message=(f"The plan is approved: the assistant writes and tests the code in the job “{job.get('name')}” "
+                 f"({where}), within what you approved ({budget_text(t)}); each version is shown here." if plan else
+                 f"Running {where} as the job “{job.get('name')}”: the assistant fixes the script in this job until "
+                 f"it works, within what you approved ({budget_text(t)})."))))
+    work(task_id, "The plan is approved by your click: the code is written next, in this job" if plan
+         else f"Attempt 1 started: version {prog.version}, approved by your click", "start")
     S._post(task_id)                                 # the card goes after the block, to the end
     ensure_follower(task_id)
+    if plan:
+        next_step(task_id)                           # the model's turn to write the first version
 
 
 async def run_version(task_id: str, n: int, click: bool) -> dict[str, Any] | str:
@@ -357,7 +385,7 @@ async def run_version(task_id: str, n: int, click: bool) -> dict[str, Any] | str
                             approved_how="by your click" if click else "within the approved envelope",
                             job_id=t["job_id"])
         if click:
-            t["envelope"] = env
+            t.update(envelope=env, snippets=0)
         t["attempts"].append({"n": len(t["attempts"]) + 1, "proposal": n, "version": prog.version,
                               "program": prog.name, "outcome": "running", "note": prop.get("note") or "",
                               "diff": _diff(old["code"], prop["code"], old["n"], n) if old else ""})
@@ -381,7 +409,7 @@ async def revise(task_id: str, prop: dict[str, Any], cancel=None, started: list 
     job = job_of(task)
     attempts = task.get("attempts") or []
     state = record(job).get("state")
-    if state not in ("waiting", "review") or (attempts and attempts[-1]["outcome"] == "running"):
+    if attempts and (state not in ("waiting", "review") or attempts[-1]["outcome"] == "running"):   # none: a plan
         raise S.ScriptError(f"attempt {len(attempts)} of this task is still running; its result comes first")
     candidate = task.get("candidate") if state == "review" and not task.get("accepted") else None
     paused = task["status"] == "paused"              # a version instead of Resume: it waits for a click on a new card
@@ -473,6 +501,10 @@ async def outcome(task_id: str, n: int, cancel=None) -> dict[str, Any]:
     head = {"task_id": task_id, "job_id": task["job_id"], "attempt": n, "version": a["version"]}
     if a["outcome"] == "running":
         return {**head, "status": "still_running", "note": S.NOT_YET}
+    if a["outcome"] == "refused":
+        return {**head, "status": "refused_before_running", "why": "; ".join(a.get("reasons") or []),
+                "note": "The launcher refused it before it ran: the script was not run, so its code is not the cause. "
+                        "Tell the user plainly what the refusal says; do not guess another cause."}
     if a["outcome"] == "passed" and task.get("candidate") == n and not task.get("accepted"):
         work(task_id, f"Checking the result of attempt {n} in the turn", "read")
         return {**head, "status": "review", **review_material(task, n), "note": REVIEW_NOTE.format(task_id=task_id)}
@@ -526,7 +558,7 @@ async def accept(task_id: str, by: str, summary: str = "") -> dict[str, Any]:
                             "can be accepted")
     if by == "assistant" and task["status"] != "running":
         raise S.ScriptError(f"this task is {task['status']}: only the user can accept its result now, on its card")
-    said = " ".join(str(summary or "").split())[:500]
+    said = shorten(summary)
 
     def acc(t: dict[str, Any]) -> None:
         t["accepted"] = {"attempt": n, "by": by, "summary": said}
@@ -540,6 +572,67 @@ async def accept(task_id: str, by: str, summary: str = "") -> dict[str, Any]:
                                                else "by you"), "pass")
     S._post(task_id)
     return S.get(task_id)
+
+
+_snippets_running: set[str] = set()
+
+
+def scratch_root(task_id: str):
+    """The task's scratch folder for its snippets: outside the project, so no attempt can read it."""
+    from .config import settings
+    return settings.data_dir / "script_scratch" / task_id
+
+
+async def run_snippet(task_id: str, chat_id: str | None, code: str, purpose: str) -> dict[str, Any]:
+    """Run a snippet for the approved task ``task_id`` of this chat (hax_assistant.custom.snippet: what its
+    attempts may read, write only its scratch folder, no network, no GPU, SNIPPET_S seconds); one at a time, never
+    while an attempt runs; it counts in the task's run time, at most SNIPPETS per approval."""
+    S = _scripts()
+    from hax_assistant.custom import snippet
+    task = S.get(task_id)
+    if task is None or task.get("chat_id") != chat_id or not is_loop(task):
+        raise S.ScriptError(f"there is no script task {task_id} in this chat")
+    if not alive(task) or not task.get("envelope"):
+        raise S.ScriptError("snippets run only for a task the user approved whose job is alive: propose the plan "
+                            "or the script first, and the user approves it on its card")
+    if settings_store.scripts()["scripts_approval"] != "task":
+        raise S.ScriptError("approval is asked for every run here (Settings → Assistant → Scripts), so snippets "
+                            "cannot run: put what you need to try in a version, which the user approves on its card")
+    attempts = task.get("attempts") or []
+    if attempts and attempts[-1]["outcome"] == "running" or record(job_of(task)).get("state") == "running":
+        raise S.ScriptError(f"attempt {len(attempts)} is running: snippets wait for its result")
+    if budget_used(task):
+        raise S.ScriptError(f"{budget_used(task)}: no snippet runs until the user resumes the task")
+    if int(task.get("snippets") or 0) >= SNIPPETS:
+        raise S.ScriptError(f"the {SNIPPETS} snippets of this approval are used: write the version")
+    prop = next((p for p in reversed(task["proposals"]) if p.get("state") == "approved" and p.get("program")), None)
+    prog = custom_programs.program(prop["program"]) if prop else None
+    if prog is None:
+        raise S.ScriptError("the approved version of this task is not found")
+    root = scratch_root(task_id)
+    cap = SCRATCH_FACTOR * prog.decl["needs"]["max_output_mb"] << 20
+    if snippet.scratch_bytes(root) > cap:
+        raise S.ScriptError(f"the scratch folder holds more than {cap >> 20} MB: no snippet runs (it is not removed)")
+    if task_id in _snippets_running:
+        raise S.ScriptError("a snippet of this task is running: one at a time")
+    _snippets_running.add(task_id)
+    try:
+        n = S.update(task_id, lambda t: t.__setitem__("snippets", int(t.get("snippets") or 0) + 1))["snippets"]
+        allow = settings_store.scripts()["scripts_allow_degraded"]
+        out = await asyncio.to_thread(snippet.run, prog, prop["values"], root, code, n, allow)
+    finally:
+        _snippets_running.discard(task_id)
+    secs = float(out.get("seconds") or 0)
+    task = S.update(task_id, lambda t: t.__setitem__("budget", {**budget(t), "used_s": budget(t)["used_s"] + secs}))
+    how = (f"not run: {out['not_run']}" if out.get("not_run") else
+           f"exit {out['exit_code']} in {secs:g} s" + (f", stopped by {out['limit_hit']}" if out.get("limit_hit") else ""))
+    work(task_id, f"Snippet {n}: {shorten(purpose, 300) or 'a test'} — {how}", "snippet",
+         detail={"code": code[:4000], "output": (out.get("output_tail") or out.get("not_run") or "")[-4000:]})
+    job = job_of(task)
+    return {"snippet": n, **out, "scratch_folder": str(root / snippet.SCRATCH),
+            "attempt_outputs": f"{job['workdir']}/attempts/<n>/output (read-only)" if job else None,
+            "budget": budget_text(task), "snippets_left": SNIPPETS - n,
+            "note": "Scratch is for trying things: never an output, and the final script cannot read it."}
 
 
 # ── following the job ────────────────────────────────────────────────────────
@@ -756,17 +849,27 @@ async def _job_ended(task_id: str, job: dict[str, Any] | None, rec: dict[str, An
     made = S._outputs_text(S._checks(job)) if ok else ""
     last = "; ".join(rec.get("reasons") or []) or (f"the job ended as {job['status']}" if job else "the job is gone")
     seen: dict[str, Any] = {}
+    refused = rec.get("refused")
 
     def ended(t: dict[str, Any]) -> None:           # a turn that read the passing attempt reports it itself
         seen["in_turn"] = bool(t.get("attempts")) and t["attempts"][-1].get("in_turn") in ("waiting", "seen")
+        for a in t.get("attempts") or []:           # an attempt the launcher never ran: refused, not failed
+            if a["outcome"] == "running":
+                a.update(outcome="refused" if refused else "failed", reasons=[refused or last], error="")
+                seen["refused"] = a["n"] if refused else None
         if t["status"] in ("stopped", "rejected") or (t["status"] == "failed" and t.get("message")):
             return
-        if ok:
+        if seen.get("refused"):
+            t.update(status="failed", message=REFUSED_TEXT.format(n=seen["refused"], why=refused))
+        elif ok:
             t.update(status="succeeded", message=f"It finished: {made}." if made else "It finished.")
         else:
             t.update(status="failed", message=f"The task's job ended without a working version: {last}.")
         t.pop("revise", None)
     task = S.update(task_id, ended)
+    if seen.get("refused"):
+        work(task_id, f"Attempt {seen['refused']} was refused before it ran: {refused} (a problem of the job's setup, "
+                      "not of the script)", "fail")
     if job is not None and job["status"] == "failed" and job.get("name") and not job["name"].endswith(", failed)"):
         manager.rename(job["id"], job["name"][:-1] + ", failed)" if job["name"].endswith(")") else job["name"] + " (failed)")
     S._post(task_id)
@@ -778,11 +881,15 @@ async def _job_ended(task_id: str, job: dict[str, Any] | None, rec: dict[str, An
         S._success_turn(task["chat_id"], task["project_id"], job, depth=0, head=success_head(task, passed_how(rec)))
 
 
+REFUSED_TEXT = ("The job refused attempt {n} before running it: {why}. This is a problem of the approval or the job's "
+                "setup (a harness matter), not a failure of the script.")
+
+
 # ── the user's and the model's decisions ─────────────────────────────────────
 async def give_up(task_id: str, reason: str, by: str = "the assistant") -> None:
     """End the task's job without a working version, saying why (an explicit, visible outcome)."""
     S = _scripts()
-    why = f"{by} gave up: {reason.strip()[:500]}"
+    why = f"{by} gave up: {shorten(reason, 1000)}"
     S.update(task_id, lambda t: (t.update(status="failed", message=why[0].upper() + why[1:] + "."),
                                  t.pop("revise", None)))
     if alive(S.get(task_id)):
@@ -806,7 +913,7 @@ def resume(task_id: str) -> None:
         raise S.ScriptError("nothing to resume: its job has ended" if task["status"] == "paused" else
                             "this task is not paused")
     S.update(task_id, lambda t: t.update(status="running", budget=_fresh_budget(), message=None, idle_turns=0,
-                                         stuck_from=len(t.get("attempts") or []), review_rejects=0))
+                                         stuck_from=len(t.get("attempts") or []), review_rejects=0, snippets=0))
     work(task_id, "Resumed by you: a fresh budget and stuck count", "start")
     S._post(task_id)
     next_step(task_id)

@@ -842,6 +842,8 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
       append(slot, [
         h("div", null, h("strong", null, `${c.title}`), h("span", { class: "muted" }, ` · ${c.kind} · revision ${c.revision} · ${c.label}`)),
         h("div", { class: "chat-wf-why" }, c.method),
+        c.plan ? row("Plan", h("pre", { class: "chat-code", style: { whiteSpace: "pre-wrap" } }, c.plan)) : null,
+        c.planNote ? h("div", { class: "chat-wf-why" }, c.planNote) : null,
         row("Inputs", ...c.inputs.map((i) => h("div", null, h("code", { class: "md-code" }, i.name), ` ${i.kind}: ${i.value}`))),
         c.params.length ? row("Params", c.params.map((p) => `${p.name}=${p.value}`).join(", ")) : null,
         row("Outputs", ...c.outputs.map((o) => h("div", null, h("code", { class: "md-code" }, o.name), ` ${o.kind} → ${o.path}`))),
@@ -871,8 +873,9 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         c.runs.length ? row("Runs", ...c.runs.map((r) => r.log
           ? h("details", null, h("summary", null, r.text), h("pre", { class: "chat-code" }, r.log)) : h("div", null, r.text))) : null,
         c.coveredLeft ? h("div", { class: "muted" }, `A revision after a failed run can run without asking you, ${c.coveredLeft} more time(s), while it keeps these inputs, outputs, needs and network.`) : null,
-        ...c.versions.map((v) => h("details", { open: v.open || null }, h("summary", { class: "muted" },
-          `Code, revision ${v.n}` + (v.version ? ` (stored as version ${v.version})` : "") + ` — ${v.state}`),
+        ...c.versions.filter((v) => !(v.plan && c.plan)).map((v) => h("details", { open: v.open || null },
+          h("summary", { class: "muted" }, `${v.plan ? "Plan" : "Code"}, revision ${v.n}`
+            + (v.version ? ` (stored as version ${v.version})` : "") + ` — ${v.state}`),
           h("pre", { class: "chat-code" }, v.code))),
         h("div", { class: "chat-action-actions" }, ...c.buttons.map(decide), c.canStop ? decide("stop") : null,
           c.canTidy ? h("button", { class: "btn small secondary", title: "Remove the run folders of the failed attempts "
@@ -901,8 +904,12 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
       } }, "Stop") : null;
     const step = (text, warn) => h("div", { class: "chat-step" + (warn ? " warn" : "") },
       h("span", { class: "chat-step-dot" }), h("span", null, text));
+    const detailed = (s) => h("details", { class: "chat-step-detail" },         // a snippet: its code and its output
+      h("summary", { class: "chat-step" + (s.warn ? " warn" : "") }, h("span", { class: "chat-step-dot" }),
+        h("span", null, s.text)),
+      h("pre", { class: "chat-code" }, s.detail.code), s.detail.output ? h("pre", { class: "chat-code" }, s.detail.output) : null);
     const list = h("div", { class: "chat-steps" }, w.earlier ? step(w.earlier) : null,
-      ...w.steps.map((s) => step(s.text, s.warn)));
+      ...w.steps.map((s) => (s.detail ? detailed(s) : step(s.text, s.warn))));
     const block = h("details", { class: "chat-activity chat-work", open: openBlocks.has(m.id) || null,
       ontoggle: (e) => { if (e.currentTarget.open) openBlocks.add(m.id); else openBlocks.delete(m.id); } },
       h("summary", { class: "chat-step" + (w.live ? " live" : "") }, h("span", { class: "chat-step-dot" }),

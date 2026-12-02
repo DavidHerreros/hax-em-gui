@@ -4,7 +4,7 @@
 // States, the buttons each offers, the revisions a per-task approval still covers, and that a chat's cards
 // come from its posted messages (so they survive switching chats and reloading).
 import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU, isCardStub, isLiveCard, stubText, attemptLine, budgetLine,
-         isWorkBlock, workState, resultLines, CHOICES }
+         isWorkBlock, workState, resultLines, CHOICES, PLAN_NOTE }
   from "../hax_gui/frontend/js/views/scriptCardState.js";
 import { placeReply } from "../hax_gui/frontend/js/views/chatOrder.js";
 import { outputsOfKind, defaultOutput, needsChoice, inputLabel } from "../hax_gui/frontend/js/views/customPorts.js";
@@ -111,7 +111,7 @@ const looped = (status, extra = {}) => task(status, [prop(1, "approved", { versi
 c = cardState(looped("running"));
 ok(c.attempts.length === 2 && c.attempts[0].text === "Attempt 1 · version 1 · failed" && c.attempts[0].error === "Traceback …"
   && c.attempts[1].note === "fixed the index" && c.attempts[1].diff === "-a\n+b", "attempts: version, outcome, log, change");
-ok(c.budget === "28.4 of 30 min of run time and 39 of 40 revisions left", "the budget left");
+ok(c.budget === "1.6 of 30 min of run time used, 28.4 min left; 1 of 40 revisions used, 39 left", "the budget used and left");
 ok(c.canStop && c.buttons.length === 0 && c.job === "Split even/odd (script task) — running", "running: stop, its job");
 c = cardState(looped("paused"));
 ok(JSON.stringify(c.buttons) === JSON.stringify(["resume"]) && c.canStop, "paused: resume or stop");
@@ -122,7 +122,7 @@ ok(JSON.stringify(c.buttons) === JSON.stringify(["approve_run", "reject"]) && c.
 c = cardState(looped("succeeded", { job: { ...job, status: "succeeded" } }));
 ok(!c.canStop && c.buttons.length === 0, "a green job: nothing to click");
 ok(attemptLine({ n: 3, version: 3, outcome: "passed", seconds: 2.1 }).text === "Attempt 3 · version 3 · passed, 2.1 s"
-  && budgetLine({ run_s: 60, turns: 1, used_s: 90, used_turns: 3 }) === "0 of 1 min of run time and 0 of 1 revisions left",
+  && budgetLine({ run_s: 60, turns: 1, used_s: 90, used_turns: 3 }) === "1.5 of 1 min of run time used, 0 min left; 3 of 1 revisions used, 0 left",
   "lines never go below zero");
 
 // a card message that is not the task's live one (the server's task.mid) is drawn as a stub, whatever it says
@@ -206,7 +206,7 @@ const steps = [{ at: "10:00:01", kind: "start", text: "Attempt 1 started: versio
                { at: "10:00:03", kind: "fail", text: "Attempt 1 failed: exit code 1 — ZeroDivisionError: division by zero" },
                { at: "10:00:04", kind: "tool", text: "Used propose_script (code: 3 lines)" }];
 const block = (state, extra = {}) => ({ posted: "work", id: "w1", content: "line", work: { task_id: "t1",
-  line: "Working on Split: attempt 2 running… · 1 failed · 29.9 of 30 min left", state, steps, earlier: 0,
+  line: "Working on Split: attempt 2 running… · 1 failed · 0.1 of 30 min used", state, steps, earlier: 0,
   stoppable: state !== "ended", ...extra } });
 ok(isWorkBlock(block("running")) && !isWorkBlock({ posted: "script", script: {} }) && !isWorkBlock({ posted: "work" }),
   "a working block is a posted message of its own kind");
@@ -245,6 +245,19 @@ ok(resultLines({ status: "succeeded", result: produced, accepted: { attempt: 2, 
    "accepted by you, not reviewed, nothing to show");
 ok(attemptLine({ n: 1, version: 1, outcome: "passed", review: "rejected" }).text.endsWith("· result rejected by the review"),
    "a result the review rejected says so");
+
+// a plan before any code: approve or reject (nothing to save), the plan shown, the note on what comes after the click
+c = cardState(task("awaiting", [prop(1, "awaiting", { plan: "read both halves\ncompute the local FSC", code: "# A plan" })]));
+ok(JSON.stringify(c.buttons) === JSON.stringify(["approve_run", "reject"]) && c.plan.startsWith("read both halves")
+   && c.planNote === PLAN_NOTE && c.versions[0].plan && c.versions[0].code.startsWith("read both"), "a plan card");
+c = cardState(looped("running", { proposals: [prop(1, "approved", { version: 1, plan: "read both halves" }),
+                                              prop(2, "approved", { version: 2 })] }));
+ok(c.plan === null && c.planNote === null && c.versions[0].plan && !c.versions[1].plan, "after it: its versions follow");
+// a snippet step carries its code and output (text, never markup)
+wb = workState(block("running", { steps: [{ at: "10:01:00", kind: "snippet", text: "Snippet 1: read the header — exit 0",
+                                            detail: { code: "print(1)", output: "<b>1</b>" } }] }));
+ok(wb.steps[0].detail.code === "print(1)" && wb.steps[0].detail.output === "<b>1</b>" && !wb.steps[0].warn
+   && workState(block("running")).steps.every((x) => x.detail === null), "a snippet step's detail");
 
 console.log(failed ? `${failed} check(s) failed` : "all checks passed");
 process.exit(failed ? 1 : 0);

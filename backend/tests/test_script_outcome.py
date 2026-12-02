@@ -46,7 +46,7 @@ def test_a_quick_failure_is_fixed_in_the_same_turn(client, run, proj, scripts_on
     t = assistant_scripts.get(tid)
     assert t["status"] == "succeeded" and not be.replies and len(be.calls) == 5          # one revision turn
     first, second = _tool_results(be, 4)[-2:]
-    assert first["status"] == "failed" and "Traceback" in first["log_tail"] and "revisions left" in first["budget"]
+    assert first["status"] == "failed" and "Traceback" in first["log_tail"] and "revisions used" in first["budget"]
     assert second["status"] == "succeeded" and second["outputs"] == {"even": "wirable", "odd": "wirable"}
     assert [m["content"] for m in _lines(cid)] == ["Works now."]           # no failure line, no second turn
     assert not _status_lines(cid)                                          # its working block says it

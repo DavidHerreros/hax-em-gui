@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -243,14 +244,23 @@ def public(task: dict[str, Any]) -> dict[str, Any]:
 
 async def propose(chat_id: str | None, project_id: str, decl: dict, code: str, values: dict, params: dict,
                   task_id: str | None = None, model: str | None = None, cancel=None,
-                  started: list | None = None, note: str | None = None) -> dict[str, Any]:
+                  started: list | None = None, note: str | None = None, plan: str | None = None) -> dict[str, Any]:
     """The model's proposal: a new task (a card for the user), or a revision of ``task_id``. A revision for a task
     whose job is running is that job's next attempt (assistant_script_loop.revise); any other waits for a click.
-    ``note``: what the revision changed and why, in a sentence (shown on the card)."""
+    ``note``: what the revision changed and why, in a sentence (shown on the card). ``plan`` instead of ``code``:
+    the user approves the envelope before any code exists (stored as a version that never runs)."""
     from . import assistant_script_loop as loop
-    prop = check(project_id, decl, code, values, params)
-    prop["note"] = str(note or "").strip()[:500]
+    from hax_assistant.custom import declaration as dl
+    plan = str(plan or "").strip()[:4000]
+    if not plan and not (code or "").strip():
+        raise ScriptError("give the script's code, or, for a new task, its plan")
+    prop = check(project_id, decl, code if not plan or (code or "").strip() else dl.plan_code(plan), values, params)
+    prop["note"] = loop.shorten(note, 1000)
+    if plan and not (code or "").strip():
+        prop["plan"] = plan
     task = get(task_id) if task_id else None
+    if prop.get("plan") and task is not None and loop.alive(task):
+        raise ScriptError("its job is approved and running: submit the code (a plan is for a task not approved yet)")
     if task_id and (task is None or task.get("chat_id") != chat_id):
         raise ScriptError(f"there is no script task {task_id} in this chat")
     why_new = _not_a_revision(task, prop["decl"]) if task is not None else None
@@ -474,6 +484,8 @@ async def decide(task_id: str, choice: str, gpu: str | None = None, rev: int | N
             raise ScriptError("this proposal was replaced by a newer one: use its card, further down in the chat")
         if choice != "reject" and not enabled:
             raise ScriptError("scripts are switched off in Settings → Assistant")
+        if choice == "save" and prop.get("plan"):
+            raise ScriptError("a plan has no code to save: approve it to have the code written, or reject it")
         if choice == "save" and running_job:
             raise ScriptError("its job is waiting for this change: approve it to continue, or reject it to end "
                               "the task")
@@ -730,17 +742,18 @@ async def _loop_revision_turn(task_id: str) -> None:
     if task is None or not task.get("revise") or task["status"] != "running" or not loop.alive(task):
         return
     before, replaced, asked = len(task["proposals"]), task.get("replaced_by"), task["revise"].get("queued")
-    review = task["revise"].get("review")
-    rec = {"chat_id": task["chat_id"], "project_id": task["project_id"], "depth": 0,
-           "note": "check the result" if review else "fix the script", "followed": [task["job_id"]]}
-    loop.work(task_id, f"Checking the result of attempt {review}" if review
-              else f"Reading the error of attempt {task['attempts'][-1]['n']}", "read")
+    review, first = task["revise"].get("review"), not task.get("attempts")
+    rec = {"chat_id": task["chat_id"], "project_id": task["project_id"], "depth": 0, "max_steps": loop.TASK_ROUNDS,
+           "note": "check the result" if review else "write the script" if first else "fix the script",
+           "followed": [task["job_id"]]}
+    loop.work(task_id, f"Checking the result of attempt {review}" if review else "Writing the first version"
+              if first else f"Reading the error of attempt {task['attempts'][-1]['n']}", "read")
     ran, reply = False, {}
     try:
-        ran = await assistant_continue._turn(rec, _review_prompt(task, review) if review else _loop_prompt(task),
-                                             reply=reply,
-                                             on_tool=lambda name, args: loop.work(task_id, loop.tool_text(name, args),
-                                                                                  "tool"))
+        prompt = _review_prompt(task, review) if review else _first_prompt(task) if first else _loop_prompt(task)
+        ran = await assistant_continue._turn(rec, prompt, reply=reply,
+                                             on_tool=lambda name, args: loop.tool_step(task_id, name, args),
+                                             on_note=lambda text: loop.work(task_id, f"The assistant: {text}", "model"))
     finally:                                         # this turn's request only: the turn may have queued the next
         task = update(task_id, lambda t: t.pop("revise", None) if (t.get("revise") or {}).get("queued") == asked
                       else None)
@@ -771,6 +784,22 @@ async def _loop_revision_turn(task_id: str) -> None:
         if said:
             _say(task["chat_id"], said)
         _post(task_id)
+
+
+def _first_prompt(task: dict[str, Any]) -> str:
+    """The model's turn after the user approved a plan: write the first version, trying the uncertain parts."""
+    from . import assistant_script_loop as loop
+    prop = task["proposals"][-1]
+    decl = {k: v for k, v in prop["decl"].items() if k != "provenance"}
+    expected = "\n".join(f"- {e['name']}: {'; '.join(e['lines'])}" for e in prop.get("expected") or [])
+    return (f"[automatic: the user approved the plan of your script task {task['id']}] Write its script now, in its "
+            f"job.\nThe user's request: {task.get('request') or '(not recorded)'}\nThe plan:\n{prop.get('plan')}\n"
+            f"Its declaration:\n```json\n{json.dumps(decl, indent=1)}\n```\n"
+            f"Its inputs, as given:\n{_inputs_text(decl, prop['values'], prop['params'])}\n"
+            f"Its expected results:\n{expected}\n"
+            "Try the uncertain parts first with run_snippet (it reads what the script may read and writes a scratch "
+            f"folder), then submit the whole script with propose_script and task_id \"{task['id']}\" and the same "
+            f"declaration: it runs at once as attempt 1 ({loop.budget_text(task)}).")
 
 
 def _review_prompt(task: dict[str, Any], n: int) -> str:
@@ -896,7 +925,7 @@ def _change_followed(job_id: str, change) -> dict[str, Any] | None:
 
 
 def follow(job: dict[str, Any], chat_id: str | None, loop: asyncio.AbstractEventLoop | None = None,
-           depth: int = 0, in_turn: bool = False) -> None:
+           depth: int = 0, in_turn: bool = False, then: str | None = None) -> None:
     """Tell ``chat_id`` how the custom job ``job`` (launched by the chat, not from a task card) ends: a failure
     lets the model propose a fix, a success lets it go on (``depth``: the launching turn's, bounded). With
     ``in_turn`` the launching tool reads the outcome itself first (wait_launched). Callable from the event loop
@@ -904,7 +933,8 @@ def follow(job: dict[str, Any], chat_id: str | None, loop: asyncio.AbstractEvent
     if not chat_id or not custom_programs.is_custom(job.get("program")):
         return
     _set_followed(job["id"], {"chat_id": chat_id, "project_id": job.get("project_id"), "armed": _now(),
-                              "depth": depth, "in_turn": "waiting" if in_turn else None})
+                              "depth": depth, "in_turn": "waiting" if in_turn else None,
+                              **({"then": then.strip()} if (then or "").strip() else {})})
     start = lambda: _spawn(_follow_job(job["id"]), chat_id, "following a custom job")   # noqa: E731
     if loop is not None:
         loop.call_soon_threadsafe(start)
@@ -923,7 +953,8 @@ async def _follow_job(job_id: str) -> None:
     if rec is None or job is None or rec.get("in_turn") == "waiting" or rec.get("in_turn") == "seen":
         return                                       # gone, or the launching turn read the outcome itself
     if job["status"] == "succeeded" and not job["program"].startswith(custom_programs.BUILTIN_PREFIX):
-        _success_turn(rec["chat_id"], rec.get("project_id"), job, depth=int(rec.get("depth") or 0))
+        _success_turn(rec["chat_id"], rec.get("project_id"), job, depth=int(rec.get("depth") or 0),
+                      note=rec.get("then"))
         return
     if job["status"] not in ("failed", "interrupted"):
         return                                       # a built-in that worked, stopped by someone, or only saved
@@ -993,10 +1024,10 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
             raise ValueError("the chat turn was stopped")
         return asyncio.run_coroutine_threadsafe(coro, loop).result()
 
-    def propose_script(ctx, declaration, code, inputs=None, params=None, task_id=None, project=None,
-                       change_note=None):
+    def propose_script(ctx, declaration, code=None, inputs=None, params=None, task_id=None, project=None,
+                       change_note=None, plan=None):
         return on_loop(propose(chat_id, where(project), declaration, code, inputs or {}, params or {}, task_id,
-                               model, cancel=cancel, started=started, note=change_note))
+                               model, cancel=cancel, started=started, note=change_note, plan=plan))
 
     def accept_result(ctx, task_id, summary):
         from . import assistant_script_loop as script_loop
@@ -1046,6 +1077,34 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
     def script_tasks(ctx):
         return on_loop(chat_tasks(chat_id))
 
+    def inspect_data(ctx, path, purpose=None, project=None):
+        from hax_assistant.custom import workbench
+        from hax_assistant.custom.access import _hidden_in_home
+        folder = projects.dir_for(where(project))
+        if not isinstance(path, str) or not os.path.isabs(path) or _hidden_in_home(path) or not os.path.exists(path):
+            raise ValueError("give the absolute path of an existing file or folder of the user's data")
+        if custom_programs.unregistered(folder, [path]):
+            raise ValueError(custom_programs.NOT_REGISTERED.format(path=path))
+        return workbench.inspect_data(path)
+
+    def read_hax_source(ctx, pattern=None, path=None, start=None, end=None, glob=None, purpose=None):
+        from hax_assistant.custom import workbench
+        if pattern:
+            return workbench.search_source(pattern, glob or "**/*.py")
+        return workbench.read_source(path or "", start or 1, end)
+
+    def run_snippet(ctx, task_id, code, purpose):
+        from hax_assistant.custom import snippet
+        from . import assistant_script_loop as script_loop
+        out = on_loop(script_loop.run_snippet(str(task_id), chat_id, code, str(purpose or "")))
+        shown = snippet.pngs(out["scratch_folder"], [f["path"] for f in out.get("files_changed") or []])
+        if shown and ctx is not None and getattr(ctx, "vision", False):       # as view_map shows its views
+            ctx.scratch.setdefault("images", []).append((f"PNG files written by snippet {out['snippet']}: "
+                                                         + ", ".join(n for n, _ in shown),
+                                                         [("image/png", data) for _, data in shown]))
+            out["images"] = f"{len(shown)} PNG file(s) follow in the next message"
+        return out
+
     def read_custom_job(ctx, job):
         j = manager.get(job)
         if j is None and project_id:
@@ -1081,6 +1140,7 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
         "A new request, even a follow-up of a script that worked, is a new script: omit task_id (a task_id of a "
         "task that already worked, or of a different program, starts a new task anyway)")}
     note_arg = {"type": "string", "description": "for a next version: what you changed and why, in one sentence"}
+    purpose_arg = {"type": "string", "description": "what you want to find out, in a few words (shown to the user)"}
     proj = {"type": "string", "description": "the GUI project (name or id); omit for the chat's project"}
     listing = [
         Tool(spec("list_custom_programs", "The built-in metadata operations (split, filter, sample, merge particle "
@@ -1099,23 +1159,20 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
     if not enabled:
         return listing
     return [
-        Tool(spec("propose_script", "Propose a Python script for something hax cannot do, as a custom program of the "
-                                    "project. The user sees a card with the method, inputs, outputs, what it may read "
-                                    "and write, and the code; their approval covers this task's ENVELOPE: the program "
-                                    "and its goal, the inputs with their paths, the outputs in kind and number, "
-                                    "network, GPU and limits. It then runs as the task's ONE job: when an attempt "
-                                    "fails you read the error and submit the next version with this task_id, and it "
-                                    "runs at once in the same job — fix or rewrite the code as a developer would, "
-                                    "until it works. Say what you changed (change_note). Changing the envelope waits "
-                                    "for the user's click. If it cannot work, call give_up_script. State in each "
-                                    "output's expect the results the user's request implies (one mask per decoded "
-                                    "state: a folder output with files_as the states input and each a mask with "
-                                    "their box): a version passes only when they are met, and you then check the "
-                                    "result and call accept_result. " + CONTRACT,
+        Tool(spec("propose_script", "Propose a Python script as a custom program of the project, for something hax "
+                                    "cannot do. Without code, give a plan: the user approves the goal, inputs, "
+                                    "outputs with their expected results, and limits, and you then write and test the "
+                                    "code in the task's job. The user's click approves the task's ENVELOPE (program "
+                                    "and goal, inputs with paths, outputs in kind and number with their expect, "
+                                    "network, GPU, limits); every next version inside it runs at once as the next "
+                                    "attempt of the same job (task_id, change_note); a change of the envelope waits for "
+                                    "a click. " + CONTRACT,
                   {"declaration": decl_schema, "code": {"type": "string", "description": "the whole script.py"},
+                   "plan": {"type": "string", "description": "instead of code, for a new task: the method as a few "
+                                                             "short lines"},
                    "inputs": {"type": "object", "description": "input name -> absolute path (two for half_maps)"},
                    "params": {"type": "object", "description": "param name -> value"},
-                   "task_id": task_arg, "change_note": note_arg, "project": proj}, ["declaration", "code"]),
+                   "task_id": task_arg, "change_note": note_arg, "project": proj}, ["declaration"]),
              propose_script),
         Tool(spec("propose_command", "Propose one shell command line as a custom program (same approval card as "
                                      "propose_script). Use {input}, {param} and {output_path} placeholders.",
@@ -1142,6 +1199,28 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
                                     "sees it on the card. Use it instead of answering without a next version.",
                   {"task_id": {"type": "string"}, "reason": {"type": "string", "description": "why, plainly"}},
                   ["task_id", "reason"]), give_up_script),
+        Tool(spec("inspect_data", "Look at a data file or folder of the user's (the data a script may read): "
+                                  "particle metadata (columns, rows, first rows, image stacks), a map or mask (box, "
+                                  "voxel size, statistics, whether it looks hard-masked), a .npy, a folder, text. "
+                                  "Read-only; use it before writing a script that reads the data.",
+                  {"path": {"type": "string", "description": "absolute path"}, "purpose": purpose_arg,
+                   "project": proj}, ["path"]), inspect_data),
+        Tool(spec("read_hax_source", "Read the installed hax package's Python source: search it with pattern (a "
+                                     "regular expression; glob narrows the files), or read path (relative to the "
+                                     "package, e.g. utils/fsc.py) from line start to end; no argument lists the "
+                                     "package. Use it to see how hax computes something a script must reproduce or "
+                                     "reuse (program_reference gives a program's arguments). Read-only.",
+                  {"pattern": {"type": "string"}, "glob": {"type": "string"}, "path": {"type": "string"},
+                   "start": {"type": "integer"}, "end": {"type": "integer"}, "purpose": purpose_arg}, []),
+             read_hax_source),
+        Tool(spec("run_snippet", "Run a few lines of Python for an APPROVED script task of this chat, to try "
+                                 "something before or while writing its script: it reads what the task's script may "
+                                 "read (and the outputs of its attempts), writes only the task's scratch folder (kept "
+                                 "between snippets; its working folder), has no network and no GPU, and stops after "
+                                 "two minutes. Returns its exit code, the end of its output and the files it wrote. "
+                                 "It counts in the task's run time; scratch is never an output.",
+                  {"task_id": {"type": "string"}, "code": {"type": "string", "description": "Python code"},
+                   "purpose": purpose_arg}, ["task_id", "code", "purpose"]), run_snippet),
     ] + listing
 
 
@@ -1222,7 +1301,7 @@ async def _settle_launched(job_id: str) -> dict[str, Any]:
 
 
 def _success_turn(chat_id: str | None, project_id: str | None, job: dict[str, Any], depth: int,
-                  head: str | None = None) -> None:
+                  head: str | None = None, note: str | None = None) -> None:
     """The model hears that a run it was following worked and goes on with the user's request (bounded); ``head``:
     the server's line that opens its message (how a script task's result was accepted), said alone without a model."""
     from . import assistant_continue
@@ -1243,7 +1322,8 @@ def _success_turn(chat_id: str | None, project_id: str | None, job: dict[str, An
         return
     prompt = (f"[automatic: a run you were following has succeeded] The job {job['id']} of {job['program']} "
               f"(“{job.get('name')}”) succeeded. Its output checks: {json.dumps(_checks(job))}.\nSay briefly what it "
-              "produced and go on with the user's request above if something is left to do; do not run it again.")
+              "produced and go on with the user's request above if something is left to do; do not run it again."
+              + (f"\nYour note for this moment: {note}" if note else ""))
     rec = {"chat_id": chat_id, "project_id": project_id, "depth": depth, "note": "go on after the run",
            "followed": [job["id"]], **({"head": head} if head else {})}
     from . import assistant_monitor
@@ -1327,11 +1407,37 @@ def refresh_lines(job_id: str) -> None:
             events.publish({"kind": "chat", "chat_id": chat_id})
 
 
-def after_turn(chat_id: str | None, started: list | None, followed: list | None = None) -> None:
+NO_CARD = ("No script card was created in this turn, so nothing waits for your approval and nothing ran from one: "
+           "the reply above is mistaken about that.")
+_CLAIM = re.compile(r"\b(approve|approval|click)\b[^.\n]{0,80}\bcard\b|\bcard\b[^.\n]{0,80}\b(waits?|waiting|is below|"
+                    r"below|at the end|is ready|asks)\b|\bwaiting for your (approval|click)\b", re.I)
+_DENY = re.compile(r"\b(no|not|nothing|never|without|none)\b|n't\b", re.I)
+
+
+def claims_a_card(text: str) -> bool:
+    """Whether a reply says a card or an approval waits for the user (a sentence that denies it does not count)."""
+    return any(_CLAIM.search(s) and not _DENY.search(s) for s in re.split(r"(?<=[.!?\n])\s+", text or ""))
+
+
+def alive_task(chat_id: str | None) -> str | None:
+    """The newest task of the chat whose job is alive (a turn may work on it), or None."""
+    from . import assistant_script_loop as loop
+    found = sorted((t for t in _load().values() if chat_id and t.get("chat_id") == chat_id and loop.is_loop(t)
+                    and t.get("job_id")), key=lambda t: t.get("created") or "")
+    return next((t["id"] for t in reversed(found) if loop.alive(t)), None)
+
+
+def after_turn(chat_id: str | None, started: list | None, followed: list | None = None,
+               reply: str | None = None) -> None:
     """When a chat turn ends: a server line for each run it started (else for the run it followed), and the
-    failures the model read in the turn but did not resubmit are closed with a line (no new turn)."""
+    failures the model read in the turn but did not resubmit are closed with a line (no new turn). A ``reply``
+    that says a card waits when none of the chat's tasks waits for a click gets a line saying so."""
     if not chat_id:
         return
+    if reply and claims_a_card(reply) and not any(
+            t.get("chat_id") == chat_id and t.get("status") in ("awaiting", "paused") and t.get("mid")
+            for t in _load().values()):
+        _say(chat_id, NO_CARD)
     from . import assistant_script_loop as loop
     latest: dict[str, str] = {}                      # one line per task (its latest run), one per other job
     for job_id in started or followed or []:
