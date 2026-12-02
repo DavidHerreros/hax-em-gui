@@ -27,8 +27,8 @@ def _msgs(cid):
     return chat_store.manager.get(cid)["messages"]
 
 
-def _blocks(cid):
-    return [m for m in _msgs(cid) if m.get("posted") == "work"]
+def _blocks(cid):                                   # a block that moved under its card left an empty place
+    return [m for m in _msgs(cid) if m.get("posted") == "work" and m["work"]]
 
 
 def _texts(cid):
@@ -87,9 +87,9 @@ def test_three_attempts_make_one_block_and_one_message(client, run, proj, script
     assert "IndexError" in texts[1] and "ZeroDivisionError: division by zero" in next(
         x for x in texts if x.startswith("Attempt 2 failed"))                             # the real error line
     assert all(len(x) <= loop.STEP_CHARS for x in texts)
-    # the block sits where the loop started, right after the approved card (now a stub); the live card is below it
-    kinds = ["stub" if m.get("stub") else m.get("posted") for m in _msgs(cid)]
-    assert kinds[:2] == ["stub", "work"] and kinds.count("script") == 1 and kinds.index("script") > 1, kinds
+    # the block sits right under its card, and the two stay together
+    kinds = ["stub" if m.get("stub") else m.get("posted") for m in _msgs(cid) if not m.get("moved")]
+    assert kinds[:2] == ["script", "work"] and kinds.count("script") == 1, kinds
 
 
 def test_the_block_survives_a_restart_and_goes_on_in_place(client, run, proj, scripts_on, particles, model,
@@ -112,7 +112,7 @@ def test_the_block_survives_a_restart_and_goes_on_in_place(client, run, proj, sc
     _settle(run)
     after = _blocks(cid)
     assert assistant_scripts.get(tid)["status"] == "succeeded" and len(_jobs(proj["id"])) == 1
-    assert len(after) == 1 and after[0]["id"] == before[0]["id"]                  # the same block, in place
+    assert len(after) == 1                                                        # the same block (with its card)
     n = len(before[0]["work"]["steps"])
     assert after[0]["work"]["steps"][:n] == before[0]["work"]["steps"]             # its steps kept
     assert _in_order(_texts(cid), ["Paused: the assistant's model", "Resumed by you", "Reading the error of attempt 1",

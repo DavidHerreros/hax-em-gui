@@ -15,6 +15,7 @@ place keeps a one-line stub), so there is one live card per task, where the user
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import logging
@@ -40,6 +41,7 @@ POLL_S = 2.0
 OUTCOME_WAIT_S, OUTCOME_POLL_S = 30.0, 0.5    # a run a tool started is waited for this long inside the turn
 LINES_FILE = "assistant_script_lines.json"    # job id -> the chat lines that state its outcome
 STUB = "This task continues in the card below — revision {rev}."
+MOVED = "This task's working steps continue below its card."     # a block's old place (not shown)
 OUT_OF_DATE = "This card is out of date: the current proposal is revision {rev}, in the card at the end of the chat."
 NOT_YET = ("It has not finished. Its result will arrive as a later message in this chat: do not describe it as a "
            "success or say it works; only a result with status succeeded is a success.")
@@ -122,7 +124,13 @@ def check(project_id: str, decl: dict, code: str, values: dict, params: dict) ->
         code = custom.check_code(decl, code)
     except custom.DeclarationError as e:
         raise ScriptError("; ".join(e.problems)) from None
+    from hax_assistant.custom import run as launcher
+    try:                                             # the launcher must be able to take every declared option
+        launcher._parser(decl)
+    except (argparse.ArgumentError, ValueError) as e:
+        raise ScriptError(f"the program's launcher cannot take its options ({e}): rename that input or param") from None
     values = {k: v for k, v in (values or {}).items() if v not in (None, "", [])}
+    invented([v for vs in values.values() for v in (vs if isinstance(vs, list) else [vs])])
     unknown = set(values) - {i["name"] for i in decl["inputs"]}
     if unknown:
         raise ScriptError(f"values for undeclared inputs: {', '.join(sorted(unknown))}")
@@ -183,10 +191,12 @@ def _end_after(msgs: list) -> int:
     return len(own) + (1 if own and own[-1].get("role") == "user" else 0)
 
 
-def _at_end(msgs: list, mid: str) -> bool:
-    """The posted message ``mid`` is the last message of the chat as saved (the browser's order), and stays the last
-    when the reply in progress is saved (the browser puts that reply before it)."""
-    last = msgs[-1] if msgs else {}
+def _at_end(msgs: list, mid: str, then: str | None = None) -> bool:
+    """The posted message ``mid`` is the last message of the chat as saved (the browser's order), or the last but
+    ``then`` (the task's working block, under its card), and stays so when the reply in progress is saved (the
+    browser puts that reply before them)."""
+    k = len(msgs) - (1 if then and msgs and isinstance(msgs[-1], dict) and msgs[-1].get("id") == then else 0)
+    last = msgs[k - 1] if k > 0 else {}
     return (isinstance(last, dict) and last.get("posted") and last.get("id") == mid
             and int(last.get("after") or 0) >= _end_after(msgs))
 
@@ -202,9 +212,9 @@ def _post(task_id: str) -> None:
         cid, rev = task["chat_id"], len(task["proposals"])
         msg = {"content": _summary(task), "script": {"task_id": task_id, "status": task["status"], "rev": rev}}
         msgs = (chat_store.manager.get(cid) or {}).get("messages") or []
-        live = task.get("mid")
+        live, block = task.get("mid"), (task.get("work") or {}).get("mid")
         there = bool(live) and any(isinstance(m, dict) and m.get("posted") and m.get("id") == live for m in msgs)
-        if there and _at_end(msgs, live):
+        if there and _at_end(msgs, live, block):
             chat_store.manager.patch_posted(cid, live, **msg)
         else:
             live = uuid.uuid4().hex[:12]
@@ -212,6 +222,13 @@ def _post(task_id: str) -> None:
                                              "after": _end_after(msgs), **msg}) is None:
                 return                              # the chat is gone
             update(task_id, lambda t: t.__setitem__("mid", live))
+            old = next((m for m in msgs if isinstance(m, dict) and m.get("posted") == "work" and m.get("id") == block
+                        and m.get("work")), None)
+            if old is not None:                     # its working block comes down with it, right under it
+                moved = uuid.uuid4().hex[:12]
+                chat_store.manager.post(cid, {**old, "id": moved, "after": _end_after(msgs)})
+                chat_store.manager.patch_posted(cid, block, work=None, content=MOVED, moved={"task_id": task_id})
+                update(task_id, lambda t: t["work"].__setitem__("mid", moved))
         stub = {"content": STUB.format(rev=rev), "script": None, "stub": {"task_id": task_id, "rev": rev}}
         for m in msgs:                              # one live card per task: every other card of it is a stub
             if isinstance(m, dict) and m.get("posted") == "script" and m.get("id") != live and (
@@ -227,6 +244,7 @@ def public(task: dict[str, Any]) -> dict[str, Any]:
     s = settings_store.scripts()
     if loop.is_loop(task):
         return {**task, **loop.card(task), "attempts": [], "mode": s["scripts_approval"],
+                "can_restart": bool(task.get("setup_failed")) and task["status"] == "failed" and not loop.alive(task),
                 "enabled": s["scripts_enabled"], "max_revisions": 0, "tidy_failed": False,
                 "gpus": [{**g, "label": custom_programs.gpu_label(g)} for g in custom_programs.gpu_options()]
                 if not task.get("job_id") and any(p.get("gpu_needed") for p in task["proposals"]) else []}
@@ -306,6 +324,37 @@ def _request(chat_id: str | None) -> str:
     last = next((m for m in reversed(msgs) if isinstance(m, dict) and m.get("role") == "user" and not m.get("posted")),
                 None)
     return str((last or {}).get("shown") or (last or {}).get("content") or "")[:2000]
+
+
+def invented(paths: list) -> None:
+    """ScriptError (with how to find a real path) when a path holds the remote model's invented-path marker."""
+    from hax_assistant.llm.anonymize import INVENTED
+    bad = next((p for p in paths if isinstance(p, str) and INVENTED in p), None)
+    if bad:
+        raise ScriptError(f"{bad!r} is not a path you were given: the part {INVENTED} stands for a folder or file name "
+                          "you made up. Use a path from a tool result: inspect_data on a folder you know lists its "
+                          "files, list_jobs gives each job's run folder, read_custom_job gives a custom job's log")
+
+
+async def _restart(task_id: str) -> None:
+    """The user's Start again: a task whose job ended before any attempt ran (its setup failed) gets a fresh job,
+    only when its approved proposal passes the check now; otherwise the chat says what must change."""
+    from . import assistant_script_loop as loop
+    task = get(task_id)
+    if not loop.is_loop(task) or task["status"] != "failed" or loop.alive(task) or not task.get("setup_failed"):
+        raise ScriptError("only a task whose job ended before any attempt ran can start again")
+    prop = next((p for p in reversed(task["proposals"]) if p.get("state") == "approved"), None)
+    try:
+        if prop is None:
+            raise ScriptError("it has no approved proposal")
+        check(task["project_id"], prop["decl"], prop["code"], prop["values"], prop["params"])
+    except ScriptError as e:
+        _say(task["chat_id"], f"**The script task cannot start again as it is:** {e}. Ask the assistant for a "
+                              "corrected proposal (it comes as a new card).")
+        raise ScriptError(f"it cannot start again as it is: {e}") from None
+    update(task_id, lambda t: (t.pop("work", None), t.pop("setup_failed", None), t.pop("setup_log", None),
+                               t.pop("revise", None), t.update(status="running", message="Starting again…")))
+    await loop.start_job(task_id, prop["n"])
 
 
 def _not_a_revision(task: dict[str, Any], decl: dict[str, Any]) -> str | None:
@@ -454,6 +503,15 @@ async def decide(task_id: str, choice: str, gpu: str | None = None, rev: int | N
             if job and job["status"] in ACTIVE:
                 await manager.cancel(jid)
         _post(task_id)
+        return public(get(task_id))
+    if choice == "restart":
+        await _restart(task_id)
+        return public(get(task_id))
+    if choice == "stop_attempt":
+        loop.stop_attempt(task_id, "from the card", by="user")
+        return public(get(task_id))
+    if choice == "stop_snippet":
+        loop.stop_snippet(task_id)
         return public(get(task_id))
     if choice in ("resume", "accept"):
         if rev is not None and rev != len(task["proposals"]):
@@ -742,28 +800,39 @@ async def _loop_revision_turn(task_id: str) -> None:
     if task is None or not task.get("revise") or task["status"] != "running" or not loop.alive(task):
         return
     before, replaced, asked = len(task["proposals"]), task.get("replaced_by"), task["revise"].get("queued")
+    if task["revise"].get("checkin"):
+        await _checkin_turn(task_id)
+        return
     review, first = task["revise"].get("review"), not task.get("attempts")
     rec = {"chat_id": task["chat_id"], "project_id": task["project_id"], "depth": 0, "max_steps": loop.TASK_ROUNDS,
            "note": "check the result" if review else "write the script" if first else "fix the script",
            "followed": [task["job_id"]]}
     loop.work(task_id, f"Checking the result of attempt {review}" if review else "Writing the first version"
               if first else f"Reading the error of attempt {task['attempts'][-1]['n']}", "read")
-    ran, reply = False, {}
+    ran, reply, stop = False, {}, threading.Event()
+    loop._turn_cancels[task_id] = stop               # ended at once when the job ends without a result
     try:
         prompt = _review_prompt(task, review) if review else _first_prompt(task) if first else _loop_prompt(task)
         ran = await assistant_continue._turn(rec, prompt, reply=reply,
                                              on_tool=lambda name, args: loop.tool_step(task_id, name, args),
-                                             on_note=lambda text: loop.work(task_id, f"The assistant: {text}", "model"))
+                                             on_note=lambda text: loop.work(task_id, f"The assistant: {text}", "model"),
+                                             cancel=stop)
     finally:                                         # this turn's request only: the turn may have queued the next
+        loop._turn_cancels.pop(task_id, None)
         task = update(task_id, lambda t: t.pop("revise", None) if (t.get("revise") or {}).get("queued") == asked
                       else None)
     said = "\n\n".join(x for x in [reply.get("text") or ""] + reply.get("notes", []) if x.strip())
-    if said:
-        loop.work(task_id, f"The assistant: {said}", "model")
     if task is None:
         return
+    job = loop.job_of(task)
+    over = not loop.alive(task) and not (job and job["status"] == "succeeded") and task["status"] != "succeeded"
+    if said and not over:
+        loop.work(task_id, f"The assistant: {said}", "model")
     last = (task.get("attempts") or [{}])[-1]
-    if not ran and task["status"] == "running":      # the model could not be run: a pause, not a spin
+    if over:                                         # its job is over: what it said reaches the user as a message
+        if said:
+            _say(task["chat_id"], said)
+    elif not ran and task["status"] == "running":    # the model could not be run: a pause, not a spin
         loop._pause(task, "the assistant's model could not be run for its revision"
                     + (f" ({reply['error'][:200]})" if reply.get("error") else ""))
     elif task.get("replaced_by") != replaced:        # the model moved to another program: this job ends
@@ -784,6 +853,56 @@ async def _loop_revision_turn(task_id: str) -> None:
         if said:
             _say(task["chat_id"], said)
         _post(task_id)
+
+
+async def _checkin_turn(task_id: str) -> None:
+    """A check-in on the running attempt that looks stuck: the model reads its state, log and stack and decides with
+    keep_waiting or stop_attempt (neither: it keeps running). It counts as a revision of the budget."""
+    from . import assistant_continue
+    from . import assistant_script_loop as loop
+    task = get(task_id)
+    n, asked = task["revise"]["checkin"], task["revise"].get("queued")
+    a = task["attempts"][n - 1] if 0 < n <= len(task.get("attempts") or []) else {}
+    kept = a.get("kept_waiting")
+    sig = loop._watch.get(task_id)
+    if a.get("outcome") != "running" or not sig or sig.get("attempt") != n:
+        update(task_id, lambda t: t.pop("revise", None) if (t.get("revise") or {}).get("queued") == asked else None)
+        return                                       # it ended meanwhile: nothing to check
+    loop.work(task_id, f"Checking in on attempt {n}: {loop.plain(sig)}", "read")
+    stack = await loop.capture_stack(task_id, n)
+    loop.work(task_id, f"Stack of attempt {n}", "stack", detail={"code": stack, "output": ""})
+    rec = {"chat_id": task["chat_id"], "project_id": task["project_id"], "depth": 0, "max_steps": loop.TASK_ROUNDS,
+           "note": "check on the running attempt", "followed": [task["job_id"]]}
+    reply, stop = {}, threading.Event()
+    loop._turn_cancels[task_id] = stop
+    try:
+        await assistant_continue._turn(rec, _checkin_prompt(task, n, sig, stack), reply=reply,
+                                       on_tool=lambda name, args: loop.tool_step(task_id, name, args),
+                                       on_note=lambda text: loop.work(task_id, f"The assistant: {text}", "model"),
+                                       cancel=stop)
+    finally:
+        loop._turn_cancels.pop(task_id, None)
+        task = update(task_id, lambda t: (t.pop("revise", None) if (t.get("revise") or {}).get("queued") == asked
+                                          else None, t.__setitem__("budget", {**loop.budget(t), "used_turns":
+                                                                              loop.budget(t)["used_turns"] + 1})))
+    if task is not None and not (task["attempts"][n - 1].get("stop_requested")
+                                 or task["attempts"][n - 1].get("kept_waiting") != kept):
+        loop.work(task_id, f"Check-in on attempt {n}: no decision, so it keeps running", "step")
+
+
+def _checkin_prompt(task: dict[str, Any], n: int, sig: dict, stack: str) -> str:
+    from . import assistant_script_loop as loop
+    tail = "\n".join(loop.error_tail(loop.job_of(task), n).splitlines()[-40:])
+    return (f"[automatic: attempt {n} of your script task {task['id']} is still running: check on it] It has run "
+            f"{loop._ago(sig['elapsed'])} of its time limit of {loop._ago(sig['limit'])}"
+            + (f" (your estimate: {loop._ago(sig['expected'])})" if sig.get("expected") else " (no estimate given)")
+            + f".\nIts state: {loop.plain(sig)}. Last output {loop._ago(sig['since'])} ago; CPU {sig['cpu_text']}; "
+            f"its output folder holds {sig['files']} files ({sig['bytes']} bytes), {sig['new_files']} new since it "
+            f"started.\nThe end of its log:\n```\n{tail or '(nothing)'}\n```\nIts stack now (all threads, most "
+            f"recent call first):\n```\n{stack}\n```\nDecide with exactly one tool: keep_waiting(task_id "
+            f"\"{task['id']}\", reason) when it makes progress or needs the time, or stop_attempt(task_id, reason) "
+            "when it hangs or will not finish usefully; the job then waits for your next version. "
+            f"({loop.budget_text(task)}.)")
 
 
 def _first_prompt(task: dict[str, Any]) -> str:
@@ -1081,6 +1200,7 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
         from hax_assistant.custom import workbench
         from hax_assistant.custom.access import _hidden_in_home
         folder = projects.dir_for(where(project))
+        invented([path])
         if not isinstance(path, str) or not os.path.isabs(path) or _hidden_in_home(path) or not os.path.exists(path):
             raise ValueError("give the absolute path of an existing file or folder of the user's data")
         if custom_programs.unregistered(folder, [path]):
@@ -1092,6 +1212,27 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
         if pattern:
             return workbench.search_source(pattern, glob or "**/*.py")
         return workbench.read_source(path or "", start or 1, end)
+
+    def mine(task_id):
+        from . import assistant_script_loop as script_loop
+        task = get(str(task_id))
+        if task is None or task.get("chat_id") != chat_id or not script_loop.is_loop(task):
+            raise ValueError(f"there is no script task {task_id} in this chat")
+        return script_loop
+
+    async def on_the_loop(f, *a, **k):                # chat and store writes happen on the event loop
+        return f(*a, **k)
+
+    def keep_waiting(ctx, task_id, reason):
+        return on_loop(on_the_loop(mine(task_id).keep_waiting, str(task_id), str(reason or "")))
+
+    def stop_attempt(ctx, task_id, reason):
+        on_loop(on_the_loop(mine(task_id).stop_attempt, str(task_id), str(reason or ""), by="assistant"))
+        return {"status": "stopping", "note": "That attempt alone stops (it fails as stopped by you, the assistant); "
+                                              "the job waits for your next version."}
+
+    def attempt_status(ctx, task_id):
+        return on_loop(mine(task_id).attempt_status(str(task_id)))
 
     def run_snippet(ctx, task_id, code, purpose):
         from hax_assistant.custom import snippet
@@ -1105,7 +1246,7 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
             out["images"] = f"{len(shown)} PNG file(s) follow in the next message"
         return out
 
-    def read_custom_job(ctx, job):
+    def read_custom_job(ctx, job, log_lines=None):
         j = manager.get(job)
         if j is None and project_id:
             j = next((x for x in manager.list_for_project(project_id) if x.get("name") == job), None)
@@ -1117,8 +1258,14 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
             a = next((x for x in rec.get("attempts") or [] if x.get("n") == rec.get("candidate")), {})
             rec = {**rec, "outputs": a.get("outputs"), "summary": a.get("summary"),
                    "output_folder": f"{j['workdir']}/{a.get('output_dir')}"}
+        k = max(1, min(int(log_lines or LOG_LINES), 1000))
+        attempts = [{x: a.get(x) for x in ("n", "version", "passed", "reasons", "summary", "review", "output_dir")}
+                    for a in (rec.get("attempts") or [])[-10:]]
         return {"job": j["id"], "status": j["status"], "gpu": f"GPU {j['gpu']}" if j.get("gpu") else "none (CPU)",
-                "outputs": rec.get("outputs"), "log_tail": log_tail(j),
+                "run_folder": j.get("workdir"), "outputs": rec.get("outputs"),
+                "log_tail": "\n".join(manager.tail(j["id"], k))[-LOG_BYTES:],
+                "record": {x: rec.get(x) for x in ("state", "passed", "candidate", "refused", "crashed", "reasons")
+                           if rec.get(x) is not None} | ({"attempts": attempts} if attempts else {}),
                 **({"result_under_review": {"attempt": rec.get("candidate"), "summary": rec.get("summary"),
                                             "output_folder": rec.get("output_folder")}}
                    if rec.get("state") == "review" else {}),
@@ -1147,9 +1294,13 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
                                           "sets), the saved tools and the project's approved custom programs: name, "
                                           "inputs, params, outputs. Prefer a built-in, then a saved tool, then a new "
                                           "script. Read-only.", {"project": proj}, []), list_custom_programs),
-        Tool(spec("read_custom_job", "A custom program's job: status, the output checks and the end of its log "
-                                     "(bounded). Read-only.",
-                  {"job": {"type": "string", "description": "job id or name"}}, ["job"]), read_custom_job),
+        Tool(spec("read_custom_job", "A custom program's job, by its id or name (never guess its paths): status, "
+                                     "run folder, the output checks, its results record (attempts, why each failed, "
+                                     "a refusal or crash) and the end of its log (log_lines, at most 1000). "
+                                     "Read-only.",
+                  {"job": {"type": "string", "description": "job id or name"},
+                   "log_lines": {"type": "integer", "description": "how many last lines of its log (default 200)"}},
+                  ["job"]), read_custom_job),
         Tool(spec("script_tasks", "This chat's script tasks as the server records them: id, title, status, revision, "
                                   "the attempts in its job, the budget left, and where each card is. Use it to answer "
                                   "whether a card waits for the user; a card that waits for approval and is no longer "
@@ -1199,6 +1350,17 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
                                     "sees it on the card. Use it instead of answering without a next version.",
                   {"task_id": {"type": "string"}, "reason": {"type": "string", "description": "why, plainly"}},
                   ["task_id", "reason"]), give_up_script),
+        Tool(spec("attempt_status", "How the running attempt of a script task is doing: its state (working, busy "
+                                    "and silent, idle, long), seconds since its last output, CPU use, files written, "
+                                    "the end of its log and its stack now. Read-only.",
+                  {"task_id": {"type": "string"}}, ["task_id"]), attempt_status),
+        Tool(spec("keep_waiting", "At a check-in: let the running attempt go on (it makes progress or needs the time).",
+                  {"task_id": {"type": "string"}, "reason": {"type": "string", "description": "why, in a sentence"}},
+                  ["task_id", "reason"]), keep_waiting),
+        Tool(spec("stop_attempt", "Stop the running attempt of a script task alone (it hangs, or will not finish "
+                                  "usefully): it fails as stopped, and its job waits for your next version.",
+                  {"task_id": {"type": "string"}, "reason": {"type": "string", "description": "why, in a sentence"}},
+                  ["task_id", "reason"]), stop_attempt),
         Tool(spec("inspect_data", "Look at a data file or folder of the user's (the data a script may read): "
                                   "particle metadata (columns, rows, first rows, image stacks), a map or mask (box, "
                                   "voxel size, statistics, whether it looks hard-masked), a .npy, a folder, text. "
@@ -1218,7 +1380,9 @@ def tools(loop: asyncio.AbstractEventLoop, cancel, project_id: str | None, chat_
                                  "read (and the outputs of its attempts), writes only the task's scratch folder (kept "
                                  "between snippets; its working folder), has no network and no GPU, and stops after "
                                  "two minutes. Returns its exit code, the end of its output and the files it wrote. "
-                                 "It counts in the task's run time; scratch is never an output.",
+                                 "It counts in the task's run time; scratch is never an output. Its result stays in "
+                                 "your context, so running the same check again is never needed (the same code is "
+                                 "not run twice).",
                   {"task_id": {"type": "string"}, "code": {"type": "string", "description": "Python code"},
                    "purpose": purpose_arg}, ["task_id", "code", "purpose"]), run_snippet),
     ] + listing
@@ -1241,7 +1405,7 @@ async def chat_tasks(chat_id: str | None) -> dict[str, Any]:
         t = get(tid)
         msgs = (chat_store.manager.get(chat_id) or {}).get("messages") or []
         cards = _cards_of(msgs, tid)
-        at_end = bool(t.get("mid")) and _at_end(msgs, t["mid"])
+        at_end = bool(t.get("mid")) and _at_end(msgs, t["mid"], (t.get("work") or {}).get("mid"))
         card = "at the end of the chat" if at_end else "above in the chat"
         if (t["status"] == "awaiting" and not at_end) or [m["id"] for m in cards] != ([t.get("mid")] if t.get("mid")
                                                                                        else []):

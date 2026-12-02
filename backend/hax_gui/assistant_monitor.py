@@ -314,11 +314,11 @@ def _run_review(messages: list[dict], interaction: ReviewInteraction, tools: lis
     for ev in assistant_bridge.stream_events(messages, grounded=False, interaction=interaction, tools=tools,
                                              **({"project_notes": known} if known else {}),
                                              **({"max_steps": max_steps} if max_steps else {})):
+        if ev.get("type") == "content":             # kept even when the turn is stopped right after it
+            text.append(ev.get("delta") or "")
         if cancel.is_set():
             break
-        if ev.get("type") == "content":
-            text.append(ev.get("delta") or "")
-        elif ev.get("type") == "tool":
+        if ev.get("type") == "tool":
             calls.append({"name": ev.get("name"), "args": ev.get("args") or {}})
             if on_tool is not None:                 # told before the tool runs
                 on_tool(calls[-1]["name"], calls[-1]["args"])

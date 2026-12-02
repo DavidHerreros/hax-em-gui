@@ -70,8 +70,8 @@ def _begin(run, s, be, cid, proj):
     return _start(run, s, be, cid, proj, PER_STATE, None)
 
 
-def _blocks(cid):
-    return [m for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "work"]
+def _blocks(cid):                                   # a block that moved under its card left an empty place
+    return [m for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "work" and m["work"]]
 
 
 def _steps(cid):

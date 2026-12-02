@@ -4,6 +4,7 @@ settings, approve a script, or save or hide a tool; no assistant tool can."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -21,8 +22,9 @@ NETWORK_WARNING = ("A script with the network can send out anything it can read 
 
 
 def _status() -> dict[str, Any]:
+    from .. import assistant_script_tidy
     return {**settings_store.scripts(), "sandbox": custom_programs.sandbox_status(), "network_warning": NETWORK_WARNING,
-            "budget_range": settings_store.BUDGET_RANGE}
+            "budget_range": settings_store.BUDGET_RANGE, "scratch": assistant_script_tidy.scratch_usage()}
 
 
 class ScriptsSettings(BaseModel):
@@ -31,6 +33,7 @@ class ScriptsSettings(BaseModel):
     approval: str | None = None
     acknowledge_missing: bool = False
     tidy_failed: bool | None = None
+    scratch_cleanup: bool | None = None     # a script task's scratch files go when it ends
     budget_minutes: int | None = None       # a task's run time per approval, all attempts together
     budget_turns: int | None = None         # the model's revision turns per approval
 
@@ -61,6 +64,8 @@ def scripts_update(body: ScriptsSettings) -> dict[str, Any]:
         change.update(scripts_enabled=False, scripts_network=False, scripts_allow_degraded=False)
     if body.tidy_failed is not None:
         change["scripts_tidy_failed"] = bool(body.tidy_failed)
+    if body.scratch_cleanup is not None:
+        change["scripts_scratch_cleanup"] = bool(body.scratch_cleanup)
     for key, value in (("scripts_budget_minutes", body.budget_minutes), ("scripts_budget_turns", body.budget_turns)):
         if value is not None:
             lo, hi = settings_store.BUDGET_RANGE[key]
@@ -74,6 +79,24 @@ def scripts_update(body: ScriptsSettings) -> dict[str, Any]:
     if change:
         settings_store.update(change)
     return _status()
+
+
+@router.post("/api/assistant/scripts/scratch/clear", dependencies=[Depends(auth)])
+async def scripts_scratch_clear() -> dict[str, Any]:
+    """The user's "Clear scratch of finished tasks": the scratch of every ended task (never one whose job runs)."""
+    from .. import assistant_script_loop as loop
+    from .. import assistant_script_tidy
+    done = {"tasks": 0, "files": 0, "bytes": 0, "left": []}
+    for task in assistant_scripts._load().values():
+        if task.get("status") in ("running", "paused", "awaiting") or loop.alive(task) or \
+                not loop.scratch_root(task["id"]).exists():
+            continue
+        out = await asyncio.to_thread(assistant_script_tidy.remove_scratch, task["id"], "user")
+        if out["refused"]:
+            done["left"].append(f"{task['id']}: {out['refused']}")
+        else:
+            done.update(tasks=done["tasks"] + 1, files=done["files"] + out["removed"], bytes=done["bytes"] + out["bytes"])
+    return {**done, "scratch": assistant_script_tidy.scratch_usage()}
 
 
 class DataFolder(BaseModel):

@@ -27,3 +27,6 @@ IMPROVEMENT_PLAN.md
 
 # IDE
 .idea
+
+# Review patches
+*.patch

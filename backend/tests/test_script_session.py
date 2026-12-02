@@ -50,7 +50,8 @@ def _tool(run, pid, cid, name, **args):
 
 
 def _steps(cid):
-    return [s for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "work" for s in m["work"]["steps"]]
+    return [s for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "work" and m["work"]
+            for s in m["work"]["steps"]]
 
 
 # ── part 1 ───────────────────────────────────────────────────────────────────
@@ -195,9 +196,9 @@ def test_snippets_are_refused_until_approved_and_bounded_after(client, run, proj
         run(loop.run_snippet(tid, other, "print(1)", "another chat"))
     captured = {}
     from hax_assistant import sandbox
-    real_run = sandbox.run
-    monkeypatch.setattr(sandbox, "run", lambda pol, argv, **kw: (captured.update(policy=pol, argv=argv),
-                                                                  real_run(pol, argv, **kw))[1])
+    real_start = sandbox.start
+    monkeypatch.setattr(sandbox, "start", lambda pol, argv, **kw: (captured.update(policy=pol, argv=argv),
+                                                                      real_start(pol, argv, **kw))[1])
     before = loop.budget(assistant_scripts.get(tid))["used_s"]
     out = run(loop.run_snippet(tid, cid, "import time; time.sleep(0.3); open('a.txt', 'w').write('x')", "a file"))
     pol, scratch = captured["policy"], loop.scratch_root(tid) / "scratch"
@@ -285,7 +286,7 @@ def test_inspect_plan_snippets_version_review_with_a_snippet_and_accept(client, 
                                                            "Snippet 3: check the candidate's files — exit 0"]
     assert snips[0]["detail"]["code"].startswith("print(open(") and "data_" in snips[0]["detail"]["output"]
     assert snips[2]["detail"]["output"].strip() == "['even.xmd', 'odd.xmd']"            # the review read it
-    assert (loop.scratch_root(tid) / "scratch" / "parity.txt").read_text() == "even, odd"
+    assert not loop.scratch_root(tid).exists()                                       # removed when it ended
     texts = [x["text"] for x in steps]
     assert texts[0] == "The plan is approved by your click: the code is written next, in this job"
     assert "Used inspect_data (path: " not in " ".join(texts)                         # before approval: no block

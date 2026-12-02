@@ -520,8 +520,11 @@ _DESTRUCTIVE = re.compile(
 # of one (where a relaunched step takes its place: see the test below); nothing else.
 _WF_ALLOWED = {"assistant_workflows.py": re.compile(r"wf_manager\.(save|validate|run|get|seed_state)\("),
                "assistant_continue.py": re.compile(r"wf_manager\.get\("),          # reads a workflow's status
-               # the one deletion the user approved: failed attempts of a script task, in _remove only (below)
-               "assistant_script_tidy.py": re.compile(r"(?<![\w.])manager\.delete\(jid\)|wf_manager\.(forget_job|list)\(")}
+               # the deletions the user approved: failed attempts of a script task (_remove) and one ended task's
+               # scratch folder (_scratch_walk, remove_scratch), both pinned below
+               "assistant_script_tidy.py": re.compile(r"(?<![\w.])manager\.delete\(jid\)|wf_manager\.(forget_job|list)\(|"
+                                                      r"os\.unlink\(name, dir_fd=fd\)|os\.rmdir\(name, dir_fd=fd\)|"
+                                                      r"os\.rmdir\(task_id, dir_fd=base_fd\)")}
 
 
 def test_assistant_paths_never_delete():
@@ -543,8 +546,10 @@ def test_assistant_paths_never_delete():
 
 
 def test_the_only_deletion_is_the_tidy_up_of_failed_attempts():
-    """Exactly one delete call on the assistant paths: manager.delete in assistant_script_tidy._remove, reached
-    through tidy(task_id, by) and nothing that takes a path or a job id."""
+    """The deleting calls on the assistant paths: manager.delete in assistant_script_tidy._remove, reached through
+    tidy(task_id, by), and the scratch removal (os.unlink/os.rmdir with directory descriptors) in _scratch_walk and
+    remove_scratch(task_id, by), called only when a task ends, at startup and from the Settings route; nothing takes a
+    path."""
     import ast
     import inspect
     from hax_gui import assistant_script_tidy
@@ -552,8 +557,15 @@ def test_the_only_deletion_is_the_tidy_up_of_failed_attempts():
     calls = [(fn.name, ast.unparse(c.func)) for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
              for c in ast.walk(fn) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
              and re.search(r"delete|rmtree|remove\b|unlink|rmdir|rename|forget", c.func.attr)]
-    assert sorted(calls) == [("_remove", "manager.delete"), ("_remove", "wf_manager.forget_job")], calls
+    assert sorted(calls) == [("_remove", "manager.delete"), ("_remove", "wf_manager.forget_job"),
+                             ("_scratch_walk", "os.rmdir"), ("_scratch_walk", "os.unlink"),
+                             ("remove_scratch", "os.rmdir")], calls
     assert list(inspect.signature(assistant_script_tidy.tidy).parameters) == ["task_id", "by"]
+    assert list(inspect.signature(assistant_script_tidy.remove_scratch).parameters) == ["task_id", "by"]
+    callers = sorted(f.relative_to(BACKEND).as_posix() for f in BACKEND.rglob("*.py")
+                     if "assistant_script_tidy.remove_scratch" in f.read_text())
+    assert callers == ["assistant_script_loop.py", "routes/custom.py"], callers
+    assert "rmtree" not in (BACKEND / "assistant_script_tidy.py").read_text()
     users = [f.relative_to(BACKEND).as_posix() for f in BACKEND.rglob("*.py")
              if re.search(r"assistant_script_tidy\.(tidy|_remove)\b", f.read_text())]
     assert users == ["assistant_scripts.py"]                       # tidy_attempts: _wait's success and the route

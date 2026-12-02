@@ -4,9 +4,10 @@
 // States, the buttons each offers, the revisions a per-task approval still covers, and that a chat's cards
 // come from its posted messages (so they survive switching chats and reloading).
 import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU, isCardStub, isLiveCard, stubText, attemptLine, budgetLine,
-         isWorkBlock, workState, resultLines, CHOICES, PLAN_NOTE }
+         isWorkBlock, workState, resultLines, CHOICES, PLAN_NOTE, scratchLine, clearedLine, duration }
   from "../hax_gui/frontend/js/views/scriptCardState.js";
 import { placeReply } from "../hax_gui/frontend/js/views/chatOrder.js";
+import { atEnd, keptInner, keptScroll } from "../hax_gui/frontend/js/views/chatScroll.js";
 import { outputsOfKind, defaultOutput, needsChoice, inputLabel } from "../hax_gui/frontend/js/views/customPorts.js";
 
 let failed = 0;
@@ -258,6 +259,49 @@ wb = workState(block("running", { steps: [{ at: "10:01:00", kind: "snippet", tex
                                             detail: { code: "print(1)", output: "<b>1</b>" } }] }));
 ok(wb.steps[0].detail.code === "print(1)" && wb.steps[0].detail.output === "<b>1</b>" && !wb.steps[0].warn
    && workState(block("running")).steps.every((x) => x.detail === null), "a snippet step's detail");
+
+// a running attempt can be stopped alone; a job that never ran an attempt can start again; the estimate is shown
+c = cardState(looped("running"));
+ok(c.canStopAttempt && c.canStop && CHOICES.stop_attempt === "Stop this attempt", "a running attempt: stop it alone");
+ok(!cardState(looped("running", { loop_attempts: [{ n: 1, version: 1, outcome: "failed" }] })).canStopAttempt,
+   "nothing running: no Stop this attempt");
+c = cardState(looped("failed", { job: { ...job, status: "failed" }, can_restart: true }));
+ok(JSON.stringify(c.buttons) === JSON.stringify(["restart"]) && CHOICES.restart === "Start again", "Start again");
+ok(cardState(looped("failed", { job: { ...job, status: "failed" } })).buttons.length === 0, "an ordinary failure: none");
+const timedDecl = { ...decl, needs: { expected_s: 150 } };
+c = cardState(task("awaiting", [{ ...prop(1, "awaiting", { plan: "x" }), decl: timedDecl }]));
+ok(c.expectedText === "expected to take about 3 min" && duration(45) === "45 s", "the model's estimate on the card");
+wb = workState(block("running", { attempt_running: true }));
+ok(wb.canStopAttempt && !wb.canStopSnippet && workState(block("running", { snippet_running: true })).canStopSnippet
+   && !workState(block("ended", { attempt_running: true })).canStopAttempt, "the block's stops");
+ok(scratchLine({ tasks: 2, bytes: 3 * 2 ** 20, orphans: 0, orphan_bytes: 0 }) === "Scratch now: 3.0 MB in 2 task(s)."
+   && scratchLine({ tasks: 0, bytes: 0, orphans: 1, orphan_bytes: 2 ** 20 }).includes("1.0 MB in 1 folder(s) not "
+   + "belonging to a known task (left as they are)"), "the scratch line in Settings");
+ok(clearedLine({ tasks: 1, files: 4, bytes: 2 ** 20, left: [] }) === "Cleared the scratch of 1 finished task(s): 4 "
+   + "entries, 1.0 MB.", "what a clear removed");
+
+// a task's card and its working block are the last two messages: a reply of the turn goes above the pair
+const pair = [{ role: "user", content: "a" }, { role: "assistant", posted: "script", id: "c", after: 2 },
+              { role: "assistant", posted: "work", id: "w", after: 2 }];
+ok(placeReply(pair, { role: "assistant", content: "r" }) === 1 && pair.map((m) => m.id || m.content).join() === "a,r,c,w",
+  "the reply lands above the card and its block");
+
+// a server update: the view jumps to the end only when the user was there, else the top element stays put
+const view = (scrollTop, scrollHeight, clientHeight = 500) => ({ scrollTop, scrollHeight, clientHeight });
+ok(atEnd(view(1450, 2000)) && atEnd(view(1500, 2000)) && !atEnd(view(1000, 2000)), "at the end within 80 px");
+ok(keptScroll({ scrollTop: 1500, atEnd: true, anchorRel: 0 }, { scrollHeight: 2300, clientHeight: 500, anchorRel: 0 })
+   === 1800, "at the end: a new step keeps the end in view");
+ok(keptScroll({ scrollTop: 600, atEnd: false, anchorRel: -20 }, { scrollHeight: 2300, clientHeight: 500, anchorRel: -20 })
+   === 600, "above the end: a step added below moves nothing");
+ok(keptScroll({ scrollTop: 600, atEnd: false, anchorRel: -20 }, { scrollHeight: 2500, clientHeight: 500, anchorRel: 180 })
+   === 800, "content grew above the element at the top: the view follows it");
+ok(keptScroll({ scrollTop: 600, atEnd: false, anchorRel: 10 }, { scrollHeight: 2000, clientHeight: 500, anchorRel: null })
+   === 600 && keptScroll({ scrollTop: 1800, atEnd: false, anchorRel: null },
+   { scrollHeight: 1200, clientHeight: 500, anchorRel: null }) === 700, "no anchor: where it was, within the log");
+ok(keptInner(undefined, { scrollHeight: 900, clientHeight: 300 }) === 600
+   && keptInner({ scrollTop: 600, atEnd: true }, { scrollHeight: 1000, clientHeight: 300 }) === 700
+   && keptInner({ scrollTop: 120, atEnd: false }, { scrollHeight: 1000, clientHeight: 300 }) === 120,
+   "a steps list: new or at its end follows the latest step, else stays where the user scrolled it");
 
 console.log(failed ? `${failed} check(s) failed` : "all checks passed");
 process.exit(failed ? 1 : 0);

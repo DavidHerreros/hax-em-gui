@@ -110,7 +110,7 @@ def max_jobs_per_gpu() -> int:
 
 SCRIPTS_DEFAULTS = {"scripts_enabled": False, "scripts_network": False, "scripts_approval": "task",
                     "scripts_allow_degraded": False, "scripts_data_folders": [], "scripts_tidy_failed": True,
-                    "scripts_budget_minutes": 30, "scripts_budget_turns": 40}
+                    "scripts_budget_minutes": 30, "scripts_budget_turns": 40, "scripts_scratch_cleanup": True}
 SCRIPTS_APPROVAL = ("task", "execution")
 BUDGET_RANGE = {"scripts_budget_minutes": (1, 24 * 60), "scripts_budget_turns": (1, 500)}   # per approval of a task
 
@@ -120,7 +120,8 @@ def scripts() -> dict[str, Any]:
     whether the user accepted this machine's missing sandbox protections. Changed only by the user (routes)."""
     data = load()
     out = {k: data.get(k, d) for k, d in SCRIPTS_DEFAULTS.items()}
-    for k in ("scripts_enabled", "scripts_network", "scripts_allow_degraded", "scripts_tidy_failed"):
+    for k in ("scripts_enabled", "scripts_network", "scripts_allow_degraded", "scripts_tidy_failed",
+              "scripts_scratch_cleanup"):
         out[k] = out[k] is True
     out["scripts_network"] = out["scripts_network"] and out["scripts_enabled"]
     if out["scripts_approval"] not in SCRIPTS_APPROVAL:

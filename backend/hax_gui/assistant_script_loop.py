@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -46,8 +47,22 @@ WAIT_FOR_USER_S = 6 * 3600          # a pause for the user's click (envelope, bu
 DIFF_LINES, DIFF_CHARS, ERROR_CHARS = 200, 8000, 4000
 SAME_HINT, SAME_STUCK, IDLE_STUCK = 3, 5, 3     # the same error n times: a hint, a pause; turns without a version
 REVIEW, REVIEW_REJECTS = True, 3                # a passing attempt is reviewed (free tier); results it may reject
-SNIPPETS, SCRATCH_FACTOR = 60, 4                # snippets per approval; their scratch: this many times the outputs
+SNIPPETS = 60                                   # snippets per approval (their scratch: the task's output limit)
+SNIPPET_FAIL_HINT = 3                           # failing snippets in a row: the tool result says to change approach
+SNIPPET_FAIL_TEXT = ("{n} snippets in a row failed: read the error above, simplify the snippet, or look at the data "
+                     "with inspect_data instead of guessing.")
+SNIPPET_AGAIN_TEXT = ("You already have this answer: snippet {k} ran exactly this code, and its result is above in "
+                      "your context (and here). It is not run again: move on (write the version, or try something "
+                      "different).")
 TASK_ROUNDS = 60                                # tool rounds of a turn that works on an approved task (else 16)
+# a running attempt, watched: measured every WATCH_S; "silent" after SILENT_S with nothing new; idle under IDLE_CPU;
+# "long" past LONG_FACTOR x the model's estimate (WORKING_LONG x while it still writes); check-ins at CHECKS seconds,
+# then every CHECK_EVERY; a stack has STACK_WAIT_S to reach the log
+WATCH_S, SILENT_S, IDLE_CPU, LONG_FACTOR, WORKING_LONG = 5.0, 60.0, 0.05, 2.0, 3.0
+CHECKS, CHECK_EVERY, STACK_WAIT_S, SAVE_S, SNIPPET_TICK_S = (120.0, 300.0, 900.0), 900.0, 4.0, 15.0, 3.0
+_watch: dict[str, dict] = {}                    # task id -> what was last measured of its running attempt
+_dumped: dict[str, int] = {}                    # task id -> log bytes written by stack dumps (not the script's output)
+_snippet_live: dict[str, tuple] = {}            # task id -> (snippet number, start, its stop Event)
 WORK_STEPS, STEP_CHARS = 200, 1000              # the working block keeps this many steps, each this long
 STUCK_HINT = ("The same error {n} times in a row: the fixes are not addressing its cause. Re-read the inputs and the "
               "declaration, try a different approach, or give up with the reason (give_up_script).")
@@ -192,8 +207,16 @@ def work_line(task: dict[str, Any]) -> str:
         head = f"{why} ({title})"
     elif st == "awaiting":
         head = f"{title}: waiting for your click on its card"
+    elif task.get("id") in _snippet_live:
+        k, t0, _ = _snippet_live[task["id"]]
+        head = f"Working on {title}: snippet {k} running, {_ago(time.monotonic() - t0)}"
     elif last is None:
         head = f"Working on {title}: writing the code…"
+    elif last["outcome"] == "running" and last.get("watch"):
+        wch = last["watch"]
+        head = (f"Working on {title}: attempt {last['n']} running {_ago(wch['elapsed'])} · last output "
+                f"{_ago(wch['since'])} ago · CPU {wch.get('cpu_text', 'unknown')} · {wch['new_files']} new files"
+                + (f" · {wch['state']}" if wch["state"] != "working" else ""))
     elif last["outcome"] == "running":
         head = f"Working on {title}: attempt {last['n']} running…"
     elif last["outcome"] == "passed":
@@ -228,14 +251,17 @@ def tool_step(task_id: str, name: str, args: dict[str, Any]) -> None:
         work(task_id, tool_text(name, args), "tool")
 
 
-def work(task_id: str, text: str | None = None, kind: str = "step", detail: dict | None = None) -> None:
+def work(task_id: str, text: str | None = None, kind: str = "step", detail: dict | None = None,
+         after_end: bool = False) -> None:
     """Add a step to the task's working block (``text``: what really happened, written here) and show the block:
-    posted once, at the end of the chat where the loop starts, then changed in place (it never moves)."""
+    posted once, right under the task's card, then changed in place; it moves only with the card, which re-posts
+    it under itself when the card comes to the end of the chat."""
     S = _scripts()
     with S._card_lock:
         def add(t: dict[str, Any]) -> None:
             w = t.setdefault("work", {"started": time.time(), "steps": [], "earlier": 0})
-            if text:
+            # an ended block takes no new step, but the words closing a success
+            if text and (not w.get("ended") or after_end or t.get("status") == "succeeded"):
                 w["steps"].append({"at": time.strftime("%H:%M:%S"), "kind": kind, "text": shorten(text, STEP_CHARS),
                                    **({"detail": detail} if detail else {})})
                 extra = len(w["steps"]) - WORK_STEPS
@@ -250,7 +276,10 @@ def work(task_id: str, text: str | None = None, kind: str = "step", detail: dict
         msg = {"content": f"{_title(task)}: {line}" if ended else line, "work": {     # content: what the model reads
             "task_id": task_id, "line": line, "state": "ended" if ended else task["status"],
             "steps": w["steps"], "earlier": int(w.get("earlier") or 0),
-            "stoppable": not ended and task["status"] in ("running", "paused", "awaiting")}}
+            "stoppable": not ended and task["status"] in ("running", "paused", "awaiting"),
+            "attempt_running": not ended and bool(task.get("attempts"))
+            and task["attempts"][-1]["outcome"] == "running",
+            "snippet_running": task_id in _snippet_live}}
         if w.get("mid"):
             if chat_store.manager.patch_posted(cid, w["mid"], **msg) is None:
                 return                                  # the chat is gone
@@ -261,12 +290,16 @@ def work(task_id: str, text: str | None = None, kind: str = "step", detail: dict
                                              "after": S._end_after(msgs), **msg}) is None:
                 return
             S.update(task_id, lambda t: t["work"].__setitem__("mid", mid))
+            msgs = (chat_store.manager.get(cid) or {}).get("messages") or []
+            if task.get("mid") and not S._at_end(msgs, task["mid"], mid):
+                S._post(task_id)                        # its card comes down: the card, then this block, last
     events.publish({"kind": "chat", "chat_id": cid})
 
 
 # ── the control file (the GUI's side) ────────────────────────────────────────
 def _send(task_id: str, version: int | None = None, stop: str | None = None, wait: bool = False,
-          accept: int | None = None, by: str | None = None) -> None:
+          accept: int | None = None, by: str | None = None, stack: bool = False, abort: int | None = None,
+          reason: str = "") -> None:
     """Update the job's control state and write it atomically to ``<job>/control/next.json`` (never through a link).
     The state is cumulative — the latest version announced, a stop, a sequence raised by every call (a "keep
     waiting") — and written under one lock, so a heartbeat can never hide a version or a stop."""
@@ -281,6 +314,10 @@ def _send(task_id: str, version: int | None = None, stop: str | None = None, wai
                 c["stop"] = stop
             if accept is not None:                    # honoured by the launcher only for its candidate
                 c.update(accept=accept, accept_by=by, accept_seq=c["seq"])
+            if stack:                                 # the running attempt prints its stack into the log
+                c["stack_seq"] = int(c.get("stack_seq") or 0) + 1
+            if abort is not None:                     # honoured only for the attempt running now
+                c.update(abort=abort, abort_seq=c["seq"], abort_reason=reason[:500], abort_by=by)
             t["control"] = c
         task = S.update(task_id, change)
         job = job_of(task)
@@ -500,7 +537,8 @@ async def outcome(task_id: str, n: int, cancel=None) -> dict[str, Any]:
     a = task["attempts"][n - 1]
     head = {"task_id": task_id, "job_id": task["job_id"], "attempt": n, "version": a["version"]}
     if a["outcome"] == "running":
-        return {**head, "status": "still_running", "note": S.NOT_YET}
+        return {**head, "status": "still_running", "note": S.NOT_YET + " attempt_status(task_id) shows how it is "
+                "doing (its signals and its stack)."}
     if a["outcome"] == "refused":
         return {**head, "status": "refused_before_running", "why": "; ".join(a.get("reasons") or []),
                 "note": "The launcher refused it before it ran: the script was not run, so its code is not the cause. "
@@ -574,9 +612,6 @@ async def accept(task_id: str, by: str, summary: str = "") -> dict[str, Any]:
     return S.get(task_id)
 
 
-_snippets_running: set[str] = set()
-
-
 def scratch_root(task_id: str):
     """The task's scratch folder for its snippets: outside the project, so no attempt can read it."""
     from .config import settings
@@ -592,6 +627,8 @@ async def run_snippet(task_id: str, chat_id: str | None, code: str, purpose: str
     task = S.get(task_id)
     if task is None or task.get("chat_id") != chat_id or not is_loop(task):
         raise S.ScriptError(f"there is no script task {task_id} in this chat")
+    if task.get("job_id") and not alive(task):
+        raise S.ScriptError(over(task))
     if not alive(task) or not task.get("envelope"):
         raise S.ScriptError("snippets run only for a task the user approved whose job is alive: propose the plan "
                             "or the script first, and the user approves it on its card")
@@ -601,6 +638,9 @@ async def run_snippet(task_id: str, chat_id: str | None, code: str, purpose: str
     attempts = task.get("attempts") or []
     if attempts and attempts[-1]["outcome"] == "running" or record(job_of(task)).get("state") == "running":
         raise S.ScriptError(f"attempt {len(attempts)} is running: snippets wait for its result")
+    key = hashlib.sha256(" ".join(code.split()).encode()).hexdigest()[:16]     # the same code, whatever its spacing
+    if (task.get("snippet_keys") or {}).get(key):
+        return _snippet_again(task, task["snippet_keys"][key], purpose, str(scratch_root(task_id) / snippet.SCRATCH))
     if budget_used(task):
         raise S.ScriptError(f"{budget_used(task)}: no snippet runs until the user resumes the task")
     if int(task.get("snippets") or 0) >= SNIPPETS:
@@ -610,20 +650,39 @@ async def run_snippet(task_id: str, chat_id: str | None, code: str, purpose: str
     if prog is None:
         raise S.ScriptError("the approved version of this task is not found")
     root = scratch_root(task_id)
-    cap = SCRATCH_FACTOR * prog.decl["needs"]["max_output_mb"] << 20
-    if snippet.scratch_bytes(root) > cap:
-        raise S.ScriptError(f"the scratch folder holds more than {cap >> 20} MB: no snippet runs (it is not removed)")
-    if task_id in _snippets_running:
+    size, files = snippet.usage(root / snippet.SCRATCH)
+    cap, most = prog.decl["needs"]["max_output_mb"] << 20, min(prog.decl["needs"]["max_files"], snippet.SCRATCH_FILES)
+    if size >= cap or files >= most:
+        raise S.ScriptError(f"the scratch folder is full ({size / 2**20:.0f} MB in {files} files and folders; at "
+                            f"most {cap >> 20} MB and {most}): overwrite or reuse its files. It is removed when the "
+                            "task ends.")
+    if task_id in _snippet_live:
         raise S.ScriptError("a snippet of this task is running: one at a time")
-    _snippets_running.add(task_id)
+    n = S.update(task_id, lambda t: t.__setitem__("snippets", int(t.get("snippets") or 0) + 1))["snippets"]
+    _snippet_live[task_id] = (n, time.monotonic(), threading.Event())
     try:
-        n = S.update(task_id, lambda t: t.__setitem__("snippets", int(t.get("snippets") or 0) + 1))["snippets"]
         allow = settings_store.scripts()["scripts_allow_degraded"]
-        out = await asyncio.to_thread(snippet.run, prog, prop["values"], root, code, n, allow)
+        running = asyncio.ensure_future(asyncio.to_thread(snippet.run, prog, prop["values"], root, code, n, allow,
+                                                          _snippet_live[task_id][2]))
+        while not running.done():                    # the block's live line: "snippet N running, 12 s"
+            await asyncio.wait({running}, timeout=SNIPPET_TICK_S)
+            if not running.done():
+                work(task_id)
+        out = running.result()
     finally:
-        _snippets_running.discard(task_id)
+        _snippet_live.pop(task_id, None)
+    if out.get("limit_hit") == "you" and not alive(S.get(task_id)):
+        out["limit_hit"] = "the end of its job"
     secs = float(out.get("seconds") or 0)
-    task = S.update(task_id, lambda t: t.__setitem__("budget", {**budget(t), "used_s": budget(t)["used_s"] + secs}))
+    failed = bool(out.get("not_run") or out.get("exit_code") != 0 or out.get("limit_hit"))
+
+    def ran(t: dict[str, Any]) -> None:
+        t["budget"] = {**budget(t), "used_s": budget(t)["used_s"] + secs}
+        if not out.get("not_run"):                  # what it answered is kept: the same code is not run again
+            t.setdefault("snippet_keys", {})[key] = n
+        t["snippets_failed"] = int(t.get("snippets_failed") or 0) + failed
+        t["snippet_streak"] = int(t.get("snippet_streak") or 0) + 1 if failed else 0
+    task = S.update(task_id, ran)
     how = (f"not run: {out['not_run']}" if out.get("not_run") else
            f"exit {out['exit_code']} in {secs:g} s" + (f", stopped by {out['limit_hit']}" if out.get("limit_hit") else ""))
     work(task_id, f"Snippet {n}: {shorten(purpose, 300) or 'a test'} — {how}", "snippet",
@@ -631,8 +690,28 @@ async def run_snippet(task_id: str, chat_id: str | None, code: str, purpose: str
     job = job_of(task)
     return {"snippet": n, **out, "scratch_folder": str(root / snippet.SCRATCH),
             "attempt_outputs": f"{job['workdir']}/attempts/<n>/output (read-only)" if job else None,
-            "budget": budget_text(task), "snippets_left": SNIPPETS - n,
-            "note": "Scratch is for trying things: never an output, and the final script cannot read it."}
+            "budget": budget_text(task), "snippets_left": SNIPPETS - n, "count": snippet_count(task),
+            **({"hint": SNIPPET_FAIL_TEXT.format(n=task["snippet_streak"])}
+               if task["snippet_streak"] >= SNIPPET_FAIL_HINT else {}),
+            "note": f"Scratch is for trying things: never an output, the final script cannot read it, it holds at "
+                    f"most {cap >> 20} MB in {most} files (overwrite or reuse files), and it is removed when the task "
+                    "ends."}
+
+
+def snippet_count(task: dict[str, Any]) -> str:
+    return f"snippet {int(task.get('snippets') or 0)} of {SNIPPETS}, {int(task.get('snippets_failed') or 0)} failed"
+
+
+def _snippet_again(task: dict[str, Any], k: int, purpose: str, scratch: str) -> dict[str, Any]:
+    """A snippet whose code is the same as snippet ``k`` of this task: not run, its earlier result returned (from
+    the working block, where its code and output are kept)."""
+    step = next((s for s in (task.get("work") or {}).get("steps") or []
+                 if s.get("kind") == "snippet" and s["text"].startswith(f"Snippet {k}:")), None)
+    work(task["id"], f"Snippet {k} again ({shorten(purpose, 200) or 'a test'}): the same code, not run again", "warn")
+    return {"snippet": k, "repeated": True, "not_run": f"the same code as snippet {k}",
+            "earlier_result": step["text"] if step else f"snippet {k}'s result is earlier in your context",
+            "output_tail": ((step or {}).get("detail") or {}).get("output", ""), "scratch_folder": scratch,
+            "count": snippet_count(task), "note": SNIPPET_AGAIN_TEXT.format(k=k)}
 
 
 # ── following the job ────────────────────────────────────────────────────────
@@ -652,7 +731,7 @@ def ensure_follower(task_id: str) -> None:
 
 async def _follow(task_id: str) -> None:
     S = _scripts()
-    beat, waited = 0.0, None
+    beat, waited, watched, seen = 0.0, None, 0.0, {}
     try:
         while True:
             task = S.get(task_id)
@@ -685,9 +764,204 @@ async def _follow(task_id: str) -> None:
                     beat = time.monotonic()
             else:
                 waited = None
+            if state == "running" and time.monotonic() - watched >= WATCH_S:
+                _watch_attempt(task_id, task, job, rec, seen)
+                watched = time.monotonic()
             await asyncio.sleep(S.POLL_S)
     finally:
         _followers.discard(task_id)
+        _watch.pop(task_id, None)
+        _dumped.pop(task_id, None)
+
+
+def classify(elapsed: float, since: float, cpu: float | None, expected: float | None = None) -> str:
+    """A running attempt's state from its signals: "working" (its log or output grew in the last SILENT_S),
+    "busy and silent" (CPU but nothing new), "idle" (no CPU, nothing new), "silent" (nothing new, CPU unknown), or
+    "long" (past the model's estimate by LONG_FACTOR; by WORKING_LONG while it still writes)."""
+    growing = since < SILENT_S
+    if expected and elapsed > expected * (WORKING_LONG if growing else LONG_FACTOR):
+        return "long"
+    if growing:
+        return "working"
+    if cpu is None:
+        return "silent"
+    return "idle" if cpu <= IDLE_CPU else "busy and silent"
+
+
+def _ago(s: float | None) -> str:
+    return "never" if s is None else f"{s:.0f} s" if s < 90 else f"{s / 60:.0f} min"
+
+
+def plain(sig: dict) -> str:
+    """A watched attempt's state in plain words."""
+    st, quiet = sig["state"], _ago(sig["since"])
+    return {"working": "working: its log or output folder is growing",
+            "busy and silent": f"busy and silent: it uses CPU ({sig['cpu_text']}) but has printed and written nothing "
+                               f"for {quiet}",
+            "idle": f"idle: almost no CPU and nothing new for {quiet} (blocked, deadlocked or waiting for input)",
+            "silent": f"silent: nothing new for {quiet} (its CPU use cannot be read here)",
+            "long": f"long: running {_ago(sig['elapsed'])}, past the estimate of {_ago(sig['expected'])}"}[st]
+
+
+def _watch_attempt(task_id: str, task: dict[str, Any], job: dict[str, Any], rec: dict[str, Any], seen: dict) -> None:
+    """Measure the running attempt (no model call): the log's and the output folder's growth, its CPU use from the
+    launcher's record, the time; keep what is seen, show it in the block, and start a check-in when one is due."""
+    from hax_assistant.custom import snippet
+    S = _scripts()
+    n, attempts = rec.get("current"), task.get("attempts") or []
+    if not n or n > len(attempts) or attempts[n - 1]["outcome"] != "running":
+        return
+    now, ws = time.time(), seen.get(n)
+    if ws is None:                                  # a new attempt: start its watch
+        ws = seen[n] = {"t0": float(rec.get("started_at") or now), "log": None, "log_at": now, "out": None,
+                        "out_at": now, "files0": None, "cpu": None, "cpu_pct": None, "next": 0, "saved": 0.0,
+                        "state": None}
+    try:
+        size = os.path.getsize(job.get("log_path") or "") - _dumped.get(task_id, 0)
+    except OSError:
+        size = None
+    if _dumped.get(task_id, 0) < 0:                 # a stack is being dumped now: its bytes are not output
+        size = ws["log"]
+    if size != ws["log"]:
+        ws["log"], ws["log_at"] = size, now
+    out = snippet.usage(os.path.join(job.get("workdir") or "", "attempts", str(n), "output"))
+    if out != ws["out"]:
+        ws["out"], ws["out_at"] = out, now
+    ws["files0"] = out[1] if ws["files0"] is None else ws["files0"]
+    live = rec.get("live") or {}
+    if live.get("attempt") == n and isinstance(live.get("cpu_s"), (int, float)):
+        if ws["cpu"] and live["at"] > ws["cpu"][1]:
+            ws["cpu_pct"] = max(0.0, (live["cpu_s"] - ws["cpu"][0]) / (live["at"] - ws["cpu"][1]))
+        if not ws["cpu"] or live["at"] > ws["cpu"][1]:
+            ws["cpu"] = (live["cpu_s"], live["at"])
+    expected = (S._rev(task, attempts[n - 1]["proposal"])["decl"]["needs"].get("expected_s"))
+    elapsed, since = now - ws["t0"], now - max(ws["log_at"], ws["out_at"])
+    sig = {"attempt": n, "elapsed": round(elapsed), "since": round(since), "expected": expected,
+           "cpu": None if ws["cpu_pct"] is None else round(ws["cpu_pct"], 2), "files": out[1], "bytes": out[0],
+           "new_files": out[1] - ws["files0"], "limit": task["envelope"]["limits"]["timeout_s"]}
+    sig["cpu_text"] = "unknown" if sig["cpu"] is None else f"{sig['cpu']:.0%}"
+    sig["state"] = classify(elapsed, since, sig["cpu"], expected)
+    _watch[task_id] = sig
+    if sig["state"] != ws["state"] or now - ws["saved"] >= SAVE_S:       # the block's live line
+        ws["state"], ws["saved"] = sig["state"], now
+        S.update(task_id, lambda t: t["attempts"][n - 1].__setitem__("watch", {k: v for k, v in sig.items()}))
+        work(task_id)
+    due = CHECKS[ws["next"]] if ws["next"] < len(CHECKS) else CHECKS[-1] + CHECK_EVERY * (ws["next"] - len(CHECKS) + 1)
+    if elapsed < due:
+        return
+    ws["next"] += 1
+    if sig["state"] == "working" or not _free() or not settings_store.scripts()["scripts_enabled"]:
+        return                                      # no model: the time limit is the only bound, as before
+    if task["status"] != "running" or task.get("revise") or attempts[n - 1].get("in_turn") == "waiting":
+        return                                      # a turn owns it (or reads it now)
+    S.update(task_id, lambda t: t.__setitem__("revise", {"job_id": t["job_id"], "attempt": n, "checkin": n,
+                                                          "queued": f"{S._now()}#{uuid.uuid4().hex[:6]}"}))
+    S._queue_revision(S.get(task_id))
+
+
+async def capture_stack(task_id: str, n: int) -> str:
+    """Ask the launcher for attempt ``n``'s stack and read it from the job log (at most STACK_WAIT_S)."""
+    S = _scripts()
+    job = job_of(S.get(task_id))
+    if job is None:
+        return "no stack available: the job is gone"
+    marks = (f"[custom] stack of attempt {n}", f"[custom] no stack available for attempt {n}")
+
+    def found() -> list:
+        lines = manager.tail(job["id"], 600)
+        return [i for i, ln in enumerate(lines) if ln.startswith(marks)], lines
+
+    def size() -> int:
+        try:
+            return os.path.getsize(job.get("log_path") or "")
+        except OSError:
+            return 0
+    before, b0, kept = len(found()[0]), size(), max(0, _dumped.get(task_id, 0))
+    _dumped[task_id] = -1
+    try:
+        _send(task_id, stack=True)
+        deadline = time.monotonic() + STACK_WAIT_S
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.3)
+            if len(found()[0]) > before:
+                await asyncio.sleep(0.7)            # the dump follows its mark
+                break
+    finally:
+        _dumped[task_id] = kept + max(0, size() - b0)
+    at, lines = found()
+    if len(at) <= before:
+        return f"no stack came within {STACK_WAIT_S:g} s"
+    if lines[at[-1]].startswith(marks[1]):
+        return lines[at[-1]].removeprefix("[custom] ")
+    dump = [ln for ln in lines[at[-1] + 1:at[-1] + 120]
+            if ln.startswith(("Thread 0x", "Current thread 0x", "  File ", "  <no Python frame>", "Stack (most"))]
+    return "\n".join(dump)[:4000] or "no stack came (the script may have replaced the handler)"
+
+
+def over(task: dict[str, Any]) -> str:
+    """What a tool says for a task whose job has ended."""
+    why = (task.get("message") or "").split(" The end of its log:")[0]
+    return (f"this task's job is over ({task['status']}: {why or 'it ended'}). Stop working on it and tell the user "
+            "plainly what happened; a new request is a new task")
+
+
+def stop_attempt(task_id: str, reason: str, by: str = "assistant") -> dict[str, Any]:
+    """Stop the attempt running now, alone: it fails "stopped by …" and the job waits for the next version."""
+    S = _scripts()
+    task = S.get(task_id)
+    if task.get("job_id") and not alive(task):
+        raise S.ScriptError(over(task))
+    attempts = task.get("attempts") or []
+    if not attempts or attempts[-1]["outcome"] != "running" or not alive(task):
+        raise S.ScriptError("no attempt of this task is running now")
+    n, why = len(attempts), shorten(reason, 300) or "no reason given"
+    S.update(task_id, lambda t: t["attempts"][n - 1].__setitem__("stop_requested", {"by": by, "reason": why}))
+    _send(task_id, abort=n, reason=why, by=by)
+    work(task_id, f"{'The assistant' if by == 'assistant' else 'You'} stopped attempt {n}: {why}", "warn")
+    S._post(task_id)
+    return S.get(task_id)
+
+
+def keep_waiting(task_id: str, reason: str) -> dict[str, Any]:
+    """The model's check-in decision: the running attempt goes on."""
+    S = _scripts()
+    task = S.get(task_id)
+    if task.get("job_id") and not alive(task):
+        raise S.ScriptError(over(task))
+    attempts = task.get("attempts") or []
+    if not attempts or attempts[-1]["outcome"] != "running":
+        raise S.ScriptError("no attempt of this task is running now")
+    n = len(attempts)
+
+    def kept(t: dict[str, Any]) -> None:            # counted: the check-in sees a decision was made
+        t["attempts"][n - 1]["kept_waiting"] = int(t["attempts"][n - 1].get("kept_waiting") or 0) + 1
+    S.update(task_id, kept)
+    work(task_id, f"Check-in on attempt {n}: keep waiting — {shorten(reason, 300) or 'no reason given'}", "step")
+    return {"status": "waiting", "attempt": n,
+            "note": "It keeps running; its result, or the next check-in, comes later."}
+
+
+async def attempt_status(task_id: str) -> dict[str, Any]:
+    """The running attempt's signals as last measured (no model call) and its stack now."""
+    S = _scripts()
+    task = S.get(task_id)
+    if task.get("job_id") and not alive(task):
+        raise S.ScriptError(over(task))
+    attempts = task.get("attempts") or []
+    if not attempts or attempts[-1]["outcome"] != "running":
+        return {"running": False, "note": "no attempt of this task is running now: its last result is on the card"}
+    n, sig = len(attempts), dict(_watch.get(task_id) or {})
+    stack = await capture_stack(task_id, n)
+    return {"running": True, "attempt": n, **({"state": plain(sig), "signals": sig} if sig.get("attempt") == n else
+                                               {"state": "not measured yet"}), "stack": stack,
+            "log_tail": "\n".join(error_tail(job_of(task), n).splitlines()[-30:])}
+
+
+def stop_snippet(task_id: str) -> None:
+    live = _snippet_live.get(task_id)
+    if live is None:
+        raise _scripts().ScriptError("no snippet of this task is running")
+    live[2].set()
 
 
 async def _attempt_ended(task_id: str, a: dict[str, Any], job: dict[str, Any]) -> None:
@@ -696,6 +970,8 @@ async def _attempt_ended(task_id: str, a: dict[str, Any], job: dict[str, Any]) -
     error = "" if passed else error_tail(job, n)
     reasons = [str(r)[:500] for r in (a.get("reasons") or [])][:10]
     sig = None if passed else signature(reasons, error, job.get("workdir"))
+    if reasons and reasons[0].startswith(("stopped by the assistant:", "stopped by you:")):
+        sig = reasons[0].split(":")[0]               # a stopped attempt's kind, whatever the reason said
     from hax_assistant.custom import expect
     produced = [x[:300] for x in expect.summary_lines(a.get("summary"))][:20]
     rec = record(job)
@@ -832,7 +1108,8 @@ def _finish_work(task_id: str, ok: bool, rec: dict[str, Any] | None = None) -> N
     if ok:
         work(task_id)
         return
-    work(task_id, f"Ended: {task.get('message') or 'the job ended'}", "end")
+    work(task_id, f"Ended: {(task.get('message') or 'the job ended').split(' The end of its log:')[0]}", "end",
+         detail={"code": task["setup_log"], "output": ""} if task.get("setup_log") else None, after_end=True)
     n = len(task.get("attempts") or [])
     att = f"{n} attempt{'s' if n != 1 else ''}"
     S._say(task["chat_id"], f"**The script task “{_title(task)}” was stopped by you** after {att}."
@@ -850,6 +1127,10 @@ async def _job_ended(task_id: str, job: dict[str, Any] | None, rec: dict[str, An
     last = "; ".join(rec.get("reasons") or []) or (f"the job ended as {job['status']}" if job else "the job is gone")
     seen: dict[str, Any] = {}
     refused = rec.get("refused")
+    why = rec.get("crashed") or refused or last
+    if not ok and (_turn_cancels.get(task_id) is not None):
+        _turn_cancels[task_id].set()                 # a turn still working on it stops: its job is over
+    tail = "\n".join(manager.tail(job["id"], 15))[-1500:] if job is not None and not ok else ""
 
     def ended(t: dict[str, Any]) -> None:           # a turn that read the passing attempt reports it itself
         seen["in_turn"] = bool(t.get("attempts")) and t["attempts"][-1].get("in_turn") in ("waiting", "seen")
@@ -857,10 +1138,14 @@ async def _job_ended(task_id: str, job: dict[str, Any] | None, rec: dict[str, An
             if a["outcome"] == "running":
                 a.update(outcome="refused" if refused else "failed", reasons=[refused or last], error="")
                 seen["refused"] = a["n"] if refused else None
+        ran = any(a["outcome"] in ("passed", "failed") for a in t.get("attempts") or [])
         if t["status"] in ("stopped", "rejected") or (t["status"] == "failed" and t.get("message")):
             return
         if seen.get("refused"):
             t.update(status="failed", message=REFUSED_TEXT.format(n=seen["refused"], why=refused))
+        elif not ok and not ran:                     # it never ran an attempt: the setup, not the script
+            t.update(status="failed", setup_failed=True, setup_log=tail,
+                     message=SETUP_TEXT.format(why=why) + (f" The end of its log:\n```\n{tail}\n```" if tail else ""))
         elif ok:
             t.update(status="succeeded", message=f"It finished: {made}." if made else "It finished.")
         else:
@@ -876,6 +1161,15 @@ async def _job_ended(task_id: str, job: dict[str, Any] | None, rec: dict[str, An
     if job is not None:
         S.refresh_lines(job["id"])
     _finish_work(task_id, ok, rec)
+    if task_id in _snippet_live:                    # a snippet still running stops before its scratch goes
+        _snippet_live[task_id][2].set()
+        for _ in range(150):
+            if task_id not in _snippet_live:
+                break
+            await asyncio.sleep(0.1)
+    if settings_store.scripts()["scripts_scratch_cleanup"]:        # its snippets' files go with it
+        from . import assistant_script_tidy
+        await asyncio.to_thread(assistant_script_tidy.remove_scratch, task_id, "ended")
     by = (task.get("accepted") or {}).get("by") if rec.get("reviewed") else None
     if ok and by != "assistant" and (by == "user" or not seen["in_turn"]):   # the accepting turn reports itself
         S._success_turn(task["chat_id"], task["project_id"], job, depth=0, head=success_head(task, passed_how(rec)))
@@ -883,6 +1177,9 @@ async def _job_ended(task_id: str, job: dict[str, Any] | None, rec: dict[str, An
 
 REFUSED_TEXT = ("The job refused attempt {n} before running it: {why}. This is a problem of the approval or the job's "
                 "setup (a harness matter), not a failure of the script.")
+SETUP_TEXT = ("The job ended before any attempt ran: {why}. This is a setup problem (the approval or the job), not a "
+              "failure of the script.")
+_turn_cancels: dict[str, threading.Event] = {}   # task id -> the server turn working on it now
 
 
 # ── the user's and the model's decisions ─────────────────────────────────────
@@ -930,6 +1227,10 @@ def restore() -> None:
                 S._queue_revision(task)
         elif is_loop(task) and task.get("job_id") and task["status"] in ("running", "paused", "awaiting"):
             ensure_follower(task["id"])              # it sees the job ended: the task, card and block say how
+        elif settings_store.scripts()["scripts_scratch_cleanup"] and scratch_root(task["id"]).exists():
+            from . import assistant_script_tidy       # it ended while the server was down
+            S._spawn(asyncio.to_thread(assistant_script_tidy.remove_scratch, task["id"], "startup"), None,
+                     "removing the scratch of an ended task")
 
 
 def card(task: dict[str, Any]) -> dict[str, Any]:

@@ -27,6 +27,7 @@ import { setFloating } from "./assistantFloat.js";
 import { onJobEvent } from "../events.js";
 import { cardState, CHOICES, gpuChoice, isCardStub, isLiveCard, isWorkBlock, stubText, workState } from "./scriptCardState.js";
 import { placeReply } from "./chatOrder.js";
+import { atEnd, keptInner, keptScroll } from "./chatScroll.js";
 import { fileChip, isImage, showable, refusal, rememberThumb, MAX_FILES, PRIVACY, NO_PROJECT, NOT_SHOWN } from "./chatFiles.js";
 
 const GREETING =
@@ -88,7 +89,10 @@ function resolved(rec) { if (rec && !rec.resolved) { rec.resolved = true; change
 // Messages the server posts into a chat (the run monitor's findings, the assistant's reviews of them),
 // also while no browser shows it: merged into its record at their place; unread unless on screen.
 const serverUnread = new Set();   // chats with unseen posted messages and no record here
-const openBlocks = new Set();     // the working blocks the user expanded (each update re-renders them)
+const openBlocks = new Set();     // the working blocks the user expanded, by task (each update re-renders them)
+const openSteps = new Set();      // the steps whose code and output the user opened
+const stepsScroll = new Map();    // each block's steps list: where the user scrolled it
+const taskCache = new Map();      // the last task each card showed: a re-render shows it at once, then refreshes
 let listening = false;
 function listen() {
   if (listening) return;
@@ -577,21 +581,24 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   }
   // Rebuild the whole log from the chat on screen: history, the in-flight turn (if
   // streaming), and any proposed-action cards. Called on mount and on chat switch.
-  function renderConversation() {
+  function renderConversation(keep) {
     log.replaceChildren();
     current = currentActivity = questionCard = null;
     if (!active.history.length && !active.streaming) { bubble("assistant", GREETING); }
-    else for (const m of active.history) {
+    else active.history.forEach((m, i) => {
+      const first = log.childElementCount;
+      if (m.moved) return;                  // a working block's old place: it moved under its card
       if (isCardStub(m)) {                  // the task's live card is further down
         log.appendChild(h("div", { class: "chat-msg assistant" }, h("div", { class: "chat-card-stub" }, m.content)));
-        continue;
+      } else if (m.script) scriptCard(m);   // the card says it all, from the task's current state
+      else if (isWorkBlock(m)) workBlock(m);
+      else {
+        bubble(m.role, m.content, m.shown, m.attachments);
+        if (m.watch) findingCard(m);
+        if (m.next && !m.next.used) nextStepCard(m);
       }
-      if (m.script) { scriptCard(m); continue; }   // the card says it all, from the task's current state
-      if (isWorkBlock(m)) { workBlock(m); continue; }
-      bubble(m.role, m.content, m.shown, m.attachments);
-      if (m.watch) findingCard(m);
-      if (m.next && !m.next.used) nextStepCard(m);
-    }
+      for (let k = first; k < log.childElementCount; k++) log.children[k].dataset.key = `${m.id || i}:${k - first}`;
+    });
     if (active.liveError && !active.streaming) {   // a turn that failed while the chat was not on screen
       log.appendChild(h("div", { class: "chat-msg assistant" }, h("div", { class: "chat-error muted" }, `⚠ ${active.liveError}`)));
       active.liveError = null;
@@ -603,8 +610,21 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     }
     for (const rec of active.liveActions) renderActionCard(rec.action, rec);
     if (active.streaming && active.liveQuestion) renderQuestionCard(active.liveQuestion);
-    log.scrollTop = log.scrollHeight;
+    if (keep) restorePlace(keep); else log.scrollTop = log.scrollHeight;
     setComposerMode();
+  }
+  // What the user looks at, kept across a change the server made (chatScroll.js decides where to scroll).
+  function place() {
+    const top = log.getBoundingClientRect().top;
+    const anchor = [...log.children].find((el) => el.getBoundingClientRect().bottom > top + 1);
+    return { scrollTop: log.scrollTop, atEnd: atEnd(log), key: anchor && anchor.dataset.key,
+             anchorRel: anchor && anchor.dataset.key ? anchor.getBoundingClientRect().top - top : null };
+  }
+  function restorePlace(was) {
+    log.scrollTop = was.scrollTop;
+    const el = was.key ? [...log.children].find((x) => x.dataset.key === was.key) : null;
+    log.scrollTop = keptScroll(was, { scrollHeight: log.scrollHeight, clientHeight: log.clientHeight,
+      anchorRel: el ? el.getBoundingClientRect().top - log.getBoundingClientRect().top : null });
   }
 
   function autosize() {
@@ -813,11 +833,13 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     log.appendChild(el);
     let picked = null;                      // the GPU answer, only ever the user's click
     const fill = (task) => {
+      const was = place();                  // filled after the render: the view stays where it was
+      taskCache.set(task.id, task);
       if (!isLiveCard(task, m)) {           // not the task's live card: a line pointing to it, no buttons
         el.replaceChildren(h("div", { class: "chat-card-stub" }, stubText(task)));
+        restorePlace(was);
         return;
       }
-      const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
       const c = cardState(task);
       if (!c) { slot.replaceChildren(h("span", { class: "muted" }, "Nothing to show.")); return; }
       const g = gpuChoice(task, picked);
@@ -854,7 +876,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         row("Network", c.network ? `yes — ${c.networkReason}` : "no"),
         ...gpuRows,
         row("Limits", `${c.limits.timeout_s} s, ${c.limits.memory_mb} MB memory, ${c.limits.max_output_mb} MB output`
-          + (c.limits.max_files ? `, ${c.limits.max_files} files` : "")),
+          + (c.limits.max_files ? `, ${c.limits.max_files} files` : "") + (c.expectedText ? `; ${c.expectedText}` : "")),
         ...c.missing.map((x) => h("div", { class: "chat-action-warn" }, `⚠ Not protected here: ${x}`)),
         ...c.notes.map((x) => h("div", { class: "chat-action-warn" }, x)),
         c.message ? h("div", { class: "chat-wf-why" }, c.message) : null,
@@ -877,7 +899,8 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
           h("summary", { class: "muted" }, `${v.plan ? "Plan" : "Code"}, revision ${v.n}`
             + (v.version ? ` (stored as version ${v.version})` : "") + ` — ${v.state}`),
           h("pre", { class: "chat-code" }, v.code))),
-        h("div", { class: "chat-action-actions" }, ...c.buttons.map(decide), c.canStop ? decide("stop") : null,
+        h("div", { class: "chat-action-actions" }, ...c.buttons.map(decide),
+          c.canStopAttempt ? decide("stop_attempt") : null, c.canStop ? decide("stop") : null,
           c.canTidy ? h("button", { class: "btn small secondary", title: "Remove the run folders of the failed attempts "
             + "(their error logs stay on this card); the stored versions of the script are kept",
             onclick: async (e) => {
@@ -886,8 +909,9 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
               refreshPosted(chat.id);
             } }, "Clean up failed attempts") : null,
           h("span", { class: "muted chat-action-note" }, "custom · unverified method"))]);
-      if (atBottom && el === log.lastElementChild) log.scrollTop = log.scrollHeight;   // its buttons in view
+      restorePlace(was);                    // at the end, it stays there: its buttons in view
     };
+    if (taskCache.has(m.script.task_id)) fill(taskCache.get(m.script.task_id));
     api.scriptTask(m.script.task_id).then(fill)
       .catch((e) => slot.replaceChildren(h("span", { class: "chat-action-warn" }, "Could not load it: " + errText(e))));
   }
@@ -895,27 +919,34 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   // ── a script task's working block: one line while it works, its steps when opened (the thinking disclosure) ──
   function workBlock(m) {
     const w = workState(m), chat = active;
-    const stop = w.canStop ? h("button", { class: "btn small ghost chat-work-stop", title: "Stop the task's job",
+    const control = (on, choice, label, title) => on ? h("button", { class: "btn small ghost chat-work-stop", title,
       onclick: async (e) => {
         e.preventDefault();                 // a click in the summary would toggle the block
         e.currentTarget.disabled = true;
-        try { await api.scriptDecide(w.taskId, "stop"); } catch (err) { toastError(err, "Not done."); }
+        try { await api.scriptDecide(w.taskId, choice); } catch (err) { toastError(err, "Not done."); }
         refreshPosted(chat.id);
-      } }, "Stop") : null;
+      } }, label) : null;
+    const stop = [control(w.canStopSnippet, "stop_snippet", "Stop snippet", "Stop the snippet that runs now"),
+                  control(w.canStopAttempt, "stop_attempt", "Stop this attempt", "Stop the running attempt only: the "
+                    + "job waits for the next version"),
+                  control(w.canStop, "stop", "Stop", "Stop the task's job")];
     const step = (text, warn) => h("div", { class: "chat-step" + (warn ? " warn" : "") },
       h("span", { class: "chat-step-dot" }), h("span", null, text));
-    const detailed = (s) => h("details", { class: "chat-step-detail" },         // a snippet: its code and its output
+    const key = w.taskId || m.id;           // the block keeps its state when it moves under its card
+    const detailed = (s) => h("details", { class: "chat-step-detail", open: openSteps.has(`${key}|${s.text}`) || null,
+      ontoggle: (e) => { if (e.currentTarget.open) openSteps.add(`${key}|${s.text}`); else openSteps.delete(`${key}|${s.text}`); } },
       h("summary", { class: "chat-step" + (s.warn ? " warn" : "") }, h("span", { class: "chat-step-dot" }),
         h("span", null, s.text)),
       h("pre", { class: "chat-code" }, s.detail.code), s.detail.output ? h("pre", { class: "chat-code" }, s.detail.output) : null);
-    const list = h("div", { class: "chat-steps" }, w.earlier ? step(w.earlier) : null,
-      ...w.steps.map((s) => (s.detail ? detailed(s) : step(s.text, s.warn))));
-    const block = h("details", { class: "chat-activity chat-work", open: openBlocks.has(m.id) || null,
-      ontoggle: (e) => { if (e.currentTarget.open) openBlocks.add(m.id); else openBlocks.delete(m.id); } },
+    const list = h("div", { class: "chat-steps", onscroll: (e) => stepsScroll.set(key,
+      { scrollTop: e.currentTarget.scrollTop, atEnd: atEnd(e.currentTarget, 8) }) },
+      w.earlier ? step(w.earlier) : null, ...w.steps.map((s) => (s.detail ? detailed(s) : step(s.text, s.warn))));
+    const block = h("details", { class: "chat-activity chat-work", open: openBlocks.has(key) || null,
+      ontoggle: (e) => { if (e.currentTarget.open) openBlocks.add(key); else openBlocks.delete(key); } },
       h("summary", { class: "chat-step" + (w.live ? " live" : "") }, h("span", { class: "chat-step-dot" }),
         h("span", null, w.line), stop), list);
     log.appendChild(h("div", { class: "chat-msg assistant" }, block));
-    list.scrollTop = list.scrollHeight;     // the latest steps in view
+    list.scrollTop = keptInner(stepsScroll.get(key), list);   // the latest steps, unless the user scrolled up
   }
 
   // ── client-side commands (never sent to the model) ────────────────────
@@ -1372,7 +1403,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     onQuestion(q) { renderQuestionCard(q); },
     onDone(pushed) { finishRender(pushed); },
     onChatsChanged() { refreshChats(); },
-    onPosted() { renderConversation(); },
+    onPosted() { renderConversation(place()); },   // the server changed it: the view stays where it was
   };
 
   // ── persistence sidebar ───────────────────────────────────────────────

@@ -162,7 +162,8 @@ def test_a_revision_that_moves_an_input_waits_for_a_click_and_continues_the_job(
     _until(run, lambda: assistant_scripts.get(tid)["status"] == "awaiting")
     t = assistant_scripts.get(tid)
     assert t["pending"]["changes"] == [f"input md (particles): {other}"]
-    assert chat_store.manager.get(cid)["messages"][-1]["id"] == t["mid"]      # the card, under the model's answer
+    assert [m["id"] for m in chat_store.manager.get(cid)["messages"][-2:]] == \
+        [t["mid"], t["work"]["mid"]]   # under the model's answer
     run(assistant_scripts.decide(tid, "approve_run", rev=2))               # the same job goes on
     _settle(run)
     t = assistant_scripts.get(tid)

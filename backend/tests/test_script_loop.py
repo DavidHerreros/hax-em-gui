@@ -73,7 +73,7 @@ def test_one_job_from_approval_to_green_and_its_outputs_wire_from_the_passing_at
     assert "ZeroDivisionError" in card["loop_attempts"][1]["error"] and "+x = 1 / 0" in card["loop_attempts"][1]["diff"]
     assert card["loop_attempts"][2]["note"] == "split by row parity instead" and "-x = 1 / 0" in card["loop_attempts"][2]["diff"]
     assert card["budget"]["used_turns"] == 2 and card["job"]["status"] == "succeeded"
-    blocks = [m for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "work"]
+    blocks = [m for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "work" and m["work"]]
     assert not _status_lines(cid) and len(blocks) == 1 and blocks[0]["work"]["line"].endswith("· 3 attempts · passed, not reviewed")
     texts = [m["content"] for m in _lines(cid)]
     assert not [x for x in texts if "Continue" in x or "revisions left" in x]       # never asked to continue
@@ -101,7 +101,8 @@ def test_a_changed_envelope_pauses_the_job_for_a_click(client, run, proj, script
     _until(run, lambda: assistant_scripts.get(tid)["status"] == "awaiting")
     t = assistant_scripts.get(tid)
     assert t["pending"]["changes"] == ["outputs: particles, particles → particles, particles, particles"]
-    assert chat_store.manager.get(cid)["messages"][-1]["id"] == t["mid"]           # the card, at the end
+    assert [m["id"] for m in chat_store.manager.get(cid)["messages"][-2:]] == \
+        [t["mid"], t["work"]["mid"]]   # the card and its block, at the end
     job = manager.get(t["job_id"])
     assert job["status"] == "running"                                            # the same job waits
     with pytest.raises(assistant_scripts.OutOfDate):
@@ -153,7 +154,8 @@ def test_a_change_asked_for_while_paused_comes_as_a_new_card_whose_click_continu
     _user_turn(run, s, "split them by row parity instead", cid, proj["id"])     # instead of Resume
     t = assistant_scripts.get(tid)
     assert t["status"] == "awaiting" and t["pending"]["kind"] == "resume" and t["message"].startswith("This version continues the paused task")
-    assert chat_store.manager.get(cid)["messages"][-1]["id"] == t["mid"]           # the new card, at the end
+    assert [m["id"] for m in chat_store.manager.get(cid)["messages"][-2:]] == \
+        [t["mid"], t["work"]["mid"]]   # the new card, then the block
     assert manager.get(t["job_id"])["status"] == "running"                       # the same job waits
     run(assistant_scripts.decide(tid, "approve_run", rev=3))
     assert assistant_scripts.get(tid)["budget"]["used_turns"] == 0               # a fresh budget, as Resume
@@ -179,7 +181,8 @@ def test_a_change_asked_for_while_a_card_waits_replaces_it(client, run, proj, sc
     _user_turn(run, s, "copy the odd half too", cid, proj["id"])                # instead of a click
     t = assistant_scripts.get(tid)
     assert [p["state"] for p in t["proposals"]] == ["approved", "superseded", "awaiting"] and t["status"] == "awaiting"
-    assert chat_store.manager.get(cid)["messages"][-1]["id"] == t["mid"]
+    assert [m["id"] for m in chat_store.manager.get(cid)["messages"][-2:]] == \
+        [t["mid"], t["work"]["mid"]]
     with pytest.raises(assistant_scripts.OutOfDate):                              # the old card's click
         run(assistant_scripts.decide(tid, "approve_run", rev=2))
     _user_turn(run, s, "no, keep the two outputs", cid, proj["id"])              # inside what was approved: it runs

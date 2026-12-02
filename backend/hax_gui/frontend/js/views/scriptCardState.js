@@ -6,7 +6,8 @@ export const STATUS_LABEL = {
   saved: "Saved as a program, not run", rejected: "Rejected", stopped: "Stopped", paused: "Paused",
 };
 export const CHOICES = { approve_run: "Approve and run", save: "Save without running", reject: "Reject", stop: "Stop",
-                         resume: "Resume", accept: "Accept this result" };
+                         resume: "Resume", accept: "Accept this result", restart: "Start again",
+                         stop_attempt: "Stop this attempt" };
 // While a task's job waits for a changed envelope, the same two clicks continue it or end it.
 export const LOOP_CHOICES = { approve_run: "Approve the change and continue", reject: "Reject (ends the job)" };
 const KIND = { particles: "particles", volume: "a volume", mask: "a mask", half_maps: "half maps", latents: "latents",
@@ -47,10 +48,15 @@ export function cardState(task) {
     missing: cur.missing || [], notes: cur.notes || [],
     // a replaced proposal cannot be approved; a job waiting on a changed envelope: continue or end it
     buttons: awaiting && !task.replaced_by ? (looping || cur.plan ? ["approve_run", "reject"] : ["approve_run", "save", "reject"])
-      : task.status === "paused" && looping ? (task.candidate ? ["accept", "resume"] : ["resume"]) : [],
+      : task.status === "paused" && looping ? (task.candidate ? ["accept", "resume"] : ["resume"])
+      : task.status === "failed" && looping && task.can_restart ? ["restart"] : [],
     labels: looping ? LOOP_CHOICES : {},
     canStop: looping ? ["running", "awaiting", "paused"].includes(task.status) && Boolean(task.job)
       && ACTIVE.includes(task.job.status) : ["running", "failed"].includes(task.status),
+    // one attempt alone, while it runs (the job goes on with the next version)
+    canStopAttempt: looping && task.status === "running" && Boolean(task.job) && ACTIVE.includes(task.job.status)
+      && ((task.loop_attempts || []).slice(-1)[0] || {}).outcome === "running",
+    expectedText: d.needs && d.needs.expected_s ? `expected to take about ${duration(d.needs.expected_s)}` : null,
     job: looping && task.job ? `${task.job.name || task.job.id} — ${task.job.status}` : null,
     attempts: (task.loop_attempts || []).map(attemptLine),
     budget: looping && task.budget ? budgetLine(task.budget) : null,
@@ -74,6 +80,7 @@ export function cardState(task) {
 }
 
 const ACTIVE = ["pending", "queued", "running", "cancelling"];
+export const duration = (s) => (s < 90 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`);
 // The result shown on the card: what the accepted (or waiting, or passing) attempt produced, and who accepted it.
 export function resultLines(task) {
   const lines = (task && task.result) || [];
@@ -129,6 +136,19 @@ export const isCardStub = (m) => Boolean(m && m.posted === "script" && m.stub &&
 export const isLiveCard = (task, m) => Boolean(task && m && (!task.mid || task.mid === m.id));
 export const stubText = (task) => `This task continues in the card below — revision ${((task && task.proposals) || []).length}.`;
 
+// Settings → Scripts: what the snippets' scratch folders hold now, and what a "Clear" removed.
+const mb = (b) => `${((b || 0) / 2 ** 20).toFixed(1)} MB`;
+export function scratchLine(x) {
+  if (!x) return "";
+  return `Scratch now: ${mb(x.bytes)} in ${x.tasks} task(s)`
+    + (x.orphans ? `; ${mb(x.orphan_bytes)} in ${x.orphans} folder(s) not belonging to a known task (left as they are)` : "")
+    + ".";
+}
+export function clearedLine(r) {
+  return `Cleared the scratch of ${r.tasks} finished task(s): ${r.files} entries, ${mb(r.bytes)}.`
+    + (r.left && r.left.length ? ` Left: ${r.left.join("; ")}.` : "");
+}
+
 // A script task's working block (posted by the server, changed in place): its line, live while the job works, the
 // steps (the oldest ones counted), and Stop while there is something to stop.
 export const isWorkBlock = (m) => Boolean(m && m.posted === "work" && m.work);
@@ -141,7 +161,9 @@ export function workState(m) {
                                                  warn: ["fail", "warn", "pause", "end"].includes(s.kind),
                                                  detail: s.detail ? { code: String(s.detail.code || ""),
                                                                       output: String(s.detail.output || "") } : null })),
-           canStop: Boolean(w.stoppable) && w.state !== "ended" };
+           canStop: Boolean(w.stoppable) && w.state !== "ended",
+           canStopAttempt: Boolean(w.attempt_running) && w.state !== "ended",
+           canStopSnippet: Boolean(w.snippet_running) && w.state !== "ended" };
 }
 
 // The script tasks a chat's history shows cards for, in order (posted by the server, so they survive switches).

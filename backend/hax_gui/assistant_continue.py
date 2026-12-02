@@ -137,7 +137,8 @@ class _Nobody:
             self.notes.append(text)
 
 
-async def _turn(rec: dict[str, Any], prompt: str, reply: dict | None = None, on_tool=None, on_note=None) -> bool:
+async def _turn(rec: dict[str, Any], prompt: str, reply: dict | None = None, on_tool=None, on_note=None,
+                cancel: threading.Event | None = None) -> bool:
     """One server-started turn in the chat; False when the model could not be run (it is said in the chat). With
     ``reply`` nothing is posted: the reply (``text``, ``notes``, or ``error``) goes there; ``on_tool(name, args)``
     hears each tool call, ``on_note(text)`` what the model says between them; ``rec["max_steps"]``: its rounds."""
@@ -145,7 +146,7 @@ async def _turn(rec: dict[str, Any], prompt: str, reply: dict | None = None, on_
     chat_id = rec["chat_id"]
     assistant_monitor.turn_started(chat_id)          # reviews and other continuations wait for it
     try:
-        cancel, inter, started = threading.Event(), _Nobody(), []
+        cancel, inter, started = cancel or threading.Event(), _Nobody(), []
         aloop = asyncio.get_running_loop()
         tools = assistant_tools.chat_tools(aloop, inter, cancel, rec.get("project_id"),
                                            chat_id=chat_id, depth=rec["depth"] + 1, started=started)

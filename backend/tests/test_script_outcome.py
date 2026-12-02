@@ -66,7 +66,7 @@ def test_a_success_claim_is_corrected_and_the_loop_goes_on(client, run, proj, sc
     _settle(run, timeout=180)
     assert _tool_results(be, 3)[-1]["status"] == "still_running" and "do not describe it as a success" in \
         _tool_results(be, 3)[-1]["note"]
-    steps = [s["text"] for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "work"
+    steps = [s["text"] for m in chat_store.manager.get(cid)["messages"] if m.get("posted") == "work" and m["work"]
              for s in m["work"]["steps"]]
     claim = steps.index("The assistant: It works now.")        # the model's claim, in the block; the server's says failed
     assert next(x for x in steps[claim:] if x.startswith("Attempt 2 ")).startswith("Attempt 2 failed")

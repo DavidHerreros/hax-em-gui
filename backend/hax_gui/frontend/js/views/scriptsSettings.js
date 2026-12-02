@@ -5,6 +5,7 @@ import { h, clear, append } from "../h.js";
 import { api } from "../api.js";
 import { errText } from "../toast.js";
 import { openFilePicker } from "./filePicker.js";
+import { scratchLine, clearedLine } from "./scriptCardState.js";
 
 export function ScriptsBlock() {
   const root = h("div", { id: "setting-scripts", style: { marginTop: "22px" } });
@@ -53,6 +54,17 @@ export function ScriptsBlock() {
           s.scripts_tidy_failed, false, (on) => put({ tidy_failed: on })),
         h("div", { class: "field-help" }, "Only a task's own failed run folders, checked one by one; their error logs "
           + "stay on its card, and the stored versions of the script are kept."),
+        toggle("Remove a script task's scratch files when it ends", s.scripts_scratch_cleanup, false,
+          (on) => put({ scratch_cleanup: on })),
+        h("div", { class: "row", style: { gap: "8px", alignItems: "center", flexWrap: "wrap" } },
+          h("span", { class: "field-help" }, scratchLine(s.scratch)),
+          h("button", { class: "btn small secondary", onclick: async (e) => {
+            e.currentTarget.disabled = true;
+            try { const r = await api.clearScratch(); s = { ...s, scratch: r.scratch, cleared: clearedLine(r) }; msg = null; }
+            catch (err) { msg = errText(err); }
+            render();
+          } }, "Clear scratch of finished tasks"),
+          s.cleared ? h("span", { class: "field-help" }, s.cleared) : null),
         h("div", { class: "row", style: { gap: "8px", alignItems: "center", marginTop: "10px", flexWrap: "wrap" } },
           h("span", null, "After your approval the assistant keeps fixing a script in its one job for up to"),
           h("input", { class: "input", type: "number", min: s.budget_range.scripts_budget_minutes[0],

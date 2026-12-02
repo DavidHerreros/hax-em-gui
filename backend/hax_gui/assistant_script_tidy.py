@@ -7,12 +7,16 @@ asked (the task's own success, or the user's click on its card). A job is remove
 ``delete`` (the user's Delete button) only when every check in ``_check`` holds, read again right before the
 removal; otherwise it is left and the reason is kept on the card. Before a removal its log tail and facts are kept
 in the task. The stored program versions are never touched.
+
+The second deletion, narrower still: ``remove_scratch`` removes ONE task's scratch folder (the files its snippets
+wrote, outside the project, and their logs) when the task has ended, from a task id only. Its checks are below.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 import stat
 from typing import Any
 
@@ -22,6 +26,9 @@ from .jobs import ACTIVE, manager
 
 TAIL_BYTES = 4000
 MAX_ENTRIES = 200_000          # a folder holding more is not walked through, so it is left
+SCRATCH_DIR, SCRATCH_MAX = "script_scratch", 50_000     # a task's scratch: <data_dir>/script_scratch/<task id>
+_TASK_ID = re.compile(r"[0-9a-f]{12}")                  # as assistant_scripts names its tasks
+_NO_FOLLOW = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 log = logging.getLogger(__name__)
 
 
@@ -187,6 +194,119 @@ def _audit(project: str, task_id: str, job_id: str, by: str, decision: str, deta
                                          "job_id": job_id, "by": by, "detail": detail})
     except Exception:  # noqa: BLE001 - the task record keeps it anyway
         log.exception("could not write the audit line of a tidy-up")
+
+
+class Stop(Exception):
+    """The scratch folder is left as it is (from that point on): the message says why."""
+
+
+def _scratch_walk(fd: int, dev: int, count: list, remove: bool) -> None:
+    """Every entry under the open folder ``fd``, never following a link and never leaving its device: count it
+    (and its bytes) or, with ``remove``, remove it; Stop at anything but a regular file, a link or a folder."""
+    with os.scandir(fd) as it:
+        names = [e.name for e in it]
+    for name in names:
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        count[0] += 1
+        if count[0] > SCRATCH_MAX:
+            raise Stop(f"it holds more than {SCRATCH_MAX} entries")
+        if stat.S_ISDIR(st.st_mode):
+            if st.st_dev != dev:
+                raise Stop(f"{name} is on another device (a mount)")
+            sub = os.open(name, _NO_FOLLOW, dir_fd=fd)
+            try:
+                _scratch_walk(sub, dev, count, remove)
+            finally:
+                os.close(sub)
+            if remove:
+                os.rmdir(name, dir_fd=fd)
+        elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            count[1] += st.st_size if stat.S_ISREG(st.st_mode) else 0
+            if remove:
+                os.unlink(name, dir_fd=fd)              # a link: the link itself, never what it points to
+        else:
+            raise Stop(f"{name} is a device, pipe or socket")
+
+
+def remove_scratch(task_id: str, by: str) -> dict[str, Any]:
+    """Remove the scratch folder of ``task_id`` (its snippets' files and logs), once the task has ended; the
+    second and narrowest deletion of the assistant. In this order, or nothing is removed:
+    1. ``task_id`` matches the store's id pattern and names a task of the store whose job is not alive (never a path,
+       never text from the model; ``by``: "ended", "startup" or "user");
+    2. the folder is exactly <data_dir>/script_scratch/<task id>, and its real path is that path (no link on it);
+    3. it is a folder of this user, on the data folder's device;
+    4. a first walk (links never followed, directory descriptors only) finds only regular files, links and folders on
+       that device, at most SCRATCH_MAX entries; the removal walk checks each entry again and stops at anything else.
+    It is said in the task's project audit (files and bytes)."""
+    from . import assistant_script_loop as loop
+    from .config import settings
+    if by not in ("ended", "startup", "user"):
+        raise ValueError("by is 'ended', 'startup' or 'user'")
+    task = assistant_scripts.get(task_id) if isinstance(task_id, str) and _TASK_ID.fullmatch(task_id) else None
+    if task is None:
+        return {"removed": 0, "bytes": 0, "refused": "not a task of this GUI"}
+    if loop.alive(task):
+        return {"removed": 0, "bytes": 0, "refused": "its job is still running"}
+    data = os.path.realpath(settings.data_dir)          # the user may link the data folder; nothing below it
+    base = os.path.join(data, SCRATCH_DIR)
+    path = os.path.join(base, task_id)
+    if not os.path.lexists(path):
+        return {"removed": 0, "bytes": 0, "refused": None}
+    if os.path.realpath(path) != path:
+        return {"removed": 0, "bytes": 0, "refused": "a link is on its path"}
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_dev != os.stat(data).st_dev:
+        return {"removed": 0, "bytes": 0, "refused": "it is not a folder of this user on the data folder's device"}
+    count, seen = [0, 0], None
+    base_fd = os.open(base, _NO_FOLLOW)
+    try:
+        fd = os.open(task_id, _NO_FOLLOW, dir_fd=base_fd)
+        try:
+            if os.fstat(fd).st_ino != st.st_ino:
+                raise Stop("it changed while being checked")
+            _scratch_walk(fd, st.st_dev, count, remove=False)
+            seen, count = count, [0, 0]
+            _scratch_walk(fd, st.st_dev, count, remove=True)
+        finally:
+            os.close(fd)
+        os.rmdir(task_id, dir_fd=base_fd)
+    except (Stop, OSError) as e:                    # nothing more is removed
+        done = count if seen else [0, 0]
+        why = str(e) if isinstance(e, Stop) else f"it changed while being removed ({e.strerror})"
+        return {"removed": done[0], "bytes": done[1], "refused": why}
+    finally:
+        os.close(base_fd)
+    folder = projects.dir_for(task.get("project_id") or "")
+    try:
+        if folder is not None:
+            assistant_bridge.audit(os.path.realpath(folder), {"action": "remove_scratch", "task_id": task_id, "by": by,
+                                                              "files": seen[0], "bytes": seen[1]})
+    except Exception:  # noqa: BLE001 - the removal is also logged here
+        log.exception("could not write the audit line of a scratch removal")
+    log.info("removed the scratch of task %s (%s entries, %s bytes, by %s)", task_id, seen[0], seen[1], by)
+    return {"removed": seen[0], "bytes": seen[1], "refused": None}
+
+
+def scratch_usage() -> dict[str, Any]:
+    """What the scratch folders hold now: of known tasks (ended or not) and of folders that belong to no known task
+    (never removed by this code: counted only). Nothing is followed or opened."""
+    from .config import settings
+    from hax_assistant.custom import snippet
+    base = os.path.join(os.path.abspath(settings.data_dir), SCRATCH_DIR)
+    known = set(assistant_scripts._load())
+    out = {"tasks": 0, "bytes": 0, "orphans": 0, "orphan_bytes": 0}
+    try:
+        with os.scandir(base) as it:
+            entries = [e for e in it if e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return out
+    for e in entries:
+        size = snippet.usage(e.path)[0]
+        if _TASK_ID.fullmatch(e.name) and e.name in known:
+            out["tasks"], out["bytes"] = out["tasks"] + 1, out["bytes"] + size
+        else:
+            out["orphans"], out["orphan_bytes"] = out["orphans"] + 1, out["orphan_bytes"] + size
+    return out
 
 
 def tidy(task_id: str, by: str) -> dict[str, Any]:

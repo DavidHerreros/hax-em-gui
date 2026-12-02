@@ -175,7 +175,7 @@ def test_the_users_scenario_the_card_moves_to_the_end_and_the_failures_are_state
         from hax_gui import assistant_monitor
         for _ in range(1200):
             if assistant_scripts.get(t2)["status"] == "awaiting" and not assistant_monitor._busy.get(cid) and \
-                    _shown(cid)[-1].get("id") == assistant_scripts.get(t2)["mid"]:
+                    _shown(cid)[-2].get("id") == assistant_scripts.get(t2)["mid"]:      # then its block
                 return
             await asyncio.sleep(0.1)
         t = assistant_scripts.get(t2)
@@ -187,15 +187,15 @@ def test_the_users_scenario_the_card_moves_to_the_end_and_the_failures_are_state
     assert job["name"] == "One mask per decoded state (script task)" and job["status"] == "running"
     assert [a["outcome"] for a in assistant_scripts.get(t2)["attempts"]] == ["failed"] * 3
     shown = _shown(cid)
-    steps = [s["text"] for m in shown if m.get("posted") == "work" and m["work"]["task_id"] == t2
+    steps = [s["text"] for m in shown if m.get("posted") == "work" and m["work"] and m["work"]["task_id"] == t2
              for s in m["work"]["steps"]]
     claim = steps.index("The assistant: Done: one mask per decoded state is written.")   # in the task's block
     assert next(x for x in reversed(steps[:claim]) if x.startswith("Attempt ")).startswith("Attempt 3 failed")
     assert not [m for m in shown if m.get("content") == "Done: one mask per decoded state is written."]
 
-    # the correction changes the outputs: the job waits for a click, the card is the last message
-    assert shown[-2]["content"] == "They failed: the masks need a folder output. I proposed a correction in a card."
-    assert shown[-1]["script"] == {"task_id": t2, "status": "awaiting", "rev": 4}
+    # the correction changes the outputs: the job waits for a click, the card and its block are the last messages
+    assert shown[-3]["content"] == "They failed: the masks need a folder output. I proposed a correction in a card."
+    assert shown[-2]["script"] == {"task_id": t2, "status": "awaiting", "rev": 4} and shown[-1]["work"]["task_id"] == t2
     assert len(_cards(cid, t2)) == 1                                              # one live card per task
     assert all(m["script"] is None for m in shown if (m.get("stub") or {}).get("task_id") == t2)
     said = be.tool_result(8)["said_to_user"]
@@ -210,7 +210,7 @@ def test_the_users_scenario_the_card_moves_to_the_end_and_the_failures_are_state
     assert listed[t2]["card"] == "posted again at the end of the chat"
     assert [a["outcome"] for a in listed[t2]["attempts"]] == ["failed"] * 3
     shown = _shown(cid)
-    assert shown[-1]["script"]["task_id"] == t2 and len(_cards(cid, t2)) == 1
+    assert shown[-2]["script"]["task_id"] == t2 and shown[-1]["work"]["task_id"] == t2 and len(_cards(cid, t2)) == 1
     assert assistant_scripts.get(t2)["status"] == "awaiting"
     assert _cards(cid, t1)[0]["script"]["status"] == "succeeded"                   # the first task never moved
 
