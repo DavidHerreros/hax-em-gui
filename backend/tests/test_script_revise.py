@@ -123,7 +123,9 @@ def test_a_failed_attempt_is_revised_and_runs_again_in_the_same_job(client, run,
     assert [m["content"] for m in _lines(cid)] == ["Fixed the indexing and ran it again."]   # no count, no tidy-up
     prompt = [m for m in be.calls[2] if m.role == "user"][-1].content       # the revision turn's prompt
     assert "Traceback" in prompt and "voxel_size" in prompt and BROKEN.strip().splitlines()[-1] in prompt
-    assert f'"name": "split_it"' in prompt and f"- md (particles): {particles}" in prompt and tid in prompt
+    sent = "".join(m.content + json.dumps([tc.arguments for tc in m.tool_calls]) for m in be.calls[2])
+    assert '"name": "split_it"' in sent and f"- md (particles): {particles}" in sent and tid in prompt
+    assert '"name": "split_it"' not in prompt                  # in its context already; the prompt says what is new
     assert "give_up_script" in prompt and "revisions used" in prompt                     # the budget, said once
     jobs = _custom_jobs(proj["id"])
     assert len(jobs) == 1 and jobs[0]["name"] == "Split even/odd (script task)" and jobs[0]["status"] == "succeeded"

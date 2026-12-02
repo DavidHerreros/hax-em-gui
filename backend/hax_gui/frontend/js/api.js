@@ -255,6 +255,11 @@ api.assistantConfig = () => req("/api/assistant/config");
 api.scriptsStatus = () => req("/api/assistant/scripts");
 api.putScripts = (data) => req("/api/assistant/scripts", { method: "PUT", body: JSON.stringify(data) });
 api.clearScratch = () => req("/api/assistant/scripts/scratch/clear", { method: "POST" });
+// The model's context in a chat: its meter, the user's compaction; the context settings (sizes, auto-compaction).
+api.chatContext = (cid) => req(`/api/assistant/chats/${encodeURIComponent(cid)}/context`);
+api.compactChat = (cid) => req(`/api/assistant/chats/${encodeURIComponent(cid)}/compact`, { method: "POST" });
+api.contextSettings = () => req("/api/assistant/context-settings");
+api.putContextSettings = (data) => req("/api/assistant/context-settings", { method: "PUT", body: JSON.stringify(data) });
 // Folders whose data the chat may give scripts, built-ins and saved tools (an entry is removed from the list only).
 api.addDataFolder = (path) => req("/api/assistant/scripts/data-folders", { method: "POST", body: JSON.stringify({ path }) });
 api.removeDataFolder = (path) =>

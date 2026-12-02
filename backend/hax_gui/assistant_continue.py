@@ -138,7 +138,7 @@ class _Nobody:
 
 
 async def _turn(rec: dict[str, Any], prompt: str, reply: dict | None = None, on_tool=None, on_note=None,
-                cancel: threading.Event | None = None) -> bool:
+                cancel: threading.Event | None = None, on_step=None) -> bool:
     """One server-started turn in the chat; False when the model could not be run (it is said in the chat). With
     ``reply`` nothing is posted: the reply (``text``, ``notes``, or ``error``) goes there; ``on_tool(name, args)``
     hears each tool call, ``on_note(text)`` what the model says between them; ``rec["max_steps"]``: its rounds."""
@@ -155,11 +155,12 @@ async def _turn(rec: dict[str, Any], prompt: str, reply: dict | None = None, on_
                    if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
         told = (lambda name, args: aloop.call_soon_threadsafe(on_tool, name, args)) if on_tool else None
         noted = (lambda text: aloop.call_soon_threadsafe(on_note, text)) if on_note else None
+        stepped = (lambda text: aloop.call_soon_threadsafe(on_step, text)) if on_step else None
         try:
-            text, _ = await asyncio.to_thread(assistant_monitor._run_review,
-                                              history + [{"role": "user", "content": prompt}], inter, tools, cancel,
+            text, _ = await asyncio.to_thread(assistant_monitor._run_review, history, inter, tools, cancel,
                                               rec.get("project_id"), on_tool=told, on_note=noted,
-                                              max_steps=rec.get("max_steps"))
+                                              max_steps=rec.get("max_steps"), chat_id=chat_id, prompt=prompt,
+                                              aloop=aloop, on_step=stepped)
         except Exception as exc:  # noqa: BLE001 - the user can still go on by hand
             if reply is not None:
                 reply["error"] = str(exc)

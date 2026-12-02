@@ -13,6 +13,7 @@ export const BUILTINS = [
   { name: "report", description: "PDF report of the attached run" },
   { name: "float", description: "Keep the chat on top of the other tabs" },
   { name: "new", description: "Start a new chat" },
+  { name: "compact", description: "Compact the conversation the model sees (the chat on screen stays complete)" },
   { name: "commands", description: "Create and edit your own commands" },
 ];
 // replaceChildren would print a skipped (null) child as the text "null".

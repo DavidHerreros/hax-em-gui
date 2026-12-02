@@ -131,7 +131,9 @@ def test_a_review_turn_rejects_a_result_and_accepts_the_fix(client, run, proj, s
     assert t["status"] == "succeeded" and t["review_rejects"] == 1 and len(_jobs(proj["id"])) == 1
     assert [(a["outcome"], a.get("review")) for a in t["attempts"]] == [("passed", "rejected"), ("passed", "accepted")]
     prompt = _prompt(be, "[automatic: attempt 1 of your script task")
-    assert "met every expectation" in prompt and REQUEST in prompt and "masks: 3 files" in prompt
+    assert "met every expectation" in prompt and "masks: 3 files" in prompt
+    sent = next(c for c in be.calls if c[-1].content == prompt)
+    assert REQUEST in "".join(m.content for m in sent[:-1]) and REQUEST not in prompt   # in its context already
     assert "accept_result" in prompt and "as many files as input states" in prompt
     steps = _steps(cid)
     assert steps.index("Checking the result of attempt 1") < next(

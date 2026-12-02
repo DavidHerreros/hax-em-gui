@@ -143,7 +143,7 @@ def test_watch_from_chats_links_moves_and_unlinks(client, run, diverging, no_des
     a, b = _chat("first"), _chat("second")
     _level("auto")
 
-    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None):
+    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None, **kw):
         yield {"type": "action", "action": {"kind": "watch_run", "job_id": None,
                                             "on": "stop" not in messages[-1]["content"]}}
     monkeypatch.setattr(assistant_bridge, "stream_events", stream)
@@ -171,7 +171,7 @@ def test_an_answer_never_goes_through_detection(monkeypatch):
     from hax_assistant.interaction import Question
     calls = []
 
-    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None):
+    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None, **kw):
         calls.append(messages[-1]["content"])
         ans = interaction.ask(Question("why", "What is it for?"))
         yield {"type": "content", "delta": f"noted: {ans}"}

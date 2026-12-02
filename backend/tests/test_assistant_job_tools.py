@@ -116,7 +116,7 @@ def test_write_report_builds_the_pdf_and_the_page_fetches_it(client, run, projec
     assert run(client.get(f"/api/assistant/run-report/{pred['id']}")).status_code == 404     # none built yet
     results = []
 
-    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None):
+    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None, **kw):
         tool = next(t for t in tools if t.spec.name == "write_report")
         results.append(tool.fn(None))                           # the attached run
         results.append(tool.fn(None, job=pred["id"]))

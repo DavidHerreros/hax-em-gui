@@ -299,7 +299,7 @@ def test_relaunch_is_a_new_job_and_resume_is_left_to_the_user(client, run, proje
 def test_socket_passes_gui_tools_and_places_proposals(project, monkeypatch, ready):
     seen = {}
 
-    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None):
+    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None, **kw):
         seen["tools"] = [t.spec.name for t in tools]
         yield {"type": "action", "action": {"kind": "create_job", "program": "hetsiren", "input_path": "/d/p.xmd"}}
     monkeypatch.setattr(assistant_bridge, "stream_events", stream)

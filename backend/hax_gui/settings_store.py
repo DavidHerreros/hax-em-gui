@@ -151,3 +151,21 @@ def set_source_repo(name: str, path: str | None) -> dict[str, str]:
         repos.pop(name, None)
     update({"source_repos": repos})
     return repos
+
+
+CONTEXT_DEFAULTS = {"context_sizes": {}, "context_auto": True, "context_auto_at": 0.75}
+CONTEXT_AUTO_RANGE = (0.3, 0.95)
+
+
+def context() -> dict[str, Any]:
+    """The assistant's context: a size per model (``"<endpoint>|<model>"``: tokens) the user gave, and when a chat's
+    transcript is compacted by itself (on/off, at which share of the size). Changed only by the user (routes)."""
+    data = load()
+    sizes = data.get("context_sizes")
+    sizes = {k: v for k, v in sizes.items() if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+             and 1024 <= v <= 10_000_000} if isinstance(sizes, dict) else {}
+    at = data.get("context_auto_at")
+    lo, hi = CONTEXT_AUTO_RANGE
+    return {"context_sizes": sizes, "context_auto": data.get("context_auto", True) is not False,
+            "context_auto_at": float(at) if isinstance(at, (int, float)) and not isinstance(at, bool)
+            and lo <= at <= hi else CONTEXT_DEFAULTS["context_auto_at"]}

@@ -163,7 +163,7 @@ def test_chat_question_answer_round_trip(monkeypatch):
     from hax_gui.app import app
     log: list = []
 
-    def fake_stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None):
+    def fake_stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None, **kw):
         yield {"type": "status", "text": "thinking"}
         try:
             ans = interaction.ask(Question("colour", "Which colour?", kind="choice",
@@ -531,7 +531,7 @@ def test_assistant_paths_never_delete():
     hits = []
     for rel in ("assistant.py", "watch.py", "assistant_actions.py", "assistant_workflows.py", "assistant_tools.py",
                 "assistant_monitor.py", "assistant_scripts.py", "assistant_continue.py", "custom_programs.py",
-                "assistant_script_tidy.py", "assistant_script_loop.py", "routes/custom.py"):
+                "assistant_script_tidy.py", "assistant_script_loop.py", "routes/custom.py", "assistant_context.py"):
         allowed = _WF_ALLOWED.get(rel)
         for n, line in enumerate((BACKEND / rel).read_text().splitlines(), 1):
             if _DESTRUCTIVE.search(allowed.sub("", line) if allowed else line):

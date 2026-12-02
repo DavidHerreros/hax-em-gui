@@ -28,6 +28,7 @@ import { onJobEvent } from "../events.js";
 import { cardState, CHOICES, gpuChoice, isCardStub, isLiveCard, isWorkBlock, stubText, workState } from "./scriptCardState.js";
 import { placeReply } from "./chatOrder.js";
 import { atEnd, keptInner, keptScroll } from "./chatScroll.js";
+import { meterState } from "./contextMeter.js";
 import { fileChip, isImage, showable, refusal, rememberThumb, MAX_FILES, PRIVACY, NO_PROJECT, NOT_SHOWN } from "./chatFiles.js";
 
 const GREETING =
@@ -97,7 +98,10 @@ let listening = false;
 function listen() {
   if (listening) return;
   listening = true;
-  onJobEvent((m) => { if (m.kind === "chat" && m.chat_id) refreshPosted(m.chat_id); });
+  onJobEvent((m) => {
+    if (m.kind === "chat" && m.chat_id) refreshPosted(m.chat_id);
+    if (m.kind === "chat_context" && m.chat_id && ctrl.hooks && active.id === m.chat_id) ctrl.hooks.onContext();
+  });
   api.chats().then((list) => {
     for (const c of list) if (c.unread && !recordOf(c.id)) serverUnread.add(c.id);
     changed();
@@ -365,7 +369,15 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   }, icon("refresh", 13));
   const settingsLink = h("a", { href: "#/settings", class: "chat-reindex", title: "Assistant settings: provider, models, docs",
     style: { display: "inline-flex", alignItems: "center", justifyContent: "center" } }, icon("gear", 13));
-  const statusLine = h("div", { class: "chat-status" }, statusText, reindexBtn, settingsLink, wsWarn);
+  // the context meter (what the model sees in this chat), next to the model's name; see refreshMeter
+  const meterLabel = h("span", null, "");
+  const meterFill = h("span", { class: "chat-meter-fill" });
+  const meterEl = h("button", { class: "chat-meter", style: { display: "none" }, onclick: () => openCompact() },
+    h("span", { class: "chat-meter-bar" }, meterFill), meterLabel);
+  const meterWrap = h("span", { class: "chat-meter-wrap" }, meterEl);
+  let meterPop = null;
+  const statusLine = h("div", { class: "chat-status" }, statusText, compact ? null : meterWrap, reindexBtn,
+    settingsLink, wsWarn);
   function showStatus(s) {
     statusText.textContent = s.available
       ? `model: ${s.model}  ·  docs: ${s.docs_grounding ? "on" : "off"}  ·  ${s.programs} programs, ${s.doc_chunks} doc chunks`
@@ -525,7 +537,8 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     clear(contextRow);
     append(contextRow, [icon("eye", 13),
       h("span", null, "Looking at ", h("strong", null, here.tab + (job ? ` · ${job.name || job.program}` : ""))),
-      here.jobId && !attached ? h("button", { class: "chat-link", onclick: () => attachJob(here.jobId) }, "Attach this run") : null]);
+      here.jobId && !attached ? h("button", { class: "chat-link", onclick: () => attachJob(here.jobId) }, "Attach this run") : null,
+      h("span", { class: "vwin-spacer" }), meterWrap]);
   }
   async function attachJob(id) {
     if (!id) { active.attachedRun = null; active.extraRuns = []; renderAttachRow(); return; }
@@ -592,6 +605,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         log.appendChild(h("div", { class: "chat-msg assistant" }, h("div", { class: "chat-card-stub" }, m.content)));
       } else if (m.script) scriptCard(m);   // the card says it all, from the task's current state
       else if (isWorkBlock(m)) workBlock(m);
+      else if (m.posted === "compact" && m.compact) compactMarker(m);
       else {
         bubble(m.role, m.content, m.shown, m.attachments);
         if (m.watch) findingCard(m);
@@ -914,6 +928,52 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     if (taskCache.has(m.script.task_id)) fill(taskCache.get(m.script.task_id));
     api.scriptTask(m.script.task_id).then(fill)
       .catch((e) => slot.replaceChildren(h("span", { class: "chat-action-warn" }, "Could not load it: " + errText(e))));
+  }
+
+  // ── where the conversation the model sees was compacted: a thin line, its summary inside ──
+  function compactMarker(m) {
+    log.appendChild(h("div", { class: "chat-msg assistant" }, h("details", { class: "chat-compact-marker" },
+      h("summary", null, m.content), h("div", { class: "chat-compact-summary" }, renderMarkdown(m.compact.summary || "")))));
+  }
+
+  // ── the context meter: what the model sees in this chat; a click offers to compact it ──
+  async function refreshMeter() {
+    const id = active.id;
+    if (!id) { meterEl.style.display = "none"; closeCompact(); return; }
+    let m;
+    try { m = await api.chatContext(id); } catch { meterEl.style.display = "none"; return; }
+    if (active.id !== id) return;
+    const st = meterState(m);
+    meterEl.style.display = st.show ? "" : "none";
+    meterLabel.textContent = st.label + (m.compacting ? " · compacting…" : "");
+    meterFill.style.width = `${st.pct || 0}%`;
+    meterEl.className = `chat-meter ${st.level}`;
+    meterEl.title = st.title;
+  }
+  function closeCompact() { if (meterPop) { meterPop.remove(); meterPop = null; } }
+  function openCompact() {
+    if (meterPop) { closeCompact(); return; }
+    const id = active.id;
+    const note = h("div", { class: "field-help" }, "");
+    const go = h("button", { class: "btn small", onclick: async () => {
+      go.disabled = true;
+      try {
+        const r = await api.compactChat(id);
+        note.textContent = r.queued ? "Queued: it compacts when the running turn ends." : "Compacting…";
+      } catch (e) { note.textContent = errText(e); go.disabled = false; }
+    } }, "Compact");
+    meterPop = h("div", { class: "chat-meter-pop" },
+      h("div", null, "Compact the conversation the model sees? Your chat on screen stays complete."),
+      h("div", { class: "row", style: { gap: "8px", marginTop: "8px" } }, go,
+        h("button", { class: "btn small secondary", onclick: closeCompact }, "Cancel")), note);
+    meterWrap.appendChild(meterPop);
+  }
+  async function compactCommand() {
+    if (!active.id) { notice("compact: nothing has been sent in this chat yet"); return; }
+    try {
+      const r = await api.compactChat(active.id);
+      notice(r.queued ? "compact: queued until the running turn ends" : "compact: compacting the conversation the model sees…");
+    } catch (e) { notice("compact: " + errText(e)); }
   }
 
   // ── a script task's working block: one line while it works, its steps when opened (the thinking disclosure) ──
@@ -1363,6 +1423,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     else if (name === "report") { if (active.attachedRun) downloadReport(); else notice("report: attach a run first (/attach)"); }
     else if (name === "float") { setFloating(!compact); if (compact) navigate("/assistant"); }
     else if (name === "new") newChat();
+    else if (name === "compact") compactCommand();
     else if (name === "commands") editCommands();
     else {
       const cmd = findCommand(name);
@@ -1401,7 +1462,8 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     onToken() { scheduleRender(); },
     onAction(rec) { renderActionCard(rec.action, rec); },
     onQuestion(q) { renderQuestionCard(q); },
-    onDone(pushed) { finishRender(pushed); },
+    onDone(pushed) { finishRender(pushed); refreshMeter(); },
+    onContext() { refreshMeter(); },
     onChatsChanged() { refreshChats(); },
     onPosted() { renderConversation(place()); },   // the server changed it: the view stays where it was
   };
@@ -1506,6 +1568,8 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     renderConversation();
     renderChatList();
     renderAttachRow();
+    closeCompact();
+    refreshMeter();
   }
   async function selectChat(id) {
     if (id === active.id) return;
@@ -1557,6 +1621,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   listen();
   active.unread = false;
   changed();
+  refreshMeter();
   const quickRow = h("div", { class: "chat-quick" });
   const renderQuick = () => quickRow.replaceChildren(...customCommands().filter((c) => c.pinned).map((c) =>
     h("button", { class: "chat-quick-btn", title: c.description, onclick: () => runCustom(c, "") }, "/" + c.name)));

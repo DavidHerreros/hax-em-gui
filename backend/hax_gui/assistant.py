@@ -18,6 +18,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from . import chats as chat_store
 from . import custom_programs, settings_store
 from .config import settings
 
@@ -521,7 +522,8 @@ def stream_events(messages: list[dict], grounded: bool = True,
                   run: Optional[dict] = None, allow_actions: bool = False,
                   interaction=None, tools=None, runs: Optional[list] = None,
                   project_notes: Optional[str] = None, attachments: Optional[list] = None,
-                  max_steps: Optional[int] = None) -> Iterator[dict]:
+                  max_steps: Optional[int] = None, chat_id: Optional[str] = None,
+                  server_prompt: Optional[str] = None, aloop=None, on_step=None) -> Iterator[dict]:
     """Yield typed events (status activity + content tokens + action proposals).
 
     ``run`` (optional) is a dict of resolved artifact paths for an attached run:
@@ -532,15 +534,40 @@ def stream_events(messages: list[dict], grounded: bool = True,
     ``interaction`` (a :class:`ChatInteraction`) lets the session ask the user.
     ``tools`` replace the free-tier tools of the same name (see assistant_tools). ``attachments`` are the chat's
     attached files (assistant_attachments.resolve).
+    With ``chat_id`` the free tier goes on from the chat's transcript (assistant_context): the new message is the
+    last user message of ``messages``, or ``server_prompt`` (a turn the server starts); ``on_step(text)`` hears a
+    compaction in the turn. Otherwise ``messages`` is the conversation (``server_prompt`` added at its end).
     """
     session = _get()
     notes = scratch_note() + ("\n" + custom_programs.scripts_note() if session.tier == "free" else "")
-    return session.stream_events(messages, grounded=grounded, run=run, allow_actions=allow_actions,
-                                 interaction=interaction, tools=tools, host_notes=notes,
-                                 **({"runs": runs} if runs else {}),
-                                 **({"project_notes": project_notes} if project_notes else {}),
-                                 **({"attachments": attachments} if attachments else {}),
-                                 **({"max_steps": max_steps} if max_steps else {}))
+    turn = None
+    if chat_id and session.tier == "free" and chat_store.manager.get(chat_id) is not None:
+        from . import assistant_context
+        new = [{"role": "user", "content": server_prompt, "server": True}] if server_prompt else \
+            [m for m in messages if isinstance(m, dict) and m.get("role") == "user"][-1:]
+        turn = assistant_context.begin(chat_id, session, visible=None if server_prompt else messages[:-1],
+                                       runs=[r["job_id"] for r in runs or ([run] if run else []) if r.get("job_id")],
+                                       aloop=aloop, on_step=on_step)
+        messages = new
+    elif server_prompt:
+        messages = list(messages) + [{"role": "user", "content": server_prompt}]
+    gen = session.stream_events(messages, grounded=grounded, run=run, allow_actions=allow_actions,
+                                interaction=interaction, tools=tools, host_notes=notes,
+                                **({"runs": runs} if runs else {}),
+                                **({"project_notes": project_notes} if project_notes else {}),
+                                **({"attachments": attachments} if attachments else {}),
+                                **({"max_steps": max_steps} if max_steps else {}),
+                                **({"turn": turn} if turn is not None else {}))
+    return gen if turn is None else _finishing(gen, turn)
+
+
+def _finishing(gen: Iterator[dict], turn) -> Iterator[dict]:
+    """The turn's messages join the chat's transcript when it ends, is stopped or fails."""
+    from . import assistant_context
+    try:
+        yield from gen
+    finally:
+        assistant_context.finish(turn)
 
 
 def project_notes(project_id: Optional[str]) -> str:

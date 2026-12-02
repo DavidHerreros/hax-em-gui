@@ -630,7 +630,11 @@ async def assistant_chat_ws(websocket: WebSocket) -> None:
                                                          **({"attachments": files} if files else {}),
                                                          **({"max_steps": script_loop.TASK_ROUNDS} if task else {}),
                                                          allow_actions=allow_actions,
-                                                         interaction=interaction, tools=tools)
+                                                         interaction=interaction, tools=tools, chat_id=chat_id,
+                                                         aloop=loop, on_step=(lambda text, task=task:
+                                                                              loop.call_soon_threadsafe(
+                                                                                  script_loop.work, task, text))
+                                                         if task else None)
                     for ev in gen:
                         if cancel.is_set():
                             break
@@ -763,7 +767,106 @@ def update_chat(cid: str, body: ChatUpdate) -> dict[str, Any]:
 def delete_chat(cid: str) -> dict[str, Any]:
     if not chat_store.manager.delete(cid):
         raise HTTPException(status_code=404, detail="chat not found")
+    if assistant_bridge.available():
+        from .. import assistant_context
+        assistant_context.forget(cid)                # its transcript files are emptied
     return {"ok": True}
+
+
+# -- the model's context in a chat: its meter, its compaction (the user's click), its transcript to read --
+def _context_session():
+    if not assistant_bridge.available():
+        raise HTTPException(status_code=404, detail="assistant not installed")
+    try:
+        return assistant_bridge._get()
+    except Exception as e:  # noqa: BLE001 - a bad config is said, not raised
+        raise HTTPException(status_code=503, detail=f"assistant unavailable: {e}") from None
+
+
+@router.get("/api/assistant/chats/{cid}/context", dependencies=[Depends(auth)])
+async def chat_context(cid: str) -> dict[str, Any]:
+    if chat_store.manager.get(cid) is None:
+        raise HTTPException(status_code=404, detail="chat not found")
+    from .. import assistant_context
+    session = await asyncio.to_thread(_context_session)
+    return {**await asyncio.to_thread(assistant_context.status, cid, session), "tier": session.tier,
+            "busy": bool(assistant_monitor._busy.get(cid))}
+
+
+_compactions: set = set()
+
+
+@router.post("/api/assistant/chats/{cid}/compact", dependencies=[Depends(auth)])
+async def chat_compact(cid: str) -> dict[str, Any]:
+    """The user's compaction of the conversation the model sees (the chat on screen keeps everything); while a
+    turn of the chat runs it waits for its end."""
+    if chat_store.manager.get(cid) is None:
+        raise HTTPException(status_code=404, detail="chat not found")
+    from .. import assistant_context
+    session = await asyncio.to_thread(_context_session)
+    if session.tier != "free":
+        raise HTTPException(status_code=409, detail="this model has no continuous context to compact (guided tier)")
+    loop, queued = asyncio.get_running_loop(), bool(assistant_monitor._busy.get(cid))
+
+    def start() -> None:
+        task = loop.create_task(asyncio.to_thread(assistant_context.compact_chat, cid, session, loop))
+        _compactions.add(task)
+        task.add_done_callback(_compactions.discard)
+    assistant_monitor.when_free(cid, start)
+    return {"queued": queued}
+
+
+@router.get("/api/assistant/chats/{cid}/transcript", dependencies=[Depends(auth)])
+def chat_transcript(cid: str, before: bool = False) -> dict[str, Any]:
+    """What the model sees in this chat (``before``: as it was before the last compaction), to read."""
+    if chat_store.manager.get(cid) is None or not assistant_bridge.available():
+        raise HTTPException(status_code=404, detail="chat not found")
+    from .. import assistant_context
+    return assistant_context.debug_view(cid, before)
+
+
+class ContextSettings(BaseModel):
+    size: int | None = Field(default=None, ge=0, le=10_000_000)   # the current model's size; 0 clears it
+    auto: bool | None = None
+    auto_at: float | None = Field(default=None, ge=0.3, le=0.95)
+
+
+def _context_settings(session) -> dict[str, Any]:
+    from .. import assistant_context, settings_store
+    ctx = settings_store.context()
+    info = assistant_context.size_info(session)
+    return {**ctx, "model": info["model"], "key": info["key"], "size": ctx["context_sizes"].get(info["key"]),
+            "detected": info["detected"]}
+
+
+@router.get("/api/assistant/context-settings", dependencies=[Depends(auth)])
+async def context_settings_get() -> dict[str, Any]:
+    session = await asyncio.to_thread(_context_session)
+    return await asyncio.to_thread(_context_settings, session)
+
+
+@router.put("/api/assistant/context-settings", dependencies=[Depends(auth)])
+async def context_settings_put(body: ContextSettings) -> dict[str, Any]:
+    """The user's context settings: the current model's size (in tokens), and when chats compact by themselves."""
+    from .. import assistant_context, settings_store
+    session = await asyncio.to_thread(_context_session)
+    change: dict[str, Any] = {}
+    if body.size is not None:
+        if body.size and body.size < 1024:
+            raise HTTPException(status_code=422, detail="a context size is at least 1024 tokens")
+        sizes = dict(settings_store.context()["context_sizes"])
+        key = assistant_context.model_key(session)
+        sizes.pop(key, None)
+        if body.size:
+            sizes[key] = body.size
+        change["context_sizes"] = sizes
+    if body.auto is not None:
+        change["context_auto"] = body.auto
+    if body.auto_at is not None:
+        change["context_auto_at"] = body.auto_at
+    if change:
+        settings_store.update(change)
+    return await asyncio.to_thread(_context_settings, session)
 
 
 # -- files attached to chat messages (the user's uploads; stored server-side, referred to by name) --

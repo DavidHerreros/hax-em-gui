@@ -816,7 +816,7 @@ async def _loop_revision_turn(task_id: str) -> None:
         ran = await assistant_continue._turn(rec, prompt, reply=reply,
                                              on_tool=lambda name, args: loop.tool_step(task_id, name, args),
                                              on_note=lambda text: loop.work(task_id, f"The assistant: {text}", "model"),
-                                             cancel=stop)
+                                             cancel=stop, on_step=lambda text: loop.work(task_id, text))
     finally:                                         # this turn's request only: the turn may have queued the next
         loop._turn_cancels.pop(task_id, None)
         task = update(task_id, lambda t: t.pop("revise", None) if (t.get("revise") or {}).get("queued") == asked
@@ -879,7 +879,7 @@ async def _checkin_turn(task_id: str) -> None:
         await assistant_continue._turn(rec, _checkin_prompt(task, n, sig, stack), reply=reply,
                                        on_tool=lambda name, args: loop.tool_step(task_id, name, args),
                                        on_note=lambda text: loop.work(task_id, f"The assistant: {text}", "model"),
-                                       cancel=stop)
+                                       cancel=stop, on_step=lambda text: loop.work(task_id, text))
     finally:
         loop._turn_cancels.pop(task_id, None)
         task = update(task_id, lambda t: (t.pop("revise", None) if (t.get("revise") or {}).get("queued") == asked
@@ -906,14 +906,14 @@ def _checkin_prompt(task: dict[str, Any], n: int, sig: dict, stack: str) -> str:
 
 
 def _first_prompt(task: dict[str, Any]) -> str:
-    """The model's turn after the user approved a plan: write the first version, trying the uncertain parts."""
+    """The model's turn after the user approved a plan: write the first version, trying the uncertain parts. Its
+    plan and declaration are in the model's context (its own proposal, or the server's state message)."""
     from . import assistant_script_loop as loop
     prop = task["proposals"][-1]
     decl = {k: v for k, v in prop["decl"].items() if k != "provenance"}
     expected = "\n".join(f"- {e['name']}: {'; '.join(e['lines'])}" for e in prop.get("expected") or [])
     return (f"[automatic: the user approved the plan of your script task {task['id']}] Write its script now, in its "
-            f"job.\nThe user's request: {task.get('request') or '(not recorded)'}\nThe plan:\n{prop.get('plan')}\n"
-            f"Its declaration:\n```json\n{json.dumps(decl, indent=1)}\n```\n"
+            f"job, following the plan and declaration you proposed.\n"
             f"Its inputs, as given:\n{_inputs_text(decl, prop['values'], prop['params'])}\n"
             f"Its expected results:\n{expected}\n"
             "Try the uncertain parts first with run_snippet (it reads what the script may read and writes a scratch "
@@ -928,27 +928,24 @@ def _review_prompt(task: dict[str, Any], n: int) -> str:
     expected = "\n".join(f"- {k}: {'; '.join(v)}" for k, v in m["expected_results"].items())
     produced = "\n".join(f"- {x}" for x in m["produced"]) or "- (no summary)"
     return (f"[automatic: attempt {n} of your script task {task['id']} met every expectation] Before it is final, "
-            f"check that it is what the user asked for.\nThe user's request: {m['request']}\nThe program: "
-            f"{m['program']} — {m['method']}\nIts expected results (approved by the user; all met):\n{expected}\n"
+            f"check that it is what the user asked for.\nIts expected results (approved by the user; all met):\n"
+            f"{expected}\n"
             f"What attempt {n} produced:\n{produced}\nIts output folder: {m['output_folder']}\n"
             + loop.REVIEW_NOTE.format(task_id=task["id"]) + f" ({loop.budget_text(task)}.)")
 
 
 def _loop_prompt(task: dict[str, Any]) -> str:
-    """What the model needs to fix the last failed attempt: why it failed, its log, the code that ran, inputs."""
+    """What is new for the model after a failed attempt: why it failed and its log (the code, declaration and
+    inputs are in its context: its own proposal, or the server's state message)."""
     from . import assistant_script_loop as loop
     a = task["attempts"][-1]
-    prop = _rev(task, a["proposal"])
-    decl = {k: v for k, v in prop["decl"].items() if k != "provenance"}
     same = loop.same_errors(task)
-    return (f"[automatic: attempt {a['n']} of your script task {task['id']} failed] It ran version {a['version']} in "
-            f"the task's job {task['job_id']}" + (f": {'; '.join(a.get('reasons') or [])}" if a.get("reasons") else "")
+    return (f"[automatic: attempt {a['n']} of your script task {task['id']} failed] It ran version {a['version']} "
+            f"(revision {a['proposal']}) in the task's job {task['job_id']}"
+            + (f": {'; '.join(a.get('reasons') or [])}" if a.get("reasons") else "")
             + f".\nThe end of its log:\n```\n{a.get('error') or '(no log)'}\n```\n"
             + (loop.STUCK_HINT.format(n=same) + "\n" if same >= loop.SAME_HINT else "")
-            + f"The script that ran:\n```python\n{_source(prop.get('program'), prop['code'])}\n```\n"
-            f"Its declaration:\n```json\n{json.dumps(decl, indent=1)}\n```\n"
-            f"Its inputs, as given:\n{_inputs_text(decl, prop['values'], prop['params'])}\n"
-            f"Fix it and submit it with propose_script and task_id \"{task['id']}\" (change_note: what you changed "
+            + f"Fix it and submit it with propose_script and task_id \"{task['id']}\" (change_note: what you changed "
             f"and why, one sentence): it runs at once as the next attempt of the same job while its inputs, outputs "
             f"(kind and number), network, GPU and limits stay as the user approved ({loop.budget_text(task)}); "
             "rewriting the method is fine. A change to those waits for the user's click. If it cannot work, call "

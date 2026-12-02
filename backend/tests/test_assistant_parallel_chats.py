@@ -44,7 +44,7 @@ def fake(monkeypatch):
     st = {"release": threading.Event(), "inside": threading.Event(), "late": [], "finished": [],
           "interactions": [], "threads": []}
 
-    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None):
+    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None, **kw):
         text = messages[-1]["content"]
         st["interactions"].append(interaction)
         st["threads"].append(threading.current_thread())
@@ -102,7 +102,7 @@ def test_stop_ends_a_blocked_turn_at_once(fake):
 def test_two_sockets_stream_side_by_side(monkeypatch):
     both = threading.Barrier(2, timeout=10)       # passes only while both turns are in flight
 
-    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None):
+    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None, **kw):
         who = messages[-1]["content"]
         yield {"type": "status", "text": f"{who} step"}
         both.wait()
@@ -123,7 +123,7 @@ def test_answer_continues_and_cancel_releases_a_pending_question(monkeypatch):
     from hax_assistant.interaction import Cancelled, Question
     released = threading.Event()
 
-    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None):
+    def stream(messages, grounded=True, run=None, allow_actions=False, interaction=None, tools=None, **kw):
         yield {"type": "status", "text": "asking"}
         try:
             ans = interaction.ask(Question("go", "Go on?", kind="confirm"))

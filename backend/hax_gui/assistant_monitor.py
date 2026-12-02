@@ -308,12 +308,18 @@ def _describe(p: dict[str, Any]) -> str:
 
 def _run_review(messages: list[dict], interaction: ReviewInteraction, tools: list,
                 cancel: threading.Event, project_id: str | None = None, on_tool=None, on_note=None,
-                max_steps: int | None = None) -> tuple[str, list[dict]]:
+                max_steps: int | None = None, chat_id: str | None = None, prompt: str | None = None,
+                aloop=None, on_step=None) -> tuple[str, list[dict]]:
+    """A turn the server starts: ``prompt`` after ``messages`` (the chat's last messages), or, with ``chat_id`` in
+    the free tier, after the chat's transcript."""
     text, calls = [], []
     known = assistant_bridge.project_notes(project_id)          # the project's notes, as background
     for ev in assistant_bridge.stream_events(messages, grounded=False, interaction=interaction, tools=tools,
                                              **({"project_notes": known} if known else {}),
-                                             **({"max_steps": max_steps} if max_steps else {})):
+                                             **({"max_steps": max_steps} if max_steps else {}),
+                                             **({"chat_id": chat_id, "aloop": aloop, "on_step": on_step}
+                                                if chat_id else {}),
+                                             **({"server_prompt": prompt} if prompt else {})):
         if ev.get("type") == "content":             # kept even when the turn is stopped right after it
             text.append(ev.get("delta") or "")
         if cancel.is_set():
@@ -341,9 +347,10 @@ async def _review(chat_id: str, job: dict[str, Any], finding: dict[str, Any], ev
     history = [{"role": m["role"], "content": m["content"]}
                for m in ((chat_store.manager.get(chat_id) or {}).get("messages") or [])[-20:]
                if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
-    messages = history + [{"role": "user", "content": _prompt(now, finding, event)}]
-    worker = asyncio.ensure_future(asyncio.to_thread(_run_review, messages, inter, tools, cancel,
-                                                     job.get("project_id")))
+    worker = asyncio.ensure_future(asyncio.to_thread(_run_review, history, inter, tools, cancel,
+                                                     job.get("project_id"), chat_id=chat_id,
+                                                     prompt=_prompt(now, finding, event),
+                                                     aloop=asyncio.get_running_loop()))
     while not worker.done():
         await asyncio.wait({worker}, timeout=2.0)
         if not worker.done() and (manager.get(job["id"]) or {}).get("status") not in ACTIVE:

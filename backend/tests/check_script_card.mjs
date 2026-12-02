@@ -8,6 +8,7 @@ import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU, isCardStub, isL
   from "../hax_gui/frontend/js/views/scriptCardState.js";
 import { placeReply } from "../hax_gui/frontend/js/views/chatOrder.js";
 import { atEnd, keptInner, keptScroll } from "../hax_gui/frontend/js/views/chatScroll.js";
+import { meterState, kTokens } from "../hax_gui/frontend/js/views/contextMeter.js";
 import { outputsOfKind, defaultOutput, needsChoice, inputLabel } from "../hax_gui/frontend/js/views/customPorts.js";
 
 let failed = 0;
@@ -302,6 +303,25 @@ ok(keptInner(undefined, { scrollHeight: 900, clientHeight: 300 }) === 600
    && keptInner({ scrollTop: 600, atEnd: true }, { scrollHeight: 1000, clientHeight: 300 }) === 700
    && keptInner({ scrollTop: 120, atEnd: false }, { scrollHeight: 1000, clientHeight: 300 }) === 120,
    "a steps list: new or at its end follows the latest step, else stays where the user scrolled it");
+
+// the context meter: tokens used of the context, "~" when estimated, its colour at the auto-compact threshold
+let ms = meterState({ prompt: 37900, completion: 300, used: 38200, size: 128000, auto: true, auto_at: 0.75,
+  size_source: "Ollama /api/show", estimated: false });
+ok(ms.show && ms.label === "38k / 128k · 30 %" && ms.pct === 30 && ms.level === "ok", "the meter's line and bar");
+ok(ms.title.includes("the system prompt and tools, the conversation, and its last reply")
+   && ms.title.includes("Compacts by itself above 75 %") && ms.title.includes("Not compacted yet"), "its tooltip says what counts");
+ms = meterState({ prompt: 99000, completion: 1000, used: 100000, size: 128000, auto: true, auto_at: 0.75, estimated: true,
+  compacted: { at: 1, before: 120000, after: 9000 } });
+ok(ms.label === "~100k / 128k · 78 %" && ms.level === "high" && ms.title.includes("120k → 9.0k tokens")
+   && ms.title.includes("estimated"), "estimated, past the threshold, and when it was compacted");
+ms = meterState({ prompt: 5100, completion: 20, used: 5120, size: null, auto: true, auto_at: 0.75 });
+ok(ms.label === "5.1k tokens" && ms.pct === null && ms.title.includes("Context size unknown")
+   && ms.title.includes("off (the size is unknown)"), "an unknown size: only the tokens, no automatic compaction");
+ms = meterState({ prompt: 8150, completion: 40, used: 8190, size: 8192, auto: true, auto_at: 0.75, cut: true,
+  failed: "the summary came back empty" });
+ok(ms.level === "warn" && ms.cut && ms.title.includes("cutting this conversation") && ms.failed, "a cut and a failed compaction");
+ok(meterState({ tier: "free" }).show && meterState({ tier: "free" }).label === "0 tokens" && !meterState(null).show
+   && kTokens(950) === "0.9k" && kTokens(12345) === "12k", "nothing sent yet, and the token numbers");
 
 console.log(failed ? `${failed} check(s) failed` : "all checks passed");
 process.exit(failed ? 1 : 0);
