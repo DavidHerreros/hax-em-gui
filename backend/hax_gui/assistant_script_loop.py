@@ -246,9 +246,12 @@ def tool_text(name: str, args: dict[str, Any]) -> str:
 
 
 def tool_step(task_id: str, name: str, args: dict[str, Any]) -> None:
-    """A tool call of a turn working on the task, as a step (a snippet writes its own, with its code and output)."""
+    """A tool call of a turn working on the task, as a step (a snippet writes its own, with its code and output);
+    while a result is under review, what it looks at is what a verdict's evidence may cite."""
     if name != "run_snippet":
         work(task_id, tool_text(name, args), "tool")
+    if name in LOOK_TOOLS:
+        looked(task_id, {"kind": name, "what": shorten(" ".join(str(v) for v in (args or {}).values()), 200)})
 
 
 def work(task_id: str, text: str | None = None, kind: str = "step", detail: dict | None = None,
@@ -490,7 +493,8 @@ async def revise(task_id: str, prop: dict[str, Any], cancel=None, started: list 
             t.pop("candidate")
         if not inside:
             changes = ((["the paused job continues with a fresh budget"] if paused else [])
-                       + dl.envelope_changes(env, t["envelope"]) or ["approval is asked for every version"])
+                       + dl.envelope_changes(env, t["envelope"], (t.get("attempts") or [{}])[-1].get("measured"))
+                       or ["approval is asked for every version"])
             t.update(status="awaiting", pending={"kind": "resume" if paused else "envelope", "changes": changes},
                      message=("This version continues the paused task: " if paused else
                               "This version changes what you approved: ") + "; ".join(changes)
@@ -566,23 +570,217 @@ async def outcome(task_id: str, n: int, cancel=None) -> dict[str, Any]:
                      "(change_note). If it cannot work, call give_up_script with the reason.")}
 
 
-REVIEW_NOTE = ("It met every expectation the user approved, but it is not final yet: check that the result is what "
-               "the user asked for (the request, the expected results and what it produced are above; read_custom_job "
-               "and view_map can look closer). Then call accept_result with task_id \"{task_id}\" and a one-sentence "
-               "summary of what it produced, or submit a fixed version with propose_script and task_id "
-               "\"{task_id}\" whose change_note says what was wrong with the result. Do one of the two.")
+REVIEW_NOTE = ("It met every expectation the user approved, but it is not final yet: judge it against what the user "
+               "asked for, with evidence. For each acceptance point, look at the result in this review (a snippet "
+               "that reads the output folder, inspect_data, read_hax_source, read_custom_job, view_map) and record "
+               "check_result(task_id \"{task_id}\", point, verdict met|not_met|cannot_tell, evidence citing what you "
+               "looked at, e.g. \"snippet 4: 20 files, each a mask within [0, 1]\"). accept_result is refused until "
+               "every point has a verdict and none is not_met; after two tries without evidence record cannot_tell "
+               "with the reason. When a point is not met, submit a fixed version with propose_script and task_id "
+               "\"{task_id}\" (change_note: what was wrong), or correct a wrong expectation the same way. Any cause "
+               "you give the user must come from a check, or be called a hypothesis.")
+LOOK_TOOLS = ("inspect_data", "read_hax_source", "read_custom_job", "view_map", "find_files")
+VERDICTS, EVIDENCE_TRIES, MAX_POINTS = ("met", "not_met", "cannot_tell"), 2, 12
+NO_VISION = "figure not looked at by a vision model"
+RELAPSE = ("attempt {n} now meets what attempt {k} failed ({why}): check that the fix changed the data and not only "
+           "what the output says about itself")
+_SNIPPET_REF = re.compile(r"snippet\s*#?\s*(\d+)", re.I)
 
 
 def review_material(task: dict[str, Any], n: int) -> dict[str, Any]:
-    """What a review reads: the user's request, the expectations, and what attempt ``n`` produced (all bounded)."""
+    """What a review reads: the user's request (verbatim), how the result will be judged, the expectations, what
+    attempt ``n`` produced, what it meets only after an earlier attempt failed it (all bounded)."""
     S = _scripts()
     prop = S._rev(task, task["attempts"][n - 1]["proposal"])
     job = job_of(task)
-    return {"request": task.get("request") or "(not recorded)", "program": prop["decl"]["title"],
+    rc = task.get("review_check") if (task.get("review_check") or {}).get("attempt") == n else {}
+    return {"request": task.get("request") or _request_of(task) or "(not recorded)", "program": prop["decl"]["title"],
             "method": prop["decl"]["description"][:1000],
+            "acceptance": [p["point"] for p in (rc or {}).get("points") or declared_points(prop["decl"])] or None,
+            "reproduces": prop["decl"].get("reproduces"),
             "expected_results": {e["name"]: e["lines"] for e in prop.get("expected") or []},
             "produced": task["attempts"][n - 1].get("summary") or [],
+            "met_after_failing": [f["text"] for f in relapsed(task, n)],
+            "figures": (rc or {}).get("figures") or [], "vision": (rc or {}).get("vision"),
             "output_folder": f"{job['workdir']}/attempts/{n}/output" if job and job.get("workdir") else None}
+
+
+def _request_of(task: dict[str, Any]) -> str:
+    """The user's request when the task did not record it: their last message before it, from the transcript."""
+    try:
+        from . import assistant_context
+        return assistant_context.last_user_text(task.get("chat_id"))
+    except Exception:  # noqa: BLE001 - not recorded
+        return ""
+
+
+def relapsed(task: dict[str, Any], n: int) -> list[dict[str, Any]]:
+    """What attempt ``n`` meets that an earlier attempt of this job failed (an output's unmet expectation), with the
+    values the check compared now: a fix may have changed only what the output says about itself."""
+    att = task.get("attempts") or []
+    if not 0 < n <= len(att) or att[n - 1]["outcome"] != "passed":
+        return []
+    vs = att[n - 1].get("vs") or {}
+    out, seen = [], set()
+    for a in att[:n - 1]:
+        for r in a.get("reasons") or []:
+            m = re.match(r"output (\w+): (.+)", r)
+            if not m or (m[1], m[2].split(",")[0]) in seen or m[1] not in vs and not re.search(
+                    r"expected|not matching|not binary|values", m[2]):
+                continue
+            seen.add((m[1], m[2].split(",")[0]))
+            compared = [f"{key.replace('_as', '')} {got} = {which}'s {want}" if got == want else
+                        f"{key.replace('_as', '')} {got} vs {which}'s {want}"
+                        for key, (got, want, which) in (vs.get(m[1]) or {}).items()]
+            out.append({"output": m[1], "text": RELAPSE.format(n=n, k=a["n"], why=shorten(r, 200))
+                        + (f" (now: output {m[1]} {'; '.join(compared)})" if compared else "")})
+    return out[:6]
+
+
+def declared_points(decl: dict[str, Any], sources: bool = False) -> list:
+    """How a result is judged: the declaration's acceptance points, then one per hax number it reproduces."""
+    points = [{"point": p, "source": "acceptance"} for p in decl.get("acceptance") or []]
+    points += [{"point": f"it matches {r['what']} as hax reports it ({r['reference']})", "source": "reproduces"}
+               for r in decl.get("reproduces") or []]
+    return points if sources else [p["point"] for p in points]
+
+
+def open_review(task_id: str, n: int) -> None:
+    """A candidate's review starts: its acceptance points (declared, plus the hax numbers it reproduces), the
+    figures it wrote, and nothing looked at yet."""
+    S = _scripts()
+    t = S.get(task_id)
+    decl = S._rev(t, t["attempts"][n - 1]["proposal"])["decl"]
+    points = declared_points(decl, sources=True)
+    figures = _figures(job_of(t), n)
+    try:
+        from . import assistant as bridge
+        vision = bool(figures) and bridge._get()._vision()
+    except Exception:  # noqa: BLE001 - no model: no vision
+        vision = False
+    S.update(task_id, lambda x: x.__setitem__("review_check", {
+        "attempt": n, "points": [{**p, "verdict": None, "evidence": "", "tries": 0} for p in points],
+        "derived": not decl.get("acceptance"), "figures": [f.name for f in figures], "vision": vision,
+        "looked": [{"kind": "image", "what": f.name} for f in figures] if vision else []}))
+
+
+def _figures(job: dict[str, Any] | None, n: int, most: int = 4) -> list:
+    """The PNG files attempt ``n`` wrote (at the top of its output folder and one folder down)."""
+    from pathlib import Path
+    if not job or not job.get("workdir"):
+        return []
+    root = Path(job["workdir"]) / "attempts" / str(n) / "output"
+    found = []
+    for pattern in ("*.png", "*/*.png"):
+        found += sorted(p for p in root.glob(pattern) if p.is_file() and not p.is_symlink()
+                        and not p.parent.is_symlink())
+    return found[:most]
+
+
+def review_images(task: dict[str, Any], n: int) -> list:
+    """The figures of attempt ``n`` as the review shows them to a model that sees images: (mime, bytes, name)."""
+    rc = task.get("review_check") or {}
+    if rc.get("attempt") != n or not rc.get("vision"):
+        return []
+    from hax_assistant import attachments
+    out = []
+    for f in _figures(job_of(task), n):
+        try:
+            out.append((*attachments.image_part(f), f.name))
+        except Exception:  # noqa: BLE001 - an unreadable figure is not shown
+            continue
+    return out
+
+
+def looked(task_id: str, entry: dict[str, Any]) -> None:
+    """What the review of the task's candidate looked at (a verdict's evidence must cite one)."""
+    S = _scripts()
+
+    def add(t: dict[str, Any]) -> None:
+        rc = t.get("review_check")
+        if rc and rc.get("attempt") == t.get("candidate") and not t.get("accepted"):
+            rc["looked"] = (rc.get("looked") or [])[-60:] + [entry]
+    S.update(task_id, add)
+
+
+def _cited(evidence: str, seen: list) -> list[str]:
+    """What of ``seen`` (this review's looks) the evidence names: "snippet N", a tool's name, a figure's name."""
+    out = [f"snippet {k}" for k in _SNIPPET_REF.findall(evidence)
+           if any(x["kind"] == "snippet" and str(x.get("n")) == k for x in seen)]
+    out += sorted({x["kind"] for x in seen if x["kind"] in LOOK_TOOLS and x["kind"] in evidence})
+    out += [x["what"] for x in seen if x["kind"] == "image" and (x["what"] in evidence or "image" in evidence.lower()
+                                                                 or "figure" in evidence.lower())][:1]
+    return out
+
+
+def check_result(task_id: str, point: Any, verdict: str, evidence: str) -> dict[str, Any]:
+    """The review's verdict on one acceptance point, with its evidence: met and not_met must cite something looked
+    at in this review; a mismatch with a number hax reports must be read in the hax source or the run's files first;
+    cannot_tell says why."""
+    S = _scripts()
+    task = S.get(task_id)
+    rc, n = task.get("review_check") or {}, task.get("candidate")
+    if not rc or rc.get("attempt") != n or task.get("accepted"):
+        raise S.ScriptError("no result of this task is under review now")
+    if verdict not in VERDICTS:
+        raise S.ScriptError("verdict is met, not_met or cannot_tell")
+    pts, key = rc["points"], " ".join(str(point or "").split())
+    i = int(key) - 1 if key.isdigit() and 0 < int(key) <= len(pts) else next(
+        (k for k, p in enumerate(pts) if p["point"].casefold() == key.casefold()), None)
+    if i is None and rc.get("derived") and key and len(pts) < MAX_POINTS:
+        pts.append({"point": key[:300], "source": "derived", "verdict": None, "evidence": "", "tries": 0})
+        i = len(pts) - 1
+    if i is None:
+        raise S.ScriptError("not an acceptance point of this result; they are: "
+                            + "; ".join(f"{k + 1}. {p['point']}" for k, p in enumerate(pts)))
+    p, ev = pts[i], " ".join(str(evidence or "").split())[:400]
+    cited = _cited(ev, rc.get("looked") or [])
+    why = None
+    if verdict == "cannot_tell" and not ev:
+        why = "say why it cannot be told"
+    elif verdict != "cannot_tell" and not cited:
+        p["tries"] += 1
+        seen = ", ".join(sorted({f"snippet {x['n']}" if x["kind"] == "snippet" else x["kind"]
+                                 for x in rc.get("looked") or []})) or "nothing yet"
+        why = ("the evidence must cite what you looked at in this review: run a snippet on the output and cite "
+               "\"snippet N\", or call inspect_data, read_hax_source, read_custom_job or view_map and name it "
+               f"(looked at so far: {seen})" + (". You tried twice: if you cannot get evidence, record cannot_tell "
+                                                 "with the reason" if p["tries"] >= EVIDENCE_TRIES else ""))
+    elif p["source"] == "reproduces" and verdict == "not_met" and not any(
+            x["kind"] in ("read_hax_source", "read_custom_job", "inspect_data") for x in rc.get("looked") or []):
+        why = ("a mismatch with the number hax reports must be resolved by reading the hax source (read_hax_source) "
+               "or the run's files (inspect_data, read_custom_job) before it is explained: read them, then record "
+               "the verdict citing them")
+    if why is None:
+        p.update(verdict=verdict, evidence=ev, cited=cited)
+
+    def keep(t: dict[str, Any]) -> None:
+        t["review_check"]["points"] = pts
+    S.update(task_id, keep)
+    if why:
+        raise S.ScriptError(why)
+    work(task_id, f"Checked: {p['point']} — {verdict.replace('_', ' ')}: {ev}",
+         {"met": "pass", "not_met": "fail"}.get(verdict, "warn"))
+    left = [f"{k + 1}. {x['point']}" for k, x in enumerate(pts) if not x["verdict"]]
+    return {"recorded": {"point": p["point"], "verdict": verdict, "evidence": ev, "cited": cited},
+            "open_points": left, "note": "Record the open points, then accept_result." if left else
+            ("Every point has a verdict: accept_result, or a fixed version for a point that is not met."
+             if rc.get("derived") or pts else "")}
+
+
+def checked_text(task: dict[str, Any]) -> str:
+    """What the review checked, as the user reads it before the model's own words: each point with its verdict and
+    evidence, then what was not verified."""
+    rc = task.get("review_check") or {}
+    pts = rc.get("points") or []
+    done = [f"- {p['point']} — {p['verdict'].replace('_', ' ')}: {p['evidence']}" for p in pts
+            if p.get("verdict") in ("met", "not_met")]
+    open_ = [f"- {p['point']}" + (f": {p['evidence']}" if p.get("evidence") else "") for p in pts
+             if p.get("verdict") in (None, "cannot_tell")]
+    if rc.get("figures") and not rc.get("vision"):
+        open_.append(f"- {', '.join(rc['figures'])}: {NO_VISION}")
+    return ("**Checked**\n" + "\n".join(done) if done else "") + ("\n\n" if done and open_ else "") + (
+        "**Not verified**\n" + "\n".join(open_) if open_ else "")
 
 
 async def accept(task_id: str, by: str, summary: str = "") -> dict[str, Any]:
@@ -596,10 +794,27 @@ async def accept(task_id: str, by: str, summary: str = "") -> dict[str, Any]:
                             "can be accepted")
     if by == "assistant" and task["status"] != "running":
         raise S.ScriptError(f"this task is {task['status']}: only the user can accept its result now, on its card")
+    rc = task.get("review_check") if (task.get("review_check") or {}).get("attempt") == n else None
+    pts = (rc or {}).get("points") or []
+    if by == "assistant" and rc is not None:
+        if not pts:
+            raise S.ScriptError("no acceptance point was declared: derive them from the user's request (each "
+                                "deliverable, as the user would check it) and record each with check_result, citing "
+                                "what you looked at, before accepting")
+        if any(not p["verdict"] for p in pts):
+            raise S.ScriptError("record a verdict for every acceptance point with check_result first; open: "
+                                + "; ".join(f"{k + 1}. {p['point']}" for k, p in enumerate(pts) if not p["verdict"]))
+        if any(p["verdict"] == "not_met" for p in pts):
+            raise S.ScriptError("not met: " + "; ".join(p["point"] for p in pts if p["verdict"] == "not_met")
+                                + ". Submit a fixed version with propose_script (change_note: what was wrong) or "
+                                "give up with give_up_script")
     said = shorten(summary)
+    open_points = [p["point"] for p in pts if p.get("verdict") != "met"]
 
     def acc(t: dict[str, Any]) -> None:
-        t["accepted"] = {"attempt": n, "by": by, "summary": said}
+        t["accepted"] = {"attempt": n, "by": by, "summary": said,
+                         **({"not_verified": open_points} if by == "assistant" and open_points else {}),
+                         **({"open_points": open_points} if by == "user" and open_points else {})}
         t["attempts"][n - 1]["review"] = "accepted"
         S._rev(t, t["attempts"][n - 1]["proposal"])["run"] = "succeeded"
         if by == "user":
@@ -671,6 +886,7 @@ async def run_snippet(task_id: str, chat_id: str | None, code: str, purpose: str
         out = running.result()
     finally:
         _snippet_live.pop(task_id, None)
+    looked(task_id, {"kind": "snippet", "n": n})
     if out.get("limit_hit") == "you" and not alive(S.get(task_id)):
         out["limit_hit"] = "the end of its job"
     secs = float(out.get("seconds") or 0)
@@ -974,13 +1190,17 @@ async def _attempt_ended(task_id: str, a: dict[str, Any], job: dict[str, Any]) -
         sig = reasons[0].split(":")[0]               # a stopped attempt's kind, whatever the reason said
     from hax_assistant.custom import expect
     produced = [x[:300] for x in expect.summary_lines(a.get("summary"))][:20]
+    raw = a.get("summary") if isinstance(a.get("summary"), dict) else {}
+    measured = {o: {k: v[k] for k in ("files", "rows", "box", "voxel", "shape", "vs") if k in v}
+                for o, v in list(raw.items())[:20] if isinstance(v, dict)}
     rec = record(job)
     candidate = passed and rec.get("state") == "review" and rec.get("candidate") == n
 
     def ended(t: dict[str, Any]) -> None:
         mine = t["attempts"][n - 1]
         mine.update(outcome="passed" if passed else "failed", reasons=reasons, error=error,
-                    seconds=a.get("seconds"), returncode=a.get("returncode"), sig=sig, summary=produced)
+                    seconds=a.get("seconds"), returncode=a.get("returncode"), sig=sig, summary=produced,
+                    measured=measured, vs={o: v["vs"] for o, v in measured.items() if v.get("vs")})
         t["budget"] = {**budget(t), "used_s": budget(t)["used_s"] + float(a.get("seconds") or 0)}
         S._rev(t, mine["proposal"])["run"] = "candidate" if candidate else "succeeded" if passed else "failed"
         if candidate:
@@ -988,7 +1208,10 @@ async def _attempt_ended(task_id: str, a: dict[str, Any], job: dict[str, Any]) -
     task = S.update(task_id, ended)
     took = f" in {a['seconds']:g} s" if a.get("seconds") is not None else ""
     if candidate:
+        open_review(task_id, n)
         work(task_id, f"Attempt {n} met every expectation{took}: {'; '.join(produced) or 'outputs valid'}", "pass")
+        for f in relapsed(task, n):
+            work(task_id, f["text"], "warn")
     elif passed:
         made = S._outputs_text(S._checks(job))
         work(task_id, f"Attempt {n} passed{took}" + (f": {made}" if made else ""), "pass")
@@ -1241,9 +1464,13 @@ def card(task: dict[str, Any]) -> dict[str, Any]:
     shown = acc.get("attempt") or task.get("candidate") or next(
         (a["n"] for a in reversed(task.get("attempts") or []) if a["outcome"] == "passed" and a.get("review") != "rejected"),
         None)
+    rc = task.get("review_check") if shown and (task.get("review_check") or {}).get("attempt") == shown else {}
     return {"job": {"id": job["id"], "name": job.get("name"), "status": job["status"]} if job else None,
             "loop_attempts": [{k: a.get(k) for k in ("n", "version", "outcome", "reasons", "error", "diff", "note",
                                                        "seconds", "summary", "review")} for a in task.get("attempts") or []],
             "budget": budget(task), "pending": task.get("pending"),
             "candidate": task.get("candidate") if not acc else None, "accepted": acc or None,
-            "result": (task["attempts"][shown - 1].get("summary") or []) if shown else []}
+            "result": (task["attempts"][shown - 1].get("summary") or []) if shown else [],
+            "judged": [{k: p.get(k) for k in ("point", "verdict", "evidence")} for p in (rc or {}).get("points") or []],
+            "relapsed": [f["text"] for f in relapsed(task, shown)] if shown else [],
+            "unseen_figures": (rc or {}).get("figures") if rc and not rc.get("vision") else []}

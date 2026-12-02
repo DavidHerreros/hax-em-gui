@@ -87,9 +87,9 @@ def test_three_attempts_make_one_block_and_one_message(client, run, proj, script
     assert "IndexError" in texts[1] and "ZeroDivisionError: division by zero" in next(
         x for x in texts if x.startswith("Attempt 2 failed"))                             # the real error line
     assert all(len(x) <= loop.STEP_CHARS for x in texts)
-    # the block sits right under its card, and the two stay together
+    # the block sits right under its live card, and the two stay together (whether the final line came first)
     kinds = ["stub" if m.get("stub") else m.get("posted") for m in _msgs(cid) if not m.get("moved")]
-    assert kinds[:2] == ["script", "work"] and kinds.count("script") == 1, kinds
+    assert kinds.count("script") == 1 and kinds[kinds.index("script") + 1:][:1] == ["work"], kinds
 
 
 def test_the_block_survives_a_restart_and_goes_on_in_place(client, run, proj, scripts_on, particles, model,

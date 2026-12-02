@@ -31,8 +31,9 @@ PER_STATE = {"name": "mask_per_state", "title": "One mask per decoded state", "k
              "description": "Thresholds each decoded state at its mean into a binary mask.",
              "inputs": [{"name": "states", "type": "folder"}],
              "outputs": [{"name": "masks", "type": "folder", "path": "masks",
-                          "expect": {"files_as": "states", "match": "mask_*.mrc",
+                          "expect": {"files_as": {"input": "states", "match": "*.mrc"}, "match": "mask_*.mrc",
                                      "each": {"type": "mask", "box_as": "states"}}}]}
+POINT = "one binary mask per decoded state"
 
 
 def _masks(limit="None", thr="m.mean()"):
@@ -61,8 +62,12 @@ def _call(states, code, tid=None, note=None):
                                **({"task_id": tid} if tid else {}), **({"change_note": note} if note else {})})
 
 
-def _accept(summary):
-    return ("accept_result", {"task_id": "TASK", "summary": summary})
+def _accept(summary, snippet=1):
+    """The review: a look at the result (a snippet), the verdict citing it, then the accept."""
+    return [("run_snippet", {"task_id": "TASK", "code": "print('3 masks')", "purpose": "look at the masks"}),
+            ("check_result", {"task_id": "TASK", "point": POINT, "verdict": "met",
+                              "evidence": f"snippet {snippet}: 3 masks, one per state"}),
+            ("accept_result", {"task_id": "TASK", "summary": summary})]
 
 
 def _begin(run, s, be, cid, proj):
@@ -91,20 +96,20 @@ def test_the_count_fails_then_the_fix_is_checked_and_accepted_in_one_job(client,
     cid = chat_store.manager.create(proj["id"], "one mask per state")["id"]
     be, s = model(_call(states, _masks("1")), "Approve it on its card.",
                   _call(states, _masks(), "TASK", "write a mask for every state, not only the first"),
-                  _accept("Three binary masks, one per decoded state, with the states' box."),
+                  *_accept("Three binary masks, one per decoded state, with the states' box."),
                   "Done: three masks in the masks folder.")
     tid = _begin(run, s, be, cid, proj)
     card = assistant_scripts.public(assistant_scripts.get(tid))
     assert card["proposals"][0]["expected"] == [{"name": "masks", "lines": [
-        "each file a valid mask (the box of input states)", "as many files as input states", "file names mask_*.mrc",
-        "at least one file (always applied)"]}]                                         # shown before the click
+        "each file a valid mask (the box of input states)", "as many files as the *.mrc files at the top of input "
+        "states", "file names mask_*.mrc", "at least one file (always applied)"]}]        # shown before the click
     assert card["envelope"]["expect"] == {"masks": PER_STATE["outputs"][0]["expect"]}
     assert "--task-review" in manager.get(card["job_id"])["command"]
     _settle(run)
     t = assistant_scripts.get(tid)
     assert t["status"] == "succeeded" and [a["outcome"] for a in t["attempts"]] == ["failed", "passed"]
-    assert t["attempts"][0]["reasons"] == ["output masks: 1 file, expected 3 (as many as input states)"]
-    assert "output masks: 1 file, expected 3 (as many as input states)" in _prompt(be, "[automatic: attempt 1")
+    why = "output masks: 1 file, expected 3 (the *.mrc files at the top of input states)"
+    assert t["attempts"][0]["reasons"] == [why] and why in _prompt(be, "[automatic: attempt 1")
     review = json.loads([m for m in be.calls[3] if m.role == "tool"][-1].content)      # in the same turn
     assert review["status"] == "review" and review["request"] == REQUEST and review["produced"][0].startswith(
         "masks: 3 files: mask_001.mrc (") and review["expected_results"]["masks"][0].startswith("each file")
@@ -115,7 +120,9 @@ def test_the_count_fails_then_the_fix_is_checked_and_accepted_in_one_job(client,
     assert card["result"][0].startswith("masks: 3 files: mask_001.mrc (") and len(_jobs(proj["id"])) == 1
     assert [m["content"] for m in _lines(cid)] == [
         "**The script task “One mask per decoded state” passed and was checked by the assistant** after 2 attempts: "
-        "Three binary masks, one per decoded state, with the states' box.\n\nDone: three masks in the masks folder."]
+        "Three binary masks, one per decoded state, with the states' box.\n\n**Checked**\n- one binary mask per "
+        "decoded state — met: snippet 1: 3 masks, one per state\n\nDone: three masks in the masks folder."]
+    assert card["judged"] == [{"point": POINT, "verdict": "met", "evidence": "snippet 1: 3 masks, one per state"}]
     assert _blocks(cid)[0]["work"]["line"].endswith("· 2 attempts · passed and checked by the assistant")
     assert any(x.startswith("Attempt 2 met every expectation") for x in _steps(cid))
 
@@ -124,7 +131,7 @@ def test_a_review_turn_rejects_a_result_and_accepts_the_fix(client, run, proj, s
     cid = chat_store.manager.create(proj["id"], "review rejects")["id"]
     be, s = model(_call(states, _masks()), "Approve it.",
                   _call(states, _masks(thr="0.5 * m.max()"), "TASK", "threshold at half the maximum, as asked"),
-                  _accept("Three masks at half the maximum."), "Fixed: the masks now use half the maximum.")
+                  *_accept("Three masks at half the maximum."), "Fixed: the masks now use half the maximum.")
     tid = _begin(run, s, be, cid, proj)
     _settle(run)
     t = assistant_scripts.get(tid)
@@ -133,8 +140,9 @@ def test_a_review_turn_rejects_a_result_and_accepts_the_fix(client, run, proj, s
     prompt = _prompt(be, "[automatic: attempt 1 of your script task")
     assert "met every expectation" in prompt and "masks: 3 files" in prompt
     sent = next(c for c in be.calls if c[-1].content == prompt)
-    assert REQUEST in "".join(m.content for m in sent[:-1]) and REQUEST not in prompt   # in its context already
-    assert "accept_result" in prompt and "as many files as input states" in prompt
+    assert REQUEST in "".join(m.content for m in sent[:-1]) and f"(verbatim): {REQUEST}" in prompt   # and said
+    assert "accept_result" in prompt and "as many files as the *.mrc files at the top of input states" in prompt
+    assert "No acceptance points were declared: first derive them" in prompt and "check_result" in prompt
     steps = _steps(cid)
     assert steps.index("Checking the result of attempt 1") < next(
         i for i, x in enumerate(steps) if x.startswith("The assistant rejected the result of attempt 1: threshold"))
@@ -246,7 +254,9 @@ def test_loosening_an_expectation_waits_for_a_click_tightening_runs(client, run,
     _until(run, lambda: assistant_scripts.get(tid)["status"] == "awaiting")
     t = assistant_scripts.get(tid)
     assert len(t["attempts"]) == 2 and t["envelope"]["expect"]["masks"]["each"].get("binary") is None   # tightened ran
-    assert "output masks: expected as many files as input states → no longer expected" in t["pending"]["changes"]
+    assert ("output masks: expected each file a valid mask (the box of input states); as many files as the *.mrc "
+            "files at the top of input states (3 at the last attempt); file names mask_*.mrc → at least 1 files; the "
+            "last attempt wrote 2 files") in t["pending"]["changes"]
     run(assistant_scripts.decide(tid, "reject", rev=len(t["proposals"])))
     _settle(run)
     assert assistant_scripts.get(tid)["status"] == "failed"

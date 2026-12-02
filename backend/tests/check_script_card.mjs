@@ -8,7 +8,7 @@ import { cardState, scriptTaskIds, kindLabel, gpuChoice, NO_GPU, isCardStub, isL
   from "../hax_gui/frontend/js/views/scriptCardState.js";
 import { placeReply } from "../hax_gui/frontend/js/views/chatOrder.js";
 import { atEnd, keptInner, keptScroll } from "../hax_gui/frontend/js/views/chatScroll.js";
-import { meterState, kTokens } from "../hax_gui/frontend/js/views/contextMeter.js";
+import { meterState, kTokens, ringSvg, popoverState, RING_R } from "../hax_gui/frontend/js/views/contextMeter.js";
 import { outputsOfKind, defaultOutput, needsChoice, inputLabel } from "../hax_gui/frontend/js/views/customPorts.js";
 
 let failed = 0;
@@ -322,6 +322,47 @@ ms = meterState({ prompt: 8150, completion: 40, used: 8190, size: 8192, auto: tr
 ok(ms.level === "warn" && ms.cut && ms.title.includes("cutting this conversation") && ms.failed, "a cut and a failed compaction");
 ok(meterState({ tier: "free" }).show && meterState({ tier: "free" }).label === "0 tokens" && !meterState(null).show
    && kTokens(950) === "0.9k" && kTokens(12345) === "12k", "nothing sent yet, and the token numbers");
+
+// the ring: the share used, its words beside it when there is room, every number in the tooltip
+const C = 2 * Math.PI * RING_R;
+ms = meterState({ prompt: 22000, completion: 300, used: 22300, size: 256000, auto: true, auto_at: 0.75 });
+ok(ms.short === "9 %" && ms.title.split("\n")[0] === "22k / 256k · 9 %" && ringSvg(ms).includes(
+  `stroke-dasharray="${(0.09 * C).toFixed(2)} ${C.toFixed(2)}"`), "the ring fills with the share, the numbers in the tooltip");
+ms = meterState({ prompt: 5100, completion: 20, used: 5120, size: null, auto: true, estimated: true });
+ok(ms.short === "~5.1k" && !ringSvg(ms).includes("ring-fill") && ringSvg(ms).includes("ring-track")
+   && ms.title.startsWith("~5.1k tokens"), "an unknown size: an empty ring, the tokens beside and in the tooltip");
+ok(ringSvg(meterState({ used: 100, size: 200000 })).includes(`stroke-dasharray="${(0.03 * C).toFixed(2)} `),
+   "a sliver still shows when almost nothing is used");
+ms = meterState({ used: 250000, size: 256000, cut: true, auto: true, auto_at: 0.75 });
+ok(ms.level === "warn" && ms.short === "98 %", "the truncation warning colours the ring");
+// the Compact popover follows the outcome
+const was = { compactedAt: 10, failedAt: null };
+ok(popoverState(was, { queued: true }).text === "Queued: it runs when the current turn ends."
+   && !popoverState(was, { queued: true }).done, "queued behind the running turn");
+ok(popoverState(was, { compacting: true }).text === "Compacting…"
+   && popoverState(was, { compacted: { at: 10, before: 100000, after: 12000 } }).text === "Compacting…",
+   "running, or nothing new yet");
+let ps = popoverState(was, { compacted: { at: 20, before: 100000, after: 12000, after_estimated: true } });
+ok(ps.done && ps.ok && ps.text === "Compacted: 100k → ~12k tokens." && ps.closeMs > 0, "done: the numbers, then it closes");
+ps = popoverState(was, { failed: "the summary came back empty", failed_at: 30, failed_line: true });
+ok(ps.done && !ps.ok && ps.text === "Not compacted: the summary came back empty — see the line at the end of the chat.",
+   "failed: the reason, and the line in the chat");
+// how a result will be judged, and how it was
+c = cardState(task("awaiting", [{ ...prop(1, "awaiting", { plan: "x" }), decl: { ...decl, acceptance: ["one mask per state"],
+  reproduces: [{ what: "the FSC", reference: "fsc.txt" }] } }]));
+ok(c.judgedBy.length === 2 && c.judgedBy[0] === "one mask per state" && c.judgedBy[1] === "it matches the FSC as hax "
+   + "reports it (fsc.txt)", "the plan card says how the result will be judged");
+const judged = looped("succeeded", { result: ["masks: 3 files"], accepted: { by: "assistant", summary: "ok",
+  not_verified: ["it covers the molecule"] }, judged: [{ point: "one mask per state", verdict: "met", evidence: "snippet 2: 3" },
+  { point: "it covers the molecule", verdict: "cannot_tell", evidence: "no outline" }],
+  relapsed: ["attempt 2 now meets what attempt 1 failed (…)"], unseen_figures: ["fsc.png"] });
+const rl = resultLines(judged);
+ok(rl.checks.map((x) => x.text).join(" | ") === "✓ met — one mask per state | ? cannot tell — it covers the molecule"
+   && rl.checks[0].evidence === "snippet 2: 3" && rl.flags.length === 1
+   && rl.notes.includes("fsc.png: figure not looked at by a vision model")
+   && rl.notes.includes("Not verified: it covers the molecule"), "the result's verdicts, flags and what was not verified");
+ok(resultLines(looped("succeeded", { result: ["x"], accepted: { by: "user", open_points: ["a"] } })).notes[0]
+   === "Accepted with points open: a", "the user's accept keeps the open points");
 
 console.log(failed ? `${failed} check(s) failed` : "all checks passed");
 process.exit(failed ? 1 : 0);

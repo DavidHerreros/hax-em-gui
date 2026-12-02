@@ -266,6 +266,8 @@ def test_inspect_plan_snippets_version_review_with_a_snippet_and_accept(client, 
         ("run_snippet", {"task_id": "TASK", "purpose": "check the candidate's files", "code":
                          "import glob, os\nprint(sorted(os.path.basename(p) for p in glob.glob(os.path.join("
                          f"{project!r}, '*', 'attempts', '1', 'output', '*.xmd'))))"}),
+        ("check_result", {"task_id": "TASK", "point": "the even and the odd rows in two files", "verdict": "met",
+                          "evidence": "snippet 3: even.xmd and odd.xmd are there"}),
         ("accept_result", {"task_id": "TASK", "summary": "Even and odd rows in two particle files."}),
         "Done: even.xmd and odd.xmd are written.")
     tid = _start(run, s, be, cid, proj, d, inside)

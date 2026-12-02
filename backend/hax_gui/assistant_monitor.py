@@ -309,7 +309,7 @@ def _describe(p: dict[str, Any]) -> str:
 def _run_review(messages: list[dict], interaction: ReviewInteraction, tools: list,
                 cancel: threading.Event, project_id: str | None = None, on_tool=None, on_note=None,
                 max_steps: int | None = None, chat_id: str | None = None, prompt: str | None = None,
-                aloop=None, on_step=None) -> tuple[str, list[dict]]:
+                aloop=None, on_step=None, images: list | None = None) -> tuple[str, list[dict]]:
     """A turn the server starts: ``prompt`` after ``messages`` (the chat's last messages), or, with ``chat_id`` in
     the free tier, after the chat's transcript."""
     text, calls = [], []
@@ -319,7 +319,8 @@ def _run_review(messages: list[dict], interaction: ReviewInteraction, tools: lis
                                              **({"max_steps": max_steps} if max_steps else {}),
                                              **({"chat_id": chat_id, "aloop": aloop, "on_step": on_step}
                                                 if chat_id else {}),
-                                             **({"server_prompt": prompt} if prompt else {})):
+                                             **({"server_prompt": prompt} if prompt else {}),
+                                             **({"server_images": images} if images else {})):
         if ev.get("type") == "content":             # kept even when the turn is stopped right after it
             text.append(ev.get("delta") or "")
         if cancel.is_set():

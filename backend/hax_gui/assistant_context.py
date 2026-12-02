@@ -46,6 +46,10 @@ _guard = threading.Lock()
 _anon: dict[str, Any] = {}
 _meters: dict[str, dict] = {}
 _compacting: set[str] = set()
+queued: set[str] = set()                # the user's compactions waiting for the chat's running turn to end
+SUGGEST = ("This model can hold {max} tokens, but Ollama runs it with {in_force} (its num_ctx) while every request "
+           "already carries about {fixed} of instructions and tools. Raising the context size in Settings → "
+           "Assistant → Context gives long tasks room before the conversation has to be compacted.")
 
 
 def _lock(cid: str) -> threading.Lock:
@@ -87,12 +91,15 @@ def _publish(event: dict[str, Any], aloop=None) -> None:
     events.publish(event)
 
 
-def _post(cid: str, msg: dict[str, Any], aloop=None) -> None:
+def _post(cid: str, msg: dict[str, Any], aloop=None) -> Optional[str]:
     from . import assistant_scripts
     msgs = (chat_store.manager.get(cid) or {}).get("messages") or []
-    if chat_store.manager.post(cid, {"role": "assistant", "id": uuid.uuid4().hex[:12],
-                                     "after": assistant_scripts._end_after(msgs), **msg}) is not None:
-        _publish({"kind": "chat", "chat_id": cid}, aloop)
+    mid = uuid.uuid4().hex[:12]
+    if chat_store.manager.post(cid, {"role": "assistant", "id": mid, "after": assistant_scripts._end_after(msgs),
+                                     **msg}) is None:
+        return None
+    _publish({"kind": "chat", "chat_id": cid}, aloop)
+    return mid
 
 
 # ── the model's context size and the per-chat pieces of a request ────────────
@@ -246,7 +253,8 @@ class ChatTurn(transcript.Turn):
         self.last_prompt = None                     # one try until the next request says how full it is
         try:
             new, info = compact(self.cid, self.base + self.log[self.folded:], self.session, self.size,
-                                self.chat_kwargs, before=(meter(self.cid) or {}).get("prompt"))
+                                self.chat_kwargs, before=(meter(self.cid) or {}).get("prompt"),
+                                fixed=transcript.estimate(list(system), tools))
         except transcript.CompactionError as e:
             _failed(self.cid, str(e), self.aloop)
             return
@@ -330,12 +338,22 @@ def record(cid: str, usage: dict, sent: list[Message], tools, said: str, size: d
     cut = bool(not estimated and total and (prompt >= WARN_FULL * total or (est > WARN_OVER * total
                                                                             and prompt < WARN_SHORT * est)))
     prev = meter(cid) or {}
+    fixed = transcript.estimate([x for x in sent if x.role == "system"], tools)     # instructions and tools
     m = {**prev, "prompt": prompt, "completion": done or 0, "used": prompt + (done or 0), "estimated": estimated,
-         "sent_estimate": est, "size": total, "size_source": size.get("source"), "detected": size.get("detected"),
-         "model": size.get("model"), "at": time.time(), "cut": cut, "failed": None}
+         "sent_estimate": est, "fixed": fixed, "size": total, "size_source": size.get("source"),
+         "detected": size.get("detected"), "model": size.get("model"), "at": time.time(), "cut": cut,
+         "failed": None}
     if cut and not prev.get("warned"):
         m["warned"] = True
         _post(cid, {"posted": "context", "content": TRUNCATED.format(size=total, sent=_k(est))}, aloop)
+    det = size.get("detected") or {}
+    if (str(det.get("source") or "").startswith("Ollama") and size.get("source") != "set in Settings"
+            and det.get("max") and det.get("in_force") and det["max"] > det["in_force"] and not prev.get("suggested")):
+        m["suggested"] = True                       # once per chat; the default is not changed
+        _post(cid, {"posted": "context", "content": SUGGEST.format(max=_k(det["max"]), in_force=_k(det["in_force"]),
+                                                                    fixed=_k(fixed))}, aloop)
+    if m.get("marker") and not estimated:           # the compaction's "after", now as the server counts it
+        _settled(cid, m.pop("marker"), prompt, aloop)
     _meters[cid] = m
     _publish({"kind": "chat_context", "chat_id": cid}, aloop)
     return prompt
@@ -358,20 +376,47 @@ def status(cid: str, session=None) -> dict[str, Any]:
         m.update(size=info["size"], size_source=info["source"], detected=info["detected"], model=info["model"])
     data = _read(cid)
     return {**m, "auto": ctx["context_auto"], "auto_at": ctx["context_auto_at"],
-            "compacted": data.get("compacted"), "compacting": cid in _compacting,
+            "compacted": data.get("compacted"), "compacting": cid in _compacting, "queued": cid in queued,
             "messages": len(data.get("messages") or [])}
 
 
-def _failed(cid: str, why: str, aloop=None) -> None:
-    _meters[cid] = {**(meter(cid) or {}), "failed": why, "at": time.time()}
+def _failed(cid: str, why: str, aloop=None, line: bool = False) -> None:
+    """A compaction that did not happen: the meter says why (``line``: and the chat, for the user's)."""
+    if line:
+        line = bool(_post(cid, {"posted": "context", "content": f"The conversation the model sees was not "
+                                                                f"compacted: {why}."}, aloop))
+    _meters[cid] = {**(meter(cid) or {}), "failed": why, "failed_at": time.time(), "failed_line": line,
+                    "at": time.time()}
     _publish({"kind": "chat_context", "chat_id": cid}, aloop)
 
 
+def _settled(cid: str, marker: dict, after: int, aloop=None) -> None:
+    """The marker of a compaction gets the server's own count of the first request after it."""
+    msg = next((x for x in (chat_store.manager.get(cid) or {}).get("messages") or []
+                if isinstance(x, dict) and x.get("id") == marker.get("id")), None)
+    if msg is None or not isinstance(msg.get("compact"), dict):
+        return
+    chat_store.manager.patch_posted(cid, marker["id"], content=f"Context compacted here · {_k(marker['before'])} → "
+                                    f"{_k(after)} tokens", compact={**msg["compact"], "after": after,
+                                                                    "after_estimated": False})
+    _publish({"kind": "chat", "chat_id": cid}, aloop)
+
+
+def last_user_text(cid: Optional[str]) -> str:
+    """The user's latest own message in the chat's transcript ("" when there is none)."""
+    if not cid:
+        return ""
+    msgs = _messages(_read(cid))
+    return next((m.content for m in reversed(msgs) if m.role == "user" and not m.server), "")[:2000]
+
+
 # ── compaction ───────────────────────────────────────────────────────────────
-def compact(cid: str, msgs: list[Message], session, size: dict, kwargs: dict,
-            before: Optional[int] = None) -> tuple[list[Message], dict]:
+def compact(cid: str, msgs: list[Message], session, size: dict, kwargs: dict, before: Optional[int] = None,
+            fixed: Optional[int] = None) -> tuple[list[Message], dict]:
     """The older part of ``msgs`` as one summary (one model call), then the server's state message, then the last
-    exchanges verbatim. CompactionError (nothing changed) when there is nothing to compact or the summary fails."""
+    exchanges verbatim. CompactionError (nothing changed) when there is nothing to compact or the summary fails.
+    "before" is the server's count of the last request (``before``), "after" an estimate of the next one: the
+    instructions and tools (``fixed``) plus the compacted conversation as it is sent."""
     at = transcript.split(msgs)
     if at <= 0:
         raise transcript.CompactionError("there is nothing older to compact yet")
@@ -382,20 +427,21 @@ def compact(cid: str, msgs: list[Message], session, size: dict, kwargs: dict,
                                 transcript.RENDER_MAX, **kwargs)
     state = state_message(cid)
     new = [transcript.summary_message(text)] + ([state] if state is not None else []) + list(msgs[at:])
-    removed = transcript.estimate(msgs) - transcript.estimate(new)       # "before" counts the system prompt too
-    return new, {"at": time.time(), "before": before or transcript.estimate(msgs),
-                 "after": max(1, before - removed) if before else transcript.estimate(new),
+    return new, {"at": time.time(),
+                 "before": before or (fixed or 0) + transcript.estimate(transcript.send_view(msgs)),
+                 "after": (fixed or 0) + transcript.estimate(transcript.send_view(new)), "after_estimated": True,
                  "summary": text, "usage": usage, "summarised": at}
 
 
 def _compacted(cid: str, info: dict, sent: int, size: dict, aloop=None) -> None:
     """The chat shows where it was compacted (the summary inside); the meter shows the smaller context."""
-    _post(cid, {"posted": "compact", "content": f"Context compacted here · {_k(info['before'])} → "
-                f"{_k(info['after'])} tokens", "compact": {"summary": info["summary"], "before": info["before"],
-                                                           "after": info["after"], "at": info["at"]}}, aloop)
+    mid = _post(cid, {"posted": "compact", "content": f"Context compacted here · {_k(info['before'])} → "
+                      f"~{_k(info['after'])} tokens", "compact": {"summary": info["summary"], "before": info["before"],
+                                                                  "after": info["after"], "after_estimated": True,
+                                                                  "at": info["at"]}}, aloop)
     _meters[cid] = {**(meter(cid) or {}), "prompt": sent, "completion": 0, "used": sent, "estimated": True,
                     "size": size.get("size"), "size_source": size.get("source"), "at": time.time(), "cut": False,
-                    "failed": None}
+                    "failed": None, **({"marker": {"id": mid, "before": info["before"]}} if mid else {})}
     _publish({"kind": "chat_context", "chat_id": cid}, aloop)
 
 
@@ -405,6 +451,8 @@ def compact_chat(cid: str, session, aloop=None) -> dict[str, Any]:
     if cid in _compacting:
         return {"ok": False, "reason": "a compaction is already running"}
     _compacting.add(cid)
+    queued.discard(cid)
+    _publish({"kind": "chat_context", "chat_id": cid}, aloop)
     try:
         with _lock(cid):
             data = _read(cid)
@@ -412,14 +460,14 @@ def compact_chat(cid: str, session, aloop=None) -> dict[str, Any]:
         size = size_info(session)
         try:
             new, info = compact(cid, msgs, session, size, chat_kwargs(cid, session),
-                                before=(meter(cid) or {}).get("prompt"))
+                                before=(meter(cid) or {}).get("prompt"), fixed=(meter(cid) or {}).get("fixed"))
         except transcript.CompactionError as e:
-            _failed(cid, str(e), aloop)
+            _failed(cid, str(e), aloop, line=True)
             return {"ok": False, "reason": str(e)}
         with _lock(cid):
             data = _read(cid)
             if data.get("epoch", 0) != snap[1]:
-                _failed(cid, "another compaction came first", aloop)
+                _failed(cid, "another compaction came first", aloop, line=True)
                 return {"ok": False, "reason": "another compaction came first"}
             _write(cid, {k: v for k, v in data.items() if k in ("messages", "version", "epoch")}, before=True)
             later = _messages(data)[snap[0]:]          # a turn that ended meanwhile: its block stays after

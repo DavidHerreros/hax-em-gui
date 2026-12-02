@@ -807,6 +807,8 @@ async def chat_compact(cid: str) -> dict[str, Any]:
     if session.tier != "free":
         raise HTTPException(status_code=409, detail="this model has no continuous context to compact (guided tier)")
     loop, queued = asyncio.get_running_loop(), bool(assistant_monitor._busy.get(cid))
+    if queued:
+        assistant_context.queued.add(cid)          # the popover says so until it starts
 
     def start() -> None:
         task = loop.create_task(asyncio.to_thread(assistant_context.compact_chat, cid, session, loop))

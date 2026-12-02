@@ -89,6 +89,9 @@ def test_a_task_from_plan_to_review_is_one_growing_transcript(client, run, proj,
                   ("propose_script", {"declaration": d, "code": SPLIT, "inputs": {"md": str(inside)},
                                       "task_id": "TASK", "change_note": "no voxel_size column needed"}),
                   "Fixed: it no longer reads voxel_size.",
+                  ("run_snippet", {"task_id": "TASK", "code": "print('3 + 3 rows')", "purpose": "count them"}),
+                  ("check_result", {"task_id": "TASK", "point": "even and odd rows", "verdict": "met",
+                                    "evidence": "snippet 2: 3 + 3 rows"}),
                   ("accept_result", {"task_id": "TASK", "summary": "Even and odd rows in two files."}),
                   "Done: even.xmd and odd.xmd are written.")
     _chat_turn(run, s, "Split my particles into even and odd rows.", cid, proj["id"])
@@ -281,8 +284,9 @@ def test_the_meter_takes_the_servers_usage_and_size_and_warns_once_when_it_cuts(
     assert (m["prompt"], m["completion"], m["used"], m["estimated"]) == (8150, 40, 8190, False)
     assert (m["size"], m["size_source"], m["cut"]) == (8192, "Ollama /api/show", True)      # it fills the size
     _chat_turn(run, s, "again", cid, proj["id"])
-    warnings = [x for x in chat_store.manager.get(cid)["messages"] if x.get("posted") == "context"]
-    assert len(warnings) == 1 and "cutting this conversation" in warnings[0]["content"]      # once per chat
+    warnings = [x["content"] for x in chat_store.manager.get(cid)["messages"] if x.get("posted") == "context"]
+    assert sum("cutting this conversation" in x for x in warnings) == 1                     # once per chat
+    assert sum(x.startswith("This model can hold 131k tokens, but Ollama runs it with 8.2k") for x in warnings) == 1
     key = ctx.model_key(s)
     r = run(client.put("/api/assistant/context-settings", json={"size": 65536}))
     assert r.json()["size"] == 65536 and settings_store.context()["context_sizes"][key] == 65536
@@ -338,16 +342,20 @@ def test_the_users_compaction_keeps_the_last_exchanges_and_the_chat_on_screen(cl
     run(client.post(f"/api/assistant/chats/{cid}/compact"))                   # "ok": junk, nothing changes
     run(_until(lambda: (ctx.meter(cid) or {}).get("failed")))
     assert [m.content for m in _stored(cid)] == [m.content for m in msgs] and ctx._read(cid)["epoch"] == 1
-    assert "too short" in _meter(run, client, cid)["failed"]
-    assert len(chat_store.manager.get(cid)["messages"]) == len(now)
+    m = _meter(run, client, cid)
+    assert "too short" in m["failed"] and m["failed_line"] and m["failed_at"]
+    after = chat_store.manager.get(cid)["messages"]
+    assert after[:len(now)] == now and len(after) == len(now) + 1            # the user's failure: one line
+    assert after[-1]["content"] == f"The conversation the model sees was not compacted: {m['failed']}."
     assistant_monitor.turn_started(cid)                                       # while a turn runs: queued
     be.replies.append(Reply(LONG))
     try:
         assert run(client.post(f"/api/assistant/chats/{cid}/compact")).json() == {"queued": True}
-        assert ctx._read(cid)["epoch"] == 1
+        assert ctx._read(cid)["epoch"] == 1 and _meter(run, client, cid)["queued"]
     finally:
         assistant_monitor.turn_ended(cid)
     run(_until(lambda: ctx._read(cid)["epoch"] == 2))
+    assert not _meter(run, client, cid)["queued"]
 
 
 def test_it_compacts_by_itself_between_two_requests_of_one_turn(client, run, proj, schema, monkeypatch):
@@ -419,3 +427,69 @@ def test_an_older_chat_starts_from_its_visible_messages(client, run, proj, schem
     _chat_turn(run, s, "is it done?", cid, proj["id"])
     assert [m.content for m in be.calls[1] if m.role != "system"][-2:] == [
         "[server] Shown in the chat since your last turn:\n- Job “train” succeeded.", "is it done?"]
+
+
+# ── the compaction's numbers, on a realistic transcript ─────────────────────
+def _big(k):
+    """One exchange of a long task: a question, a call whose result is long, the model's reading of it."""
+    return [Message(role="user", content=f"step {k}: " + "why " * 300),
+            Message(role="assistant", content="", tool_calls=[ToolCall(f"b{k}", "read_hax_source", {"k": k})]),
+            Message(role="tool", content="source " * 2000, tool_call_id=f"b{k}", name="read_hax_source"),
+            Message(role="assistant", content="Read it: " + "because " * 400)]
+
+
+def _seeded(cid, s, msgs):
+    t = ctx.begin(cid, s)
+    t.log += msgs
+    ctx.finish(t)
+
+
+def _markers(cid):
+    return [x for x in chat_store.manager.get(cid)["messages"] if x.get("posted") == "compact"]
+
+
+def test_the_marker_compares_like_with_like_on_a_100k_transcript(client, proj, schema, monkeypatch):
+    cid = chat_store.manager.create(proj["id"], "100k")["id"]
+    s = _use(monkeypatch, Backend(LONG), schema)
+    _seeded(cid, s, [m for k in range(50) for m in _big(k)])
+    system = [Message(role="system", content="instructions " * 2000)]
+    size = {"size": 131072, "source": "Ollama /api/show"}
+    sent = system + tr.send_view(_stored(cid))
+    before = tr.estimate(sent)                                  # as the server counted what it was sent
+    ctx.record(cid, {"prompt_tokens": before, "completion_tokens": 50}, sent, None, "", size)
+    assert 90_000 < before < 120_000 and tr.estimate(_stored(cid)) > 2 * before   # the stored text is longer
+    assert ctx.compact_chat(cid, s)["ok"]
+    marker = _markers(cid)[-1]
+    after, fixed = marker["compact"]["after"], tr.estimate(system)
+    assert fixed < after < before / 3 and marker["compact"]["after_estimated"]     # not 0: like with like
+    assert marker["content"] == f"Context compacted here · {ctx._k(before)} → ~{ctx._k(after)} tokens"
+    assert abs(after - (fixed + tr.estimate(tr.send_view(_stored(cid))))) < 5
+    sent = system + tr.send_view(_stored(cid))
+    ctx.record(cid, {"prompt_tokens": 12345, "completion_tokens": 10}, sent, None, "", size)   # the next request
+    marker = _markers(cid)[-1]
+    assert marker["compact"]["after"] == 12345 and not marker["compact"]["after_estimated"]
+    assert marker["content"] == f"Context compacted here · {ctx._k(before)} → 12k tokens"
+
+
+def test_a_transcript_ending_in_one_long_task_turn_keeps_its_last_rounds(client, proj, schema, monkeypatch):
+    cid = chat_store.manager.create(proj["id"], "long turn")["id"]
+    s = _use(monkeypatch, Backend(LONG), schema)
+    rounds = [m for k in range(40) for m in _big(k)[1:3]]           # one turn: forty calls and their results
+    _seeded(cid, s, _exchange_pair(0) + _exchange_pair(1) + [Message(role="user", content="write the script")]
+            + rounds + [Message(role="assistant", content="Submitted.")])
+    old = _stored(cid)
+    system = [Message(role="system", content="instructions " * 2000)]
+    sent = system + tr.send_view(old)
+    ctx.record(cid, {"prompt_tokens": tr.estimate(sent), "completion_tokens": 5}, sent, None, "", {"size": None})
+    assert ctx.compact_chat(cid, s)["ok"]
+    msgs = _stored(cid)
+    assert tr.problems(msgs) == [] and msgs[0].content.startswith(tr.SUMMARY_HEAD)
+    kept = msgs[1:] if not msgs[1].content.startswith(ctx.STATE_HEAD) else msgs[2:]
+    assert kept[0].role == "assistant" and [m.content for m in kept] == [m.content for m in old[-len(kept):]]
+    assert 6 <= len([m for m in kept if m.role == "assistant"]) <= 7 and kept[-1].content == "Submitted."
+    after = _markers(cid)[-1]["compact"]["after"]
+    assert tr.estimate(system) < after < tr.estimate(sent)
+
+
+def _exchange_pair(k):
+    return [Message(role="user", content=f"question {k}"), Message(role="assistant", content=f"answer {k}")]

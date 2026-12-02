@@ -28,7 +28,7 @@ import { onJobEvent } from "../events.js";
 import { cardState, CHOICES, gpuChoice, isCardStub, isLiveCard, isWorkBlock, stubText, workState } from "./scriptCardState.js";
 import { placeReply } from "./chatOrder.js";
 import { atEnd, keptInner, keptScroll } from "./chatScroll.js";
-import { meterState } from "./contextMeter.js";
+import { meterState, popoverState, ringSvg } from "./contextMeter.js";
 import { fileChip, isImage, showable, refusal, rememberThumb, MAX_FILES, PRIVACY, NO_PROJECT, NOT_SHOWN } from "./chatFiles.js";
 
 const GREETING =
@@ -342,7 +342,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   let workspaceError = null;
   const wsWarn = h("span", { class: "chat-action-warn" });
 
-  const statusText = h("span", null, "");
+  const statusText = h("span", { class: "chat-status-text" }, "");
   // Rebuild the docs index in place so edits to hax-em-docs are picked up
   // without restarting the GUI. The index also auto-rebuilds on process start
   // whenever the docs content hash changes; this is the live path.
@@ -369,19 +369,19 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   }, icon("refresh", 13));
   const settingsLink = h("a", { href: "#/settings", class: "chat-reindex", title: "Assistant settings: provider, models, docs",
     style: { display: "inline-flex", alignItems: "center", justifyContent: "center" } }, icon("gear", 13));
-  // the context meter (what the model sees in this chat), next to the model's name; see refreshMeter
-  const meterLabel = h("span", null, "");
-  const meterFill = h("span", { class: "chat-meter-fill" });
-  const meterEl = h("button", { class: "chat-meter", style: { display: "none" }, onclick: () => openCompact() },
-    h("span", { class: "chat-meter-bar" }, meterFill), meterLabel);
-  const meterWrap = h("span", { class: "chat-meter-wrap" }, meterEl);
-  let meterPop = null;
-  const statusLine = h("div", { class: "chat-status" }, statusText, compact ? null : meterWrap, reindexBtn,
+  // the context meter: a ring next to the model's name (what the model sees in this chat); see refreshMeter
+  const meterRing = h("span", { class: "chat-meter-ring" });
+  const meterPct = h("span", { class: "chat-meter-pct" }, "");
+  const meterEl = h("button", { class: "chat-meter", style: { display: "none" }, "aria-label": "Context used",
+    onclick: () => openCompact() }, meterRing, meterPct);
+  let lastMeter = null, pop = null;
+  const statusLine = h("div", { class: "chat-status" }, statusText, compact ? null : meterEl, reindexBtn,
     settingsLink, wsWarn);
   function showStatus(s) {
     statusText.textContent = s.available
       ? `model: ${s.model}  ·  docs: ${s.docs_grounding ? "on" : "off"}  ·  ${s.programs} programs, ${s.doc_chunks} doc chunks`
       : "assistant unavailable";
+    statusText.title = statusText.textContent;
     reindexBtn.style.display = s.available ? "" : "none";
     autonomySeg.style.display = s.available && s.autonomy ? "" : "none";
     if (s.autonomy) showAutonomy(s.autonomy);
@@ -538,7 +538,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     append(contextRow, [icon("eye", 13),
       h("span", null, "Looking at ", h("strong", null, here.tab + (job ? ` · ${job.name || job.program}` : ""))),
       here.jobId && !attached ? h("button", { class: "chat-link", onclick: () => attachJob(here.jobId) }, "Attach this run") : null,
-      h("span", { class: "vwin-spacer" }), meterWrap]);
+      meterEl]);
   }
   async function attachJob(id) {
     if (!id) { active.attachedRun = null; active.extraRuns = []; renderAttachRow(); return; }
@@ -885,6 +885,8 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         row("Outputs", ...c.outputs.map((o) => h("div", null, h("code", { class: "md-code" }, o.name), ` ${o.kind} → ${o.path}`))),
         c.expected.length ? row("Expected results", ...c.expected.map((e) => h("div", null,
           h("code", { class: "md-code" }, e.name), ` ${e.text}`))) : null,
+        c.judgedBy.length ? row("How the result will be judged", h("ol", { class: "chat-points" },
+          ...c.judgedBy.map((x) => h("li", null, x)))) : null,
         row("May read", ...c.reads.map((r) => h("div", null, h("code", { class: "md-code" }, r)))),
         row("Writes only", c.writes),
         row("Network", c.network ? `yes — ${c.networkReason}` : "no"),
@@ -898,7 +900,11 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         c.job ? row("Job", c.job) : null,
         c.budget ? row("Budget", c.budget) : null,
         c.result ? row("Result", h("div", null, c.result.how ? h("div", { class: "chat-wf-why" }, c.result.how) : null,
-          ...c.result.lines.map((x) => h("div", null, x)))) : null,
+          ...c.result.lines.map((x) => h("div", null, x)),
+          ...c.result.checks.map((x) => h("div", { class: `chat-check ${x.verdict || "open"}` }, x.text,
+            x.evidence ? h("div", { class: "muted" }, x.evidence) : null)),
+          ...c.result.flags.map((x) => h("div", { class: "chat-action-warn" }, `⚠ ${x}`)),
+          ...c.result.notes.map((x) => h("div", { class: "chat-action-warn" }, x)))) : null,
         c.attempts.length ? row("Attempts", h("div", { class: "chat-attempts" }, ...c.attempts.map((a) => h("details", { open: a.n === c.attempts.length || null },
           h("summary", { class: a.outcome === "failed" ? "chat-action-warn" : null }, a.text),
           a.note ? h("div", { class: "chat-wf-why" }, a.note) : null,
@@ -943,30 +949,68 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     let m;
     try { m = await api.chatContext(id); } catch { meterEl.style.display = "none"; return; }
     if (active.id !== id) return;
+    lastMeter = m;
     const st = meterState(m);
     meterEl.style.display = st.show ? "" : "none";
-    meterLabel.textContent = st.label + (m.compacting ? " · compacting…" : "");
-    meterFill.style.width = `${st.pct || 0}%`;
-    meterEl.className = `chat-meter ${st.level}`;
+    meterRing.innerHTML = ringSvg(st);
+    meterPct.textContent = st.short || "";
+    meterEl.className = `chat-meter ${st.level}${st.estimated ? " est" : ""}${st.pct == null ? " unknown" : ""}`;
     meterEl.title = st.title;
+    if (pop) pop.update(m, st);
   }
-  function closeCompact() { if (meterPop) { meterPop.remove(); meterPop = null; } }
+  function closeCompact() { if (pop) { pop.close(); pop = null; } }
+  // The popover lives in a layer of its own on the page (no chat layout clips it), placed under the ring and kept
+  // in the window; it closes on a click outside (a window drag too), Escape, a chat switch; it follows the compaction.
   function openCompact() {
-    if (meterPop) { closeCompact(); return; }
-    const id = active.id;
+    if (pop) { closeCompact(); return; }
+    const id = active.id, m0 = lastMeter || {};
+    const prev = { compactedAt: (m0.compacted || {}).at || null, failedAt: m0.failed_at || null };
+    let asked = false, timer = 0;
+    const head = h("div", { class: "chat-meter-pop-head" }, meterState(m0).label);
     const note = h("div", { class: "field-help" }, "");
     const go = h("button", { class: "btn small", onclick: async () => {
       go.disabled = true;
+      asked = true;
       try {
         const r = await api.compactChat(id);
-        note.textContent = r.queued ? "Queued: it compacts when the running turn ends." : "Compacting…";
-      } catch (e) { note.textContent = errText(e); go.disabled = false; }
+        note.textContent = r.queued ? "Queued: it runs when the current turn ends." : "Compacting…";
+        if (pop && lastMeter && popoverState(prev, lastMeter).done) pop.update(lastMeter, meterState(lastMeter));
+      } catch (e) { asked = false; note.textContent = errText(e); go.disabled = false; }
     } }, "Compact");
-    meterPop = h("div", { class: "chat-meter-pop" },
+    const el = h("div", { class: "chat-meter-pop", role: "dialog" }, head,
       h("div", null, "Compact the conversation the model sees? Your chat on screen stays complete."),
       h("div", { class: "row", style: { gap: "8px", marginTop: "8px" } }, go,
         h("button", { class: "btn small secondary", onclick: closeCompact }, "Cancel")), note);
-    meterWrap.appendChild(meterPop);
+    document.body.appendChild(el);
+    const place = () => {                   // under the ring, inside the window
+      const r = meterEl.getBoundingClientRect();
+      let top = r.bottom + 6;
+      if (top + el.offsetHeight > window.innerHeight - 8) top = Math.max(8, r.top - el.offsetHeight - 6);
+      el.style.top = `${top}px`;
+      el.style.left = `${Math.min(Math.max(8, r.right - el.offsetWidth), window.innerWidth - el.offsetWidth - 8)}px`;
+    };
+    place();
+    const outside = (e) => { if (!el.contains(e.target) && !meterEl.contains(e.target)) closeCompact(); };
+    const key = (e) => { if (e.key === "Escape") closeCompact(); };
+    document.addEventListener("mousedown", outside, true);
+    document.addEventListener("keydown", key, true);
+    window.addEventListener("resize", place);
+    pop = {
+      update(m, st) {
+        head.textContent = st.label;
+        if (!asked) return;
+        const ps = popoverState(prev, m);
+        note.textContent = ps.text;
+        if (ps.done && !timer) timer = setTimeout(closeCompact, ps.closeMs);
+      },
+      close() {
+        clearTimeout(timer);
+        el.remove();
+        document.removeEventListener("mousedown", outside, true);
+        document.removeEventListener("keydown", key, true);
+        window.removeEventListener("resize", place);
+      },
+    };
   }
   async function compactCommand() {
     if (!active.id) { notice("compact: nothing has been sent in this chat yet"); return; }
@@ -1682,5 +1726,6 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     offCommands();
     offActivity();
     window.removeEventListener("hashchange", renderContext);
+    closeCompact();
   } };
 }

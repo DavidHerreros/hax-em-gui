@@ -28,5 +28,35 @@ export function meterState(m) {
     m.failed ? `The last compaction did not happen: ${m.failed}.` : null,
     "Click to compact it.",
   ].filter(Boolean);
-  return { show: true, label, pct, level, title: lines.join("\n"), failed: m.failed || null, cut: Boolean(m.cut) };
+  return { show: true, label, pct, level, title: [label].concat(lines).join("\n"), failed: m.failed || null,
+           cut: Boolean(m.cut), estimated: Boolean(m.estimated),
+           short: size ? `${est}${pct} %` : `${est}${kTokens(used)}` };   // beside the ring, when the row has room
+}
+
+// The ring: an SVG circle that fills with the share used (an empty ring when the size is unknown).
+export const RING_R = 6.5;
+export function ringSvg(st) {
+  const c = 2 * Math.PI * RING_R;
+  const fill = st && st.pct != null ? Math.max(0.03, st.pct / 100) * c : 0;
+  return `<svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">`
+    + `<circle class="ring-track" cx="9" cy="9" r="${RING_R}"/>`
+    + (fill ? `<circle class="ring-fill" cx="9" cy="9" r="${RING_R}" stroke-dasharray="${fill.toFixed(2)} `
+      + `${c.toFixed(2)}" transform="rotate(-90 9 9)"/>` : "") + "</svg>";
+}
+
+// The Compact popover after a click: what happened since (``prev``: the meter's compaction and failure times when
+// it was clicked), in words; ``done`` closes it after ``closeMs``.
+export function popoverState(prev, m) {
+  const c = (m && m.compacted) || {};
+  if (m && m.queued) return { text: "Queued: it runs when the current turn ends.", done: false };
+  if (m && m.compacting) return { text: "Compacting…", done: false };
+  if (c.at && c.at !== prev.compactedAt) {
+    return { text: `Compacted: ${kTokens(c.before)} → ${c.after_estimated === false ? "" : "~"}${kTokens(c.after)} tokens.`,
+             done: true, ok: true, closeMs: 2500 };
+  }
+  if (m && m.failed && m.failed_at && m.failed_at !== prev.failedAt) {
+    return { text: `Not compacted: ${m.failed}` + (m.failed_line ? " — see the line at the end of the chat." : "."),
+             done: true, ok: false, closeMs: 8000 };
+  }
+  return { text: "Compacting…", done: false };
 }

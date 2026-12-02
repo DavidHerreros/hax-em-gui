@@ -874,9 +874,12 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                      "step's job.",
                   {**wf_args, "then": then_arg}, ["request"]),
              launch_workflow, side_effect="launch", describe=describe_launch, owned=lambda a: True),
-        Tool(spec("check_custom_workflow", "Check a workflow you design (see launch_custom_workflow) without "
-                                           "creating anything: the errors, and each step's arguments and wiring.",
-                  graph_args, ["steps"]), check_custom_workflow),
+        Tool(spec("check_custom_workflow", "Check a workflow you design without creating anything: the errors, "
+                                           "and each step's arguments and wiring. Its steps, edges and project are "
+                                           "as for launch_custom_workflow.",
+                  {"steps": {"type": "array", "items": {"type": "object"}},
+                   "edges": {"type": "array", "items": {"type": "object"}},
+                   "project": {"type": "string"}, "gpu": {"type": "string"}}, ["steps"]), check_custom_workflow),
         Tool(spec("launch_custom_workflow", "Create and start a workflow you design, in one of the user's GUI "
                                             "projects (or a new one named after it): the alternative to a ready-made "
                                             "template, for any chain of steps. Steps are hax programs with their "

@@ -523,7 +523,8 @@ def stream_events(messages: list[dict], grounded: bool = True,
                   interaction=None, tools=None, runs: Optional[list] = None,
                   project_notes: Optional[str] = None, attachments: Optional[list] = None,
                   max_steps: Optional[int] = None, chat_id: Optional[str] = None,
-                  server_prompt: Optional[str] = None, aloop=None, on_step=None) -> Iterator[dict]:
+                  server_prompt: Optional[str] = None, aloop=None, on_step=None,
+                  server_images: Optional[list] = None) -> Iterator[dict]:
     """Yield typed events (status activity + content tokens + action proposals).
 
     ``run`` (optional) is a dict of resolved artifact paths for an attached run:
@@ -543,7 +544,9 @@ def stream_events(messages: list[dict], grounded: bool = True,
     turn = None
     if chat_id and session.tier == "free" and chat_store.manager.get(chat_id) is not None:
         from . import assistant_context
-        new = [{"role": "user", "content": server_prompt, "server": True}] if server_prompt else \
+        new = [{"role": "user", "content": server_prompt, "server": True,   # its images: (mime, bytes, name)
+                **({"images": [x[:2] for x in server_images], "image_names": [x[2] for x in server_images]}
+                   if server_images else {})}] if server_prompt else \
             [m for m in messages if isinstance(m, dict) and m.get("role") == "user"][-1:]
         turn = assistant_context.begin(chat_id, session, visible=None if server_prompt else messages[:-1],
                                        runs=[r["job_id"] for r in runs or ([run] if run else []) if r.get("job_id")],

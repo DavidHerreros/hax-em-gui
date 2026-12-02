@@ -63,6 +63,9 @@ export function cardState(task) {
     changes: (task.pending && task.pending.changes) || [],
     // what each output must be (fixed at approval; the defaults always apply), and what the job's result holds
     expected: (cur.expected || []).map((e) => ({ name: e.name, text: (e.lines || []).join("; ") })),
+    // how the result will be judged: the acceptance points, and a hax number it recomputes
+    judgedBy: (d.acceptance || []).concat((d.reproduces || []).map((r) => `it matches ${r.what} as hax reports it `
+      + `(${r.reference})`)),
     result: resultLines(task),
     // a failed run may come back revised and run without a click, at most this many times
     coveredLeft: ["running", "failed"].includes(task.status) ? coveredLeft : 0,
@@ -91,7 +94,18 @@ export function resultLines(task) {
     : task.candidate ? `Attempt ${task.candidate} met every expectation: `
       + (task.status === "paused" ? "it waits for you to accept it" : "the assistant is checking it")
     : task.status === "succeeded" ? "Not reviewed" : null;
-  return { lines, how };
+  const open = (acc && (acc.not_verified || acc.open_points)) || [];
+  return { lines, how, checks: (task.judged || []).map(checkLine), flags: task.relapsed || [],
+           notes: [(task.unseen_figures || []).length ? `${task.unseen_figures.join(", ")}: figure not looked at by a `
+                    + "vision model" : null,
+                   open.length ? `${acc.by === "user" ? "Accepted with points open" : "Not verified"}: ${open.join("; ")}`
+                     : null].filter(Boolean) };
+}
+// One acceptance point as the review judged it: its verdict, then the evidence it cited.
+const VERDICT = { met: "✓ met", not_met: "✗ not met", cannot_tell: "? cannot tell" };
+export function checkLine(p) {
+  return { text: `${VERDICT[p.verdict] || "… not checked yet"} — ${p.point}`, evidence: p.evidence || "",
+           verdict: p.verdict || null };
 }
 // One attempt in a task's job: its version, outcome, why it failed, the end of its log and the change from the
 // version before.
