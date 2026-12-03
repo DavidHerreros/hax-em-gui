@@ -419,9 +419,10 @@ def decide_launch() -> str:
 
 
 def plan_workflow(request: str, project_dir: str, name: Optional[str] = None,
-                  gpu: Optional[str] = None) -> dict:
+                  gpu: Optional[str] = None, overrides: Optional[dict] = None) -> dict:
     """Re-plan a workflow request for a GUI project folder, as plain data. Deterministic and
-    creates nothing; raises :class:`Refused` when the request is not a workflow it can plan.
+    creates nothing; raises :class:`Refused` when the request is not a workflow it can plan, or
+    ``overrides`` (the model's per-step changes to the template's values) cannot be applied.
     With an SSD scratch root in Settings the steps read their images from the project's scratch
     folder (the job manager fills --ssd_scratch_folder), not from RAM."""
     from hax_assistant.workflows import Check, WorkflowError, plan_request
@@ -431,7 +432,7 @@ def plan_workflow(request: str, project_dir: str, name: Optional[str] = None,
         plan = plan_request(request, _schema(), project_dir=project_dir, name=name, gpu=gpu,
                             cli=shlex.split(settings.hax_cli),
                             scratch=str(root / Path(project_dir).name) if root else None,
-                            scratch_name="the GUI's SSD scratch folder, set in Settings")
+                            scratch_name="the GUI's SSD scratch folder, set in Settings", overrides=overrides)
     except WorkflowError as e:
         raise Refused(str(e)) from None
     if root is None:
@@ -440,7 +441,8 @@ def plan_workflow(request: str, project_dir: str, name: Optional[str] = None,
                                                         "of loading them into RAM or copying them into each run"))
     steps = [{"index": s.index, "key": s.key, "program": s.program, "mode": s.mode, "title": s.title,
               "internal": s.internal, "args": dict(s.args), "params": dict(s.params),
-              "reasons": dict(s.reasons), "links": dict(s.links), "watch": s.watch, "note": s.note}
+              "reasons": dict(s.reasons), "links": dict(s.links), "watch": s.watch, "note": s.note,
+              "name": s.name, "decided": s.decided()}
              for s in plan.steps]
     return {"template": plan.template, "description": plan.description, "name": plan.name,
             "gpu": plan.gpu, "effort": plan.effort, "inputs": plan.inputs, "reasons": plan.reasons,

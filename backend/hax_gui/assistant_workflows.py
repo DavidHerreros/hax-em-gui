@@ -19,6 +19,7 @@ from . import watch
 from . import assistant as assistant_bridge
 from .command import ValidationError
 from .jobs import ACTIVE, manager as jobs
+from .labels import manager as label_manager
 from .workflows import WorkflowError, manager as wf_manager
 
 INTERNAL_NOTES = {
@@ -52,9 +53,11 @@ def _step_key(src: str) -> str:
     return ref.split("/", 1)[0] if kind == "step" else ref.split(":", 1)[0]
 
 
-def build_graph(plan: dict[str, Any]) -> dict[str, Any]:
+def build_graph(plan: dict[str, Any], prefix: str = "") -> dict[str, Any]:
     """One node per hax step of ``plan``, wired by its step links. ``steps`` says what each node
-    runs and why, ``omitted`` which plan steps the builder cannot run, ``errors`` what failed."""
+    runs and why, ``omitted`` which plan steps the builder cannot run, ``errors`` what failed. A
+    node (so its job) is named the step's name (an override's) or title, starting with ``prefix``;
+    ``steps`` carry that name as their title."""
     nodes: list[dict] = []
     edges: list[dict] = []
     steps, omitted, errors = [], [], []
@@ -67,17 +70,17 @@ def build_graph(plan: dict[str, Any]) -> dict[str, Any]:
             omitted.append({"index": s["index"], "title": s["title"],
                             "reason": INTERNAL_NOTES[s["program"]] if s["internal"] else UNBOUND_NOTE})
             continue
-        program = s["program"]
+        program, title = s["program"], prefixed(s.get("name") or s["title"], prefix)
         auto = {registry.output_arg(program), registry.ssd_arg(program)}
         args = {k: v for k, v in s["args"].items() if k not in auto}
         node = {"id": f"n{len(nodes) + 1}", "program": program, "args": args, "gpu": gpu,
-                "name": s["title"], "labels": [], "x": 0, "y": 0}
+                "name": title, "labels": [], "x": 0, "y": 0}
         wired, inherited = {}, {}
         for flag, key in links.items():
             src = node_of[key]
             kind = adapters.bindable_fields(program).get(flag)
             if kind is None or kind not in adapters.job_produces(src["program"], src["args"]):
-                errors.append(f"{s['title']}: --{flag} cannot be wired from {src['name']} in the builder")
+                errors.append(f"{title}: --{flag} cannot be wired from {src['name']} in the builder")
                 continue
             edges.append({"id": f"e{len(edges) + 1}", "from": src["id"], "to": node["id"], "field": flag,
                           "kind": kind, **({"output": s["outputs"][flag]} if s.get("outputs", {}).get(flag) else {})})
@@ -94,18 +97,20 @@ def build_graph(plan: dict[str, Any]) -> dict[str, Any]:
                 if ups or name in src["args"]:
                     inherited[name] = title_of[key]
         nodes.append(node)
-        node_of[s["key"]], title_of[s["key"]] = node, f"{s['index']}. {s['title']}"
-        steps.append({"node": node["id"], "index": s["index"], "title": s["title"], "note": s["note"],
+        node_of[s["key"]], title_of[s["key"]] = node, f"{s['index']}. {title}"
+        steps.append({"node": node["id"], "index": s["index"], "title": title, "note": s["note"],
                       "program": program, "args": args, "watch": s["watch"],
                       "reasons": {k: v for k, v in s["reasons"].items() if k in args and k not in inherited},
-                      "wired": wired, "inherited": inherited})
+                      "wired": wired, "inherited": inherited, "decided": s.get("decided") or []})
     graph = {"nodes": nodes, "edges": edges, "orientation": "horizontal"}   # zero coords: tidied on open
     return {"graph": graph, "steps": steps, "omitted": omitted, "errors": errors}
 
 
-def custom_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], gpu: str | None = None) -> dict[str, Any]:
+def custom_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], gpu: str | None = None,
+                 prefix: str = "") -> dict[str, Any]:
     """A graph from steps the model wrote (``nodes`` [{id, program, args, name}], ``edges`` [{from, to,
-    field}]), wired as a planned workflow is (inherited fields included). Saves nothing."""
+    field}]), wired as a planned workflow is (inherited fields included; job names start with ``prefix``).
+    Saves nothing."""
     errors: list[str] = []
     by_id: dict[str, dict] = {}
     for n in nodes:
@@ -157,7 +162,7 @@ def custom_graph(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], gpu: 
                       "links": {f: f"step:{s}" for f, s in links[nid].items()}, "outputs": picks[nid],
                       "internal": False, "note": "",
                       "watch": n["program"] in WATCHED and args.get("mode") == "train", "reasons": {}})
-    built = build_graph({"steps": steps, "gpu": gpu})
+    built = build_graph({"steps": steps, "gpu": gpu}, prefix)
     return {"graph": built["graph"], "steps": built["steps"], "errors": errors + built["errors"]}
 
 
@@ -193,15 +198,23 @@ def _target(project_id: str | None) -> tuple[Path, dict[str, Any]]:
     return root / "(new project)", {"id": None, "name": None, "new": True}
 
 
+def prefixed(name: str, prefix: str | None) -> str:
+    """``name`` with ``prefix`` in front, unless it already starts with it."""
+    return name if not prefix or name.startswith(prefix) else prefix + name
+
+
 def preview(request: str, project_id: str | None = None, name: str | None = None,
-            gpu: str | None = None) -> dict[str, Any]:
-    """Re-plan ``request`` and build its graph. Read-only (blocking: run it off the event loop)."""
+            gpu: str | None = None, overrides: dict | None = None, prefix: str | None = None) -> dict[str, Any]:
+    """Re-plan ``request`` and build its graph. Read-only (blocking: run it off the event loop).
+    ``overrides`` change the template's values per step (the planner applies them, so the plan text,
+    the graph and its fingerprint all show them); ``prefix`` starts every job's and the workflow's name."""
     folder, project = _target(project_id)
     try:
-        plan = assistant_bridge.plan_workflow(request, str(folder), name, gpu)
+        plan = assistant_bridge.plan_workflow(request, str(folder), name, gpu, overrides)
     except assistant_bridge.Refused as exc:
         raise CreateError(422, str(exc))
-    built = build_graph(plan)
+    plan["name"] = prefixed(plan["name"], prefix)
+    built = build_graph(plan, prefix or "")
     errors = built["errors"] + (check_graph(built["graph"]) if built["graph"]["nodes"] else
                                 ["none of the planned steps can run in the workflow builder"])
     if project["new"]:
@@ -215,29 +228,33 @@ def preview(request: str, project_id: str | None = None, name: str | None = None
 
 async def create(request: str, project_id: str | None = None, name: str | None = None,
                  gpu: str | None = None, *, run: bool = False, auto: bool = False,
-                 fingerprint: str | None = None, chat_id: str | None = None) -> dict[str, Any]:
+                 fingerprint: str | None = None, chat_id: str | None = None, overrides: dict | None = None,
+                 prefix: str | None = None, labels: list[str] | None = None) -> dict[str, Any]:
     """Save the planned workflow (and with ``run``, start it when autonomy allows). ``auto``: the
     client acts on its own, which only the ``auto`` level permits. ``fingerprint``: the graph the
     user was shown; a re-plan that differs from it is refused. ``chat_id``: the chat it was asked
-    from, where the monitor's findings for its jobs are posted."""
-    key = (request, project_id, name, gpu)
+    from, where the monitor's findings for its jobs are posted. ``overrides``, ``prefix``: as for
+    preview; ``labels``: label names put on every step's job (created if missing)."""
+    key = (request, project_id, name, gpu, json.dumps([overrides, prefix, labels], sort_keys=True, default=str))
     if key in _creating:                       # a double click must not create it twice
         raise CreateError(409, "this workflow is already being created")
     _creating.add(key)
     try:
-        return await _create(request, project_id, name, gpu, run, auto, fingerprint, chat_id)
+        return await _create(request, project_id, name, gpu, run, auto, fingerprint, chat_id, overrides, prefix,
+                             labels)
     finally:
         _creating.discard(key)
 
 
-async def _create(request, project_id, name, gpu, run, auto, fingerprint, chat_id) -> dict[str, Any]:
+async def _create(request, project_id, name, gpu, run, auto, fingerprint, chat_id, overrides=None, prefix=None,
+                  labels=None) -> dict[str, Any]:
     decision = await asyncio.to_thread(assistant_bridge.decide_launch)
     if run and decision == "propose":
         raise CreateError(403, "autonomy is advisory, so the assistant runs nothing: open the workflow "
                                "as a draft and run it yourself (or switch with /autonomy ask)")
     if auto and decision != "proceed":
         raise CreateError(403, "autonomy is no longer auto, so the assistant does not act on its own")
-    out = await asyncio.to_thread(preview, request, project_id, name, gpu)
+    out = await asyncio.to_thread(preview, request, project_id, name, gpu, overrides, prefix)
     failed = [c for c in out["plan"]["checks"] if c["status"] == "fail"]
     if failed or out["errors"]:
         raise CreateError(422, {"error": "the workflow was not created", "failed_checks": failed,
@@ -252,11 +269,11 @@ async def _create(request, project_id, name, gpu, run, auto, fingerprint, chat_i
         except (projects.ProjectsRootUnset, OSError) as exc:
             raise CreateError(409, f"could not create the project: {exc}")
     return await _save_and_run(project_id, plan["name"], out["graph"], out["steps"], out["project"]["new"],
-                               decision, run, chat_id)
+                               decision, run, chat_id, labels)
 
 
 async def create_custom(graph: dict[str, Any], steps: list[dict[str, Any]], project_id: str | None, name: str,
-                        *, auto: bool, chat_id: str | None) -> dict[str, Any]:
+                        *, auto: bool, chat_id: str | None, labels: list[str] | None = None) -> dict[str, Any]:
     """Save and start a workflow the model designed (custom_graph), with the guards create() applies."""
     decision = await asyncio.to_thread(assistant_bridge.decide_launch)
     if decision == "propose":
@@ -269,10 +286,15 @@ async def create_custom(graph: dict[str, Any], steps: list[dict[str, Any]], proj
             project_id = projects.create(name)["id"]
         except (projects.ProjectsRootUnset, OSError) as exc:
             raise CreateError(409, f"could not create the project: {exc}")
-    return await _save_and_run(project_id, name, graph, steps, new, decision, True, chat_id)
+    return await _save_and_run(project_id, name, graph, steps, new, decision, True, chat_id, labels)
 
 
-async def _save_and_run(project_id, name, graph, steps, new_project, decision, run, chat_id) -> dict[str, Any]:
+async def _save_and_run(project_id, name, graph, steps, new_project, decision, run, chat_id,
+                        labels=None) -> dict[str, Any]:
+    if labels:                                 # created now, at launch: the engine puts them on each step's job
+        ids = [lab["id"] for lab in label_manager.ensure(labels)]
+        graph = {**graph, "nodes": [{**n, "labels": list(dict.fromkeys([*(n.get("labels") or []), *ids]))}
+                                    for n in graph["nodes"]]}
     wf = wf_manager.save(project_id, name, graph)
     # Open views refresh their project and workflow lists (the jobs announce themselves).
     events.publish({"kind": "workflow", "workflow_id": wf["id"], "project_id": project_id,

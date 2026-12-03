@@ -79,6 +79,21 @@ class LabelManager:
         self._db.commit()
         return self.get(lid)
 
+    def ensure(self, names: list[str]) -> list[dict[str, Any]]:
+        """The labels with these names (case-insensitive), creating each missing one with the next
+        default color no label uses yet. Never renames or deletes a label."""
+        have, out = self.list(), []
+        for name in names:
+            name = (name or "").strip()
+            lab = next((x for x in have if x["name"].lower() == name.lower()), None) if name else None
+            if name and lab is None:
+                used = {x["color"] for x in have}
+                lab = self.create(name, next((c for c in DEFAULT_COLORS if c not in used), None))
+                have.append(lab)
+            if lab is not None and lab not in out:
+                out.append(lab)
+        return out
+
     def update(self, lid: str, name: str | None = None, color: str | None = None) -> dict[str, Any]:
         if self.get(lid) is None:
             raise KeyError(lid)

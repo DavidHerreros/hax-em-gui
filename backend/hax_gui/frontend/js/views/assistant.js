@@ -589,7 +589,6 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
       ? h("div", { class: "chat-msg-files" }, ...files.map((r) => fileChip(r, { chatId: active.id }))) : null;
     if (chips && !text) body.style.display = "none";
     log.appendChild(h("div", { class: `chat-msg ${role}` }, body, chips));
-    log.scrollTop = log.scrollHeight;
     return body;
   }
   // Rebuild the whole log from the chat on screen: history, the in-flight turn (if
@@ -631,14 +630,21 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   function place() {
     const top = log.getBoundingClientRect().top;
     const anchor = [...log.children].find((el) => el.getBoundingClientRect().bottom > top + 1);
-    return { scrollTop: log.scrollTop, atEnd: atEnd(log), key: anchor && anchor.dataset.key,
-             anchorRel: anchor && anchor.dataset.key ? anchor.getBoundingClientRect().top - top : null };
+    return { scrollTop: log.scrollTop, atEnd: atEnd(log), key: anchor && anchor.dataset.key, el: anchor,
+             anchorRel: anchor ? anchor.getBoundingClientRect().top - top : null };
   }
-  function restorePlace(was) {
+  function restorePlace(was, sent = false) {
     log.scrollTop = was.scrollTop;
-    const el = was.key ? [...log.children].find((x) => x.dataset.key === was.key) : null;
+    const el = was.el && was.el.isConnected ? was.el                    // the same element, or its re-render
+      : was.key ? [...log.children].find((x) => x.dataset.key === was.key) : null;
     log.scrollTop = keptScroll(was, { scrollHeight: log.scrollHeight, clientHeight: log.clientHeight,
-      anchorRel: el ? el.getBoundingClientRect().top - log.getBoundingClientRect().top : null });
+      anchorRel: el ? el.getBoundingClientRect().top - log.getBoundingClientRect().top : null }, sent);
+  }
+  // Every change to the log: the view follows it only when the user was at the end (or sent it), else stays put.
+  function follow(change, sent = false) {
+    const was = place();
+    change();
+    restorePlace(was, sent);
   }
 
   function autosize() {
@@ -676,14 +682,12 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     log.appendChild(h("div", { class: "chat-msg assistant" }, activity, body));
     current = body;
     currentActivity = activity;
-    log.scrollTop = log.scrollHeight;
   }
   function appendStep(text) {
     if (!currentActivity) return;
     currentActivity.firstElementChild.lastElementChild.textContent = text;
     currentActivity.lastElementChild.appendChild(h("div", { class: "chat-step" },
       h("span", { class: "chat-step-dot" }), h("span", null, text)));
-    log.scrollTop = log.scrollHeight;
   }
   // Re-parsing the whole accumulated answer on every animation frame was
   // O(n²) across a long reply and visibly janked. Throttle to one full render
@@ -697,8 +701,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
       const now = performance.now();
       if (now - lastRender < RENDER_MS) { scheduleLate(); return; }
       lastRender = now;
-      if (current) current.replaceChildren(renderMarkdown(active.liveRaw));
-      log.scrollTop = log.scrollHeight;
+      if (current) follow(() => current.replaceChildren(renderMarkdown(active.liveRaw)));
     });
   }
   let lateTimer = 0;
@@ -711,10 +714,10 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   function finishRender(pushed) {
     if (raf) { cancelAnimationFrame(raf); raf = 0; }
     if (lateTimer) { clearTimeout(lateTimer); lateTimer = 0; }
-    const last = active.history[active.history.length - 1];
+    const last = active.history[active.history.length - 1], was = place();
     if (pushed && last && last.posted) {     // the reply went before what the server posted during the turn
       dismissQuestion();
-      renderConversation();
+      renderConversation(was);
       return;
     }
     if (current) {
@@ -739,7 +742,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
       currentActivity = null;
     }
     dismissQuestion();   // the turn ended (or was stopped): nothing waits on it any more
-    log.scrollTop = log.scrollHeight;
+    restorePlace(was);
     setComposerMode();
   }
 
@@ -787,7 +790,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
       field.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submit(); } });
       controls.appendChild(field);
       controls.appendChild(h("button", { class: "btn small", onclick: submit }, "Answer"));
-      setTimeout(() => field.focus(), 0);
+      setTimeout(() => field.focus({ preventScroll: true }), 0);
     }
     controls.appendChild(h("button", { class: "btn small ghost",
       onclick: () => reply({ cancel: true }, "Skipped.") }, "Skip"));
@@ -799,7 +802,6 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         controls));
     questionCard = h("div", { class: "chat-msg assistant" }, card);
     log.appendChild(questionCard);
-    log.scrollTop = log.scrollHeight;
   }
 
   // ── a run-monitor finding, or the assistant's review of it, posted by the server ──
@@ -1054,10 +1056,9 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   }
 
   // ── client-side commands (never sent to the model) ────────────────────
-  function notice(text) {
-    log.appendChild(h("div", { class: "chat-msg assistant" },
-      h("div", { class: "chat-step" }, h("span", { class: "chat-step-dot" }), h("span", null, text))));
-    log.scrollTop = log.scrollHeight;
+  function notice(text) {               // the answer to the user's command: shown at the end
+    follow(() => log.appendChild(h("div", { class: "chat-msg assistant" },
+      h("div", { class: "chat-step" }, h("span", { class: "chat-step-dot" }), h("span", null, text)))), true);
   }
   // `/scripts` shows the scripts settings; `/scripts task|execution` changes only the approval mode.
   async function scriptsCommand(arg) {
@@ -1099,12 +1100,11 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     card.appendChild(cardHead("sliders", "proposal", "Proposal", "Create a ", h("strong", null, action.program), " job"));
     card.appendChild(body);
     log.appendChild(h("div", { class: "chat-msg assistant" }, card));
-    log.scrollTop = log.scrollHeight;
 
     api.assistantPreviewJob(action.program, action.input_path)
-      .then(({ spec, inspect }) => fillActionCard(body, action, spec, inspect, rec))
-      .catch((e) => { body.replaceChildren(h("span", { class: "chat-action-warn" },
-        "Could not prepare the proposal: " + (e && (e.detail || e.message) || "error"))); });
+      .then(({ spec, inspect }) => follow(() => fillActionCard(body, action, spec, inspect, rec)))
+      .catch((e) => follow(() => body.replaceChildren(h("span", { class: "chat-action-warn" },
+        "Could not prepare the proposal: " + (e && (e.detail || e.message) || "error")))));
   }
   function fillActionCard(body, action, spec, inspect, rec) {
     body.replaceChildren();
@@ -1184,10 +1184,9 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     const body = h("div", { class: "chat-action-body" }, h("span", { class: "muted" }, "Checking the plan…"));
     log.appendChild(h("div", { class: "chat-msg assistant" },
       h("div", { class: "chat-action" }, cardHead("workflow", "muted", "Checking", "Workflow: ", h("strong", null, label)), body)));
-    log.scrollTop = log.scrollHeight;
-    st.preview.then((p) => { fillWorkflowCard(body, st, p); log.scrollTop = log.scrollHeight; })
-      .catch((e) => body.replaceChildren(h("span", { class: "chat-action-warn" },
-        "Could not prepare the workflow: " + wfErrText(e))));
+    st.preview.then((p) => follow(() => fillWorkflowCard(body, st, p)))
+      .catch((e) => follow(() => body.replaceChildren(h("span", { class: "chat-action-warn" },
+        "Could not prepare the workflow: " + wfErrText(e)))));
   }
 
   function fillWorkflowCard(body, st, p) {
@@ -1259,7 +1258,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     }
     if (st.creating) {
       el.replaceChildren(h("span", { class: "muted" }, st.creatingText));
-      st.creating.then(() => renderWorkflowActions(el, st, p));
+      st.creating.then(() => follow(() => renderWorkflowActions(el, st, p)));
       return;
     }
     const go = decision === "confirm" ? h("button", { class: "btn chat-action-open", disabled: blocked ? "true" : undefined,
@@ -1310,7 +1309,6 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     const card = h("div", { class: "chat-action" }, cardHead("stop", "muted", "", "Stop a run"), body);
     log.appendChild(h("div", { class: "chat-msg assistant" }, card));
     fillStopCard(card, body, action, st, rec);
-    log.scrollTop = log.scrollHeight;
   }
   function fillStopCard(card, body, action, st, rec) {
     const j = st.pick;
@@ -1355,7 +1353,7 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
       }
       if (st.stopping) {
         line(h("span", { class: "muted" }, "Stopping…"));
-        st.stopping.then(redraw);
+        st.stopping.then(() => follow(redraw));
         return ["ask", "Stopping"];
       }
       line(h("span", { class: "muted" }, `${j.program} · ${j.status}. ${KEPT}`));
@@ -1385,9 +1383,8 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
     card.appendChild(cardHead("box", "ask", "Needs your OK", "Prepare ", h("strong", null, "per-domain motion analysis")));
     card.appendChild(body);
     log.appendChild(h("div", { class: "chat-msg assistant" }, card));
-    log.scrollTop = log.scrollHeight;
 
-    api.assistantPrepareMotionPlan(action.job_id).then(({ plan, gpus }) => {
+    api.assistantPrepareMotionPlan(action.job_id).then(({ plan, gpus }) => follow(() => {
       body.replaceChildren();
       if (plan.error) { body.appendChild(h("span", { class: "chat-action-warn" }, plan.error)); return; }
       body.appendChild(h("div", { class: "chat-action-warn" }, icon("cpu", 14),
@@ -1431,22 +1428,21 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
         term.write("\x1b[2mStarting…\x1b[0m\n");
         api.assistantPrepareMotion({
           jobId: action.job_id, gpu: gpuValue,
-          onStatus: (s) => { term.write(s); log.scrollTop = log.scrollHeight; },
-          onDone: () => {
+          onStatus: (s) => follow(() => term.write(s)),
+          onDone: () => follow(() => {
             term.write("\n\x1b[1;32m✓ Deformation field ready.\x1b[0m\n");
             done.appendChild(h("div", { class: "chat-action-done" }, icon("check", 14),
               " Ask about the motion again — or regenerate the report — for the per-domain "
               + "hinge/rotation analysis."));
-            log.scrollTop = log.scrollHeight;
-          },
-          onError: (e) => { run.disabled = false; term.write("\n\x1b[1;31mFailed: " + e + "\x1b[0m\n"); },
+          }),
+          onError: (e) => follow(() => { run.disabled = false; term.write("\n\x1b[1;31mFailed: " + e + "\x1b[0m\n"); }),
         });
       });
       body.appendChild(h("div", { class: "chat-action-actions" }, run, note));
       body.appendChild(progress);
       body.appendChild(done);
-    }).catch((e) => { body.replaceChildren(h("span", { class: "chat-action-warn" },
-      "Could not load the plan: " + (e && (e.detail || e.message) || "error"))); });
+    })).catch((e) => follow(() => body.replaceChildren(h("span", { class: "chat-action-warn" },
+      "Could not load the plan: " + (e && (e.detail || e.message) || "error")))));
   }
 
   // ── send / hooks ──────────────────────────────────────────────────────
@@ -1498,14 +1494,16 @@ export function AssistantView(_params, { compact = false, headerExtra = [] } = {
   const hooks = {
     onSend() {
       const last = active.history[active.history.length - 1];
-      if (last && last.role === "user") bubble("user", last.content, last.shown, last.attachments);
-      startLiveTurn();
+      follow(() => {
+        if (last && last.role === "user") bubble("user", last.content, last.shown, last.attachments);
+        startLiveTurn();
+      }, true);                             // the user sent it: the end
       setComposerMode();
     },
-    onStep(text) { appendStep(text); },
+    onStep(text) { follow(() => appendStep(text)); },
     onToken() { scheduleRender(); },
-    onAction(rec) { renderActionCard(rec.action, rec); },
-    onQuestion(q) { renderQuestionCard(q); },
+    onAction(rec) { follow(() => renderActionCard(rec.action, rec)); },
+    onQuestion(q) { follow(() => renderQuestionCard(q)); },
     onDone(pushed) { finishRender(pushed); refreshMeter(); },
     onContext() { refreshMeter(); },
     onChatsChanged() { refreshChats(); },

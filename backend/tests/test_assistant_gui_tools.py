@@ -236,6 +236,138 @@ def test_free_tier_plan_names_the_gui_project(run, project, data, schema, ready,
     assert "hetsiren train" in res["plan"] and res["not_in_the_workflow"]
 
 
+# ── overrides, job names and labels ──────────────────────────────────────────
+MOTIONS = "I want to focus on motions: quick continuous motion analysis of"
+CHANGED = "motion_only off (changed from the template: on)"
+NAMES = ["TEST - hetsiren train", "TEST - hetsiren predict"]
+
+
+def test_overrides_prefix_and_labels_reach_every_view_and_the_jobs(client, run, project, data, stub, schema, ready,
+                                                                   no_destruction, no_assistant_runner, monkeypatch):
+    from hax_gui.labels import manager as labels
+    checked, real = [], assistant_bridge.check_inputs
+    monkeypatch.setattr(assistant_bridge, "check_inputs", lambda args: checked.append(args) or real(args))
+    _set_autonomy("ask")
+    plan = {"request": ask(data, MOTIONS), "project": project["id"], "overrides": {"Train": {"motion_only": False}},
+            "job_prefix": "TEST - "}
+    be = Backend(("plan_workflow", plan), ("launch_workflow", {**plan, "labels": ["Test runs"]}), "Started.")
+    _, inter = _turn(run, _session(be, schema), "analyze motions and compositional changes",
+                     {"confirm_launch_workflow": "yes"})
+    planned, res = be.tool_result(0), be.tool_result(1)
+    assert planned["jobs"] == NAMES and planned["decided"] == {NAMES[0]: [CHANGED]} and CHANGED in planned["plan"]
+    asked = inter.asked[-1].text
+    assert CHANGED in asked and "motion_only on" not in asked and f"Job names: {', '.join(NAMES)}" in asked
+    assert "Labels on every job: Test runs" in asked and "“TEST - " in asked
+    assert res["status"] == "started", res
+    assert res["decided"] == planned["decided"] and res["workflow"]["name"].startswith("TEST - ")
+    assert [s["step"] for s in res["steps"]] == NAMES
+    trains = [a for a in checked if a.get("mode") == "train"]                 # the pre-launch check's runs
+    assert trains and all("motion_only" not in a for a in trains)
+    w = _settle(client, run, res["workflow"]["id"])
+    assert w["status"] == "succeeded", w["run_state"]
+    assert [n["name"] for n in w["graph"]["nodes"]] == NAMES and "motion_only" not in w["graph"]["nodes"][0]["args"]
+    for node in w["graph"]["nodes"]:
+        job = manager.get(w["run_state"][node["id"]]["job_id"])
+        assert job["name"] == node["name"] and "motion_only" not in job["args"]
+        assert [lab["name"] for lab in labels.labels_for(job["id"])] == ["Test runs"]
+    train = [e for e in stub() if e["tag"] == "hetsiren:train" and e["event"] == "start"][-1]
+    assert "motion_only" not in train["args"] and train["args"]["lat_dim"] == "8"
+
+
+def test_plan_says_what_the_request_set(run, project, data, schema, ready, no_assistant_runner):
+    be = Backend(("plan_workflow", {"request": ask(data, MOTIONS), "project": project["id"]}), "ok")
+    _turn(run, _session(be, schema), "plan it")
+    res = be.tool_result()
+    line = ("motion_only on: set because the request reads as “focus on motions only (no occupancy or compositional "
+            "changes)” (it says “focus on motions”)")
+    assert res["decided"] == {"hetsiren train": [line]} and line in res["plan"]
+    assert res["jobs"] == ["hetsiren train", "hetsiren predict"]
+
+
+@pytest.mark.parametrize("overrides, words", [
+    ({"nope": {"lat_dim": 4}}, "no step “nope” in this plan; its steps are train (hetsiren train)"),
+    ({"train": {"no_such": 4}}, "hetsiren has no --no_such; it takes batch_size"),
+    ({"train": {"mask": "/x.mrc"}}, "--mask is set by the workflow"),
+    ({"predict": {"reload": "/x"}}, "--reload is set by the workflow"),
+])
+def test_a_bad_override_makes_nothing(run, project, data, schema, ready, no_assistant_runner, overrides, words):
+    _set_autonomy("auto")
+    before = (_workflows(project["id"]), len(manager.list_for_project(project["id"])))
+    a = {"request": ask(data), "project": project["id"], "overrides": overrides}
+    be = Backend(("plan_workflow", a), ("launch_workflow", a), "ok")
+    _turn(run, _session(be, schema), "launch it")
+    planned, launched = be.tool_result(0), be.tool_result(1)
+    assert words in planned["error"] and launched["status"] == "refused" and words in launched["reason"]
+    assert (_workflows(project["id"]), len(manager.list_for_project(project["id"]))) == before
+
+
+def _workflows(project_id):
+    from hax_gui.workflows import manager as wf
+    return {w["id"] for w in wf.list(project_id)}
+
+
+def _draft(client, run, project, md_file, name):
+    body = {"program": "filter_latents", "args": {"latents": str(md_file)}, "launch": False, "name": name}
+    r = run(client.post(f"/api/projects/{project['id']}/jobs", json=body))
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_label_jobs_adds_creates_and_detaches(client, run, project, md_file, ready, no_destruction, monkeypatch):
+    from hax_gui.labels import DEFAULT_COLORS, manager as labels
+    monkeypatch.setattr(labels, "delete", lambda *a: pytest.fail("a label definition was deleted"))
+    a, b = _draft(client, run, project, md_file, "lbl first"), _draft(client, run, project, md_file, "lbl second")
+    used = {lab["color"] for lab in labels.list()}
+    out, _ = _call(run, "label_jobs", {"jobs": [a["id"], "LBL Second"], "add": ["Bench runs"]})
+    assert out["status"] == "labelled", out
+    assert {j["id"]: j["labels"] for j in out["jobs"]} == {a["id"]: ["Bench runs"], b["id"]: ["Bench runs"]}
+    made = [lab for lab in labels.list() if lab["name"].lower() == "bench runs"]
+    assert len(made) == 1 and made[0]["color"] == next((c for c in DEFAULT_COLORS if c not in used), made[0]["color"])
+    out, _ = _call(run, "label_jobs", {"jobs": [a["id"]], "add": ["BENCH RUNS", "kept"]})       # an existing one
+    assert out["jobs"] == [{"id": a["id"], "name": "lbl first", "labels": ["Bench runs", "kept"]}]
+    assert [lab["name"].lower() for lab in labels.list()].count("bench runs") == 1
+    out, _ = _call(run, "label_jobs", {"jobs": [a["id"]], "remove": ["bench Runs"]})          # only taken off
+    assert out["jobs"][0]["labels"] == ["kept"] and any(lab["name"] == "Bench runs" for lab in labels.list())
+    assert [lab["name"] for lab in labels.labels_for(b["id"])] == ["Bench runs"]
+    rows = {j["id"]: j["labels"] for j in _call(run, "list_jobs", {"project": project["id"]})[0]["jobs"]}
+    assert rows[a["id"]] == ["kept"] and rows[b["id"]] == ["Bench runs"]
+    # an unknown or an ambiguous reference: nothing changes, the candidates are named
+    c = _draft(client, run, project, md_file, "lbl first")
+    before, names = labels.labels_for_many([a["id"], b["id"], c["id"]]), {lab["name"] for lab in labels.list()}
+    out, _ = _call(run, "label_jobs", {"jobs": [b["id"], "no such job"], "add": ["never made"]})
+    assert "no such job is not a job id" in out["error"] and "Nothing was changed" in out["error"]
+    out, _ = _call(run, "label_jobs", {"jobs": [b["id"], "lbl first"], "add": ["never made"]})
+    assert "several jobs are named “lbl first”" in out["error"] and a["id"] in out["error"] and c["id"] in out["error"]
+    assert labels.labels_for_many([a["id"], b["id"], c["id"]]) == before
+    assert {lab["name"] for lab in labels.list()} == names
+
+
+def test_label_jobs_is_not_in_a_review_and_stops_with_the_turn(run, project, schema):
+    from hax_assistant.interaction import ScriptedInteraction
+
+    async def names(review=None):
+        return [t.spec.name for t in assistant_tools.chat_tools(
+            asyncio.get_running_loop(), ScriptedInteraction({}), threading.Event(), project["id"], review=review)]
+    assert "label_jobs" in run(names()) and "label_jobs" not in run(names({"job_id": "j", "kind": "k"}))
+    be = Backend(("label_jobs", {"jobs": [project["id"]], "add": ["x"]}), "ok")
+    _turn(run, _session(be, schema), "label them", cancelled=True)
+    assert be.tool_result() == assistant_tools.STOPPED
+
+
+def test_launch_job_applies_its_name_and_labels(client, run, project, md_file, ready, schema, no_destruction,
+                                                no_assistant_runner):
+    from hax_gui.labels import manager as labels
+    _set_autonomy("auto")
+    be = Backend(("launch_job", {"program": "filter_latents", "args": {"latents": str(md_file)},
+                                 "project": project["name"], "name": "TEST - filter", "labels": ["Test runs",
+                                                                                                  "test RUNS"]}), "ok")
+    _turn(run, _session(be, schema), "filter them")
+    res = be.tool_result()
+    assert res["job"]["name"] == "TEST - filter" and res["job"]["labels"] == ["Test runs"], res
+    job = wait_for_status(client, run, res["job"]["id"], {"succeeded", "failed"})
+    assert job["name"] == "TEST - filter" and [lab["name"] for lab in labels.labels_for(job["id"])] == ["Test runs"]
+
+
 # ── stop and relaunch through the job manager ────────────────────────────────
 def _filter_job(client, run, project, md_file):
     body = {"program": "filter_latents", "args": {"latents": str(md_file)}, "launch": True}
@@ -315,7 +447,8 @@ def test_socket_passes_gui_tools_and_places_proposals(project, monkeypatch, read
     assert seen["tools"] == ["write_report", "read_job", "inspect_data", "read_hax_source", "list_custom_programs",
                              "script_tasks", "remember",
                              "rewrite_notes",
-                             "list_jobs", "watch_run", "plan_workflow", "launch_workflow", "check_custom_workflow",
+                             "list_jobs", "label_jobs", "watch_run", "plan_workflow", "launch_workflow",
+                             "check_custom_workflow",
                              "launch_custom_workflow", "select_states",
                              "launch_job", "stop_run", "relaunch_run"]
 

@@ -298,7 +298,7 @@ ok(placeReply(pair, { role: "assistant", content: "r" }) === 1 && pair.map((m) =
 
 // a server update: the view jumps to the end only when the user was there, else the top element stays put
 const view = (scrollTop, scrollHeight, clientHeight = 500) => ({ scrollTop, scrollHeight, clientHeight });
-ok(atEnd(view(1450, 2000)) && atEnd(view(1500, 2000)) && !atEnd(view(1000, 2000)), "at the end within 80 px");
+ok(atEnd(view(1480, 2000)) && atEnd(view(1500, 2000)) && !atEnd(view(1450, 2000)), "at the end within 24 px");
 ok(keptScroll({ scrollTop: 1500, atEnd: true, anchorRel: 0 }, { scrollHeight: 2300, clientHeight: 500, anchorRel: 0 })
    === 1800, "at the end: a new step keeps the end in view");
 ok(keptScroll({ scrollTop: 600, atEnd: false, anchorRel: -20 }, { scrollHeight: 2300, clientHeight: 500, anchorRel: -20 })
@@ -308,6 +308,14 @@ ok(keptScroll({ scrollTop: 600, atEnd: false, anchorRel: -20 }, { scrollHeight: 
 ok(keptScroll({ scrollTop: 600, atEnd: false, anchorRel: 10 }, { scrollHeight: 2000, clientHeight: 500, anchorRel: null })
    === 600 && keptScroll({ scrollTop: 1800, atEnd: false, anchorRel: null },
    { scrollHeight: 1200, clientHeight: 500, anchorRel: null }) === 700, "no anchor: where it was, within the log");
+// follow(): measured before each change (a step, a token, a card, a fill), restored after it
+const before = (scrollTop, scrollHeight, anchorRel = 0) => ({ scrollTop, atEnd: atEnd(view(scrollTop, scrollHeight)), anchorRel });
+const grown = { scrollHeight: 2600, clientHeight: 500, anchorRel: 0 };
+ok(keptScroll(before(1500, 2000), grown) === 2100, "at the end: the view follows the new content");
+ok([81, 200, 900].every((n) => keptScroll(before(1500 - n, 2000), grown) === 1500 - n),
+   "scrolled up by N px: the view stays exactly where it was");
+ok(keptScroll(before(600, 2000), grown, true) === 2100 && keptScroll(before(1500, 2000), grown, true) === 2100,
+   "the user sends a message: the view jumps to the end");
 ok(keptInner(undefined, { scrollHeight: 900, clientHeight: 300 }) === 600
    && keptInner({ scrollTop: 600, atEnd: true }, { scrollHeight: 1000, clientHeight: 300 }) === 700
    && keptInner({ scrollTop: 120, atEnd: false }, { scrollHeight: 1000, clientHeight: 300 }) === 120,

@@ -31,6 +31,7 @@ from . import settings_store, watch
 from .assistant_workflows import WATCHED
 from .command import ValidationError
 from .jobs import ACTIVE, ProjectNotFound, manager
+from .labels import manager as label_manager
 
 NEW_PROJECT = "a new project"
 STOPPED = {"status": "not_executed", "reason": "the chat turn was stopped"}
@@ -152,11 +153,11 @@ def _stop_decision(workdir: str, level: str | None = None) -> tuple[str, str | N
 
 
 def find_jobs(ref: str, project_id: str | None = None,
-              every: list[dict[str, Any]] | None = None) -> tuple[list[dict[str, Any]], str]:
+              every: list[dict[str, Any]] | None = None, whole: bool = False) -> tuple[list[dict[str, Any]], str]:
     """The GUI jobs ``ref`` names, and how: a job id or run folder ("job": that job); a job name ("name":
     the jobs so named in the project, or anywhere without one); a project (name, id or folder) or a
-    workflow started here ("active": its waiting or running jobs, else "ended": its latest job, if any).
-    ``([], "")`` when it names none of these."""
+    workflow started here ("active": its waiting or running jobs, else "ended": its latest job, if any;
+    with ``whole``, "all": every job of it). ``([], "")`` when it names none of these."""
     ref = (ref or "").strip().rstrip("/")
     if not ref:
         return [], ""
@@ -176,6 +177,8 @@ def find_jobs(ref: str, project_id: str | None = None,
         group = [j for j in every if j["id"] in ids]
         if not group:
             return [], ""
+    if whole:
+        return group, "all"
     active = [j for j in group if j["status"] in STOPPABLE]
     return (active, "active") if active else (group[:1], "ended")
 
@@ -333,8 +336,8 @@ def notes_tools(project_id: str | None) -> list:
 def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id: str | None = None,
                chat_id: str | None = None, review: dict[str, Any] | None = None, depth: int = 0,
                report=None, started: list | None = None, steps=None) -> list:
-    """list_jobs, watch_run, plan_workflow, launch_workflow, check/launch_custom_workflow, select_states,
-    launch_job, stop_run and relaunch_run for one chat turn;
+    """list_jobs, label_jobs (not in a review), watch_run, plan_workflow, launch_workflow,
+    check/launch_custom_workflow, select_states, launch_job, stop_run and relaunch_run for one chat turn;
     ``project_id`` is the chat's project, ``chat_id`` the chat (what it launches or watches is linked to
     it). ``review``: the assistant reviewing a monitor finding (assistant_monitor): it acts only on that
     job, an OK it needs becomes an Apply in the chat, and it launches nothing. ``depth``: how many
@@ -365,9 +368,11 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                 targets[where] = resolve_project(a.get("request") or "", interaction, project_id, a.get("project"))
             except Cancelled:
                 raise ValueError("no project was chosen, so nothing was planned") from None
-        key = (*where, a.get("name"), a.get("gpu"))
+        key = (*where, a.get("name"), a.get("gpu"), json.dumps(a.get("overrides"), sort_keys=True, default=str),
+               a.get("job_prefix"))
         if key not in shown:
-            shown[key] = assistant_workflows.preview(a["request"], targets[where], a.get("name"), a.get("gpu"))
+            shown[key] = assistant_workflows.preview(a["request"], targets[where], a.get("name"), a.get("gpu"),
+                                                     a.get("overrides"), a.get("job_prefix"))
         return targets[where], shown[key]
 
     def follow_up(kind: str, target_id: str, then: str | None, pid: str | None) -> dict:
@@ -449,52 +454,96 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         rows = manager.list_for_project(pid) if pid else manager.list(limit=1_000_000)
         if status:
             rows = [j for j in rows if j["status"] == status or (status == "active" and j["status"] in ACTIVE)]
+        tags = label_manager.labels_for_many([j["id"] for j in rows[:LIST_MAX]])
         out = {"project": pid or "all projects", "total": len(rows), "jobs": [
             {"id": j["id"], "name": _name(j), "program": j["program"], "status": j["status"],
              "started": j.get("started_at"), "run_dir": j.get("workdir"),
              "launched_by_assistant": bool(j.get("workdir")) and safety.is_owned(j["workdir"]),
+             "labels": [lab["name"] for lab in tags.get(j["id"], [])],
              **assistant_monitor.step_of(j["id"])} for j in rows[:LIST_MAX]]}
         if len(rows) > LIST_MAX:
             out["truncated"] = f"only the newest {LIST_MAX} of {len(rows)}; narrow it with status"
         return out
 
-    def plan_workflow(ctx, request, project=None, name=None, gpu=None):
-        _, out = preview({"request": request, "project": project, "name": name, "gpu": gpu})
+    def label_jobs(ctx, jobs, add=None, remove=None):
+        if cancel.is_set():
+            return STOPPED
+        add, drop = list(add or []), {str(x).strip().lower() for x in remove or []}
+        if not add and not drop:
+            raise ValueError("say which labels to add or remove")
+        every, found = manager.list(limit=1_000_000), {}
+        for ref in jobs or []:                       # every reference first: an unclear one changes nothing
+            hit, how = find_jobs(str(ref), project_id, every, whole=True)
+            if not how or not hit:
+                raise ValueError(f"{ref} is not a job id, run folder, job name, or a project or workflow with jobs: "
+                                 "list_jobs shows the jobs. Nothing was changed")
+            if how == "name" and len(hit) > 1:
+                raise ValueError(f"several jobs are named “{ref}”: " + "; ".join(
+                    f"{j['id']} ({j['status']}, project {j.get('project_id')})" for j in hit)
+                    + ". Give their ids. Nothing was changed")
+            found.update({j["id"]: j for j in hit})
+        if not found:
+            raise ValueError("say which jobs (jobs)")
+        ids = [lab["id"] for lab in label_manager.ensure([str(x) for x in add])]
+        now = label_manager.labels_for_many(list(found))
+        return {"status": "labelled", "jobs": [
+            {"id": jid, "name": _name(j), "labels": [lab["name"] for lab in label_manager.set_job_labels(jid, [
+                *[lab["id"] for lab in now.get(jid, []) if lab["name"].lower() not in drop], *ids])]}
+            for jid, j in found.items()]}
+
+    def decided(out: dict) -> dict:
+        """Per step (its job's name), the flags a trait of the request set and the overrides applied."""
+        return {st["title"]: st["decided"] for st in out["steps"] if st.get("decided")}
+
+    def plan_workflow(ctx, request, project=None, name=None, gpu=None, overrides=None, job_prefix=None):
+        _, out = preview({"request": request, "project": project, "name": name, "gpu": gpu, "overrides": overrides,
+                          "job_prefix": job_prefix})
         return {"template": out["plan"]["template"], "ok": out["ok"], "project": where_text(out),
                 "blocking": [f"{c['name']}: {c['message']}" for c in out["plan"]["checks"] if c["status"] == "fail"]
                 + out["errors"], "not_in_the_workflow": [f"{o['title']}: {o['reason']}" for o in out["omitted"]],
-                "plan": out["plan"]["describe"]}
+                "jobs": [st["title"] for st in out["steps"]], "decided": decided(out), "plan": out["plan"]["describe"]}
+
+    def jobs_line(names: list[str], a: dict) -> str:
+        """The confirmation's lines on the jobs' names (when a prefix or an override set them) and labels."""
+        renamed = a.get("job_prefix") or any(isinstance(o, dict) and "name" in o
+                                             for o in (a.get("overrides") or {}).values())
+        return ((f"\nJob names: {', '.join(names)}" if renamed else "")
+                + (f"\nLabels on every job: {', '.join(map(str, a['labels']))}" if a.get("labels") else ""))
 
     def describe_launch(a: dict) -> str:
         try:
             _, out = preview(a)
         except Exception as e:  # noqa: BLE001
             return f"launch a workflow for: {a.get('request')} (it could not be planned: {e})"
-        return (f"create and start this workflow in {where_text(out)} (its steps run as new jobs there; "
-                f"nothing that exists is changed):\n{out['plan']['describe']}") + then_line(a)
+        return (f"create and start this workflow “{out['plan']['name']}” in {where_text(out)} (its steps run as new "
+                f"jobs there; nothing that exists is changed):\n{out['plan']['describe']}"
+                + jobs_line([st["title"] for st in out["steps"]], a) + then_line(a))
 
     def template_runs(a: dict) -> list:
         _, out = preview(a)                    # planned once per turn; a plan that fails is refused with its reason
         return [(f"step “{st['title']}”: ", st["program"], st["args"]) for st in out["steps"]]
 
-    def launch_workflow(ctx, request, project=None, name=None, gpu=None, then=None, checked=None):
+    def launch_workflow(ctx, request, project=None, name=None, gpu=None, then=None, checked=None, overrides=None,
+                        job_prefix=None, labels=None):
         if cancel.is_set():
             return STOPPED
         if review:
             return {"status": "not_executed", "reason": "a review of a finding launches no workflow"}
-        target, out = preview({"request": request, "project": project, "name": name, "gpu": gpu})
+        a = {"request": request, "project": project, "name": name, "gpu": gpu, "overrides": overrides,
+             "job_prefix": job_prefix}
+        target, out = preview(a)
         auto = assistant_bridge.decide_launch() == "proceed"
         try:
             made = on_loop(assistant_workflows.create(request, target, name, gpu, run=True, auto=auto,
-                                                      fingerprint=out["fingerprint"], chat_id=chat_id))
+                                                      fingerprint=out["fingerprint"], chat_id=chat_id,
+                                                      overrides=overrides, prefix=job_prefix, labels=labels))
         except assistant_workflows.CreateError as exc:
             return {"status": "not_created", "reason": exc.detail}
         seen = follow_run("workflow", made["workflow_id"], made["project_id"], made["name"],
-                          template_runs({"request": request, "project": project, "name": name, "gpu": gpu}),
-                          {"checked": checked}) if made["started"] else {}
+                          template_runs(a), {"checked": checked}) if made["started"] else {}
         return {"status": "started" if made["started"] else "saved_not_started", "run_error": made.get("run_error"),
                 "project": {"id": made["project_id"], "name": (projects.get(made["project_id"]) or {}).get("name")},
-                "workflow": {"id": made["workflow_id"], "name": made["name"]},
+                "workflow": {"id": made["workflow_id"], "name": made["name"]}, "decided": decided(out),
                 "steps": on_loop(assistant_workflows.step_jobs(made["workflow_id"])), **seen,
                 "note": "a step gets its job and run folder when it starts; list_jobs shows them, and stop_run or "
                         "relaunch_run take a job id, run folder, job name or the project",
@@ -547,11 +596,13 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
         except ValueError as e:
             return f"launch {a.get('program')} {flags} ({e})"
         check = job_click(a)
-        return (f"launch {a.get('program')} as a new job of your project “{where}” (its own new run folder; nothing "
-                f"that exists is changed): {flags}" + (f" on GPU {a['gpu']}" if a.get("gpu") not in (None, "") else "")
+        return (f"launch {a.get('program')} as a new job of your project “{where}”"
+                + (f", named “{a['name']}”" if a.get("name") else "")
+                + f" (its own new run folder; nothing that exists is changed): {flags}"
+                + (f" on GPU {a['gpu']}" if a.get("gpu") not in (None, "") else "") + jobs_line([], a)
                 + then_line(a) + (custom_programs.click_text(check) if check else ""))
 
-    def launch_job(ctx, program, args, project=None, name=None, gpu=None, then=None, checked=None):
+    def launch_job(ctx, program, args, project=None, name=None, gpu=None, then=None, checked=None, labels=None):
         if cancel.is_set():
             return STOPPED
         if review:
@@ -582,6 +633,10 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
             return {"status": "invalid", "errors": exc.errors}
         except (ProjectNotFound, adapters.AdapterError) as exc:
             return {"status": "not_created", "reason": str(exc)}
+        made = {"id": job["id"], "name": _name(job), "run_dir": job.get("workdir")}
+        if labels:                                     # created now, at launch
+            made["labels"] = [lab["name"] for lab in label_manager.set_job_labels(
+                job["id"], [lab["id"] for lab in label_manager.ensure(labels)])]
         if check:
             custom_programs.remember_inputs(custom_programs.program(program), args, origin)
         assistant_monitor.link(job["id"], chat_id)
@@ -606,11 +661,10 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                 done = {"status": "still_running", "note": assistant_scripts.NOT_YET}
             kept = ({"then": "its result is here: do your note now, in this turn" if done["status"] != "still_running"
                      else "kept: the one message about its result carries your note"} if (then or "").strip() else {})
-            return {**done, "job": {"id": job["id"], "name": _name(job), "run_dir": job.get("workdir")},
+            return {**done, "job": made,
                     "project": (projects.get(pid) or {}).get("name"), **kept}   # one owner: no second follow-up
         seen = follow_run("job", job["id"], pid, _name(job), [("", program, args)], {"checked": checked})
-        return {"status": job["status"], "job": {"id": job["id"], "name": _name(job), "run_dir": job.get("workdir")},
-                "project": (projects.get(pid) or {}).get("name"), **seen,
+        return {"status": job["status"], "job": made, "project": (projects.get(pid) or {}).get("name"), **seen,
                 "note": "list_jobs shows when it has succeeded; launch the step that reads its outputs only then",
                 **follow_up("job", job["id"], then, pid)}
 
@@ -657,10 +711,12 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
     def graph_of(a: dict) -> tuple[dict, list[str]]:
         """The designed workflow, wired and checked once per turn: its wiring, the new-job guard on every
         step and the validation each step's job submission gets."""
-        key = json.dumps([a.get("steps"), a.get("edges"), a.get("project"), a.get("gpu")], sort_keys=True, default=str)
+        key = json.dumps([a.get("steps"), a.get("edges"), a.get("project"), a.get("gpu"), a.get("job_prefix")],
+                         sort_keys=True, default=str)
         if key not in built:
             gpu = None if a.get("gpu") in (None, "") else str(a["gpu"])
-            out = assistant_workflows.custom_graph(a.get("steps") or [], a.get("edges") or [], gpu)
+            out = assistant_workflows.custom_graph(a.get("steps") or [], a.get("edges") or [], gpu,
+                                                   a.get("job_prefix") or "")
             errors = list(out["errors"])
             pid = graph_project(a.get("project"))
             folder = projects.dir_for(pid) if pid else settings_store.projects_root()
@@ -686,13 +742,14 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
             pid = graph_project(a.get("project"))
         except Exception as e:  # noqa: BLE001
             return f"create the workflow “{a.get('name')}” ({e})"
-        where = f"your project “{(projects.get(pid) or {}).get('name')}”" if pid else f"a new project “{a.get('name')}”"
+        name = assistant_workflows.prefixed(str(a.get("name") or ""), a.get("job_prefix"))
+        where = f"your project “{(projects.get(pid) or {}).get('name')}”" if pid else f"a new project “{name}”"
         lines = [f"{s['index']}. {s['title']}: " + " ".join([f"--{k} {v}" for k, v in s["args"].items()]
                                                            + [f"--{f} ← {src}" for f, src in s["wired"].items()])
                  for s in out["steps"]]
         lines += [f"Step {sid}:" + custom_programs.click_text(c) for sid, _, c in workflow_clicks(a)]
-        return (f"create and start the workflow “{a.get('name')}” in {where} (its steps run as new jobs there; "
-                "nothing that exists is changed):\n" + "\n".join(lines)
+        return (f"create and start the workflow “{name}” in {where} (its steps run as new jobs there; "
+                "nothing that exists is changed):\n" + "\n".join(lines) + jobs_line([], {"labels": a.get("labels")})
                 + (f"\nIt has errors, so it would not be created: {'; '.join(errors)}" if errors else "") + then_line(a))
 
     def workflow_refusal(a: dict) -> str | None:
@@ -725,12 +782,13 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                 out.append((n.get("id"), n, c))
         return out
 
-    def launch_custom_workflow(ctx, name, steps, edges=None, project=None, gpu=None, then=None, checked=None):
+    def launch_custom_workflow(ctx, name, steps, edges=None, project=None, gpu=None, then=None, checked=None,
+                               job_prefix=None, labels=None):
         if cancel.is_set():
             return STOPPED
         if review:
             return {"status": "not_executed", "reason": "a review of a finding launches no workflow"}
-        out, errors = graph_of({"steps": steps, "edges": edges, "project": project, "gpu": gpu})
+        out, errors = graph_of({"steps": steps, "edges": edges, "project": project, "gpu": gpu, "job_prefix": job_prefix})
         if errors:
             return {"status": "not_created", "errors": errors}
         auto = assistant_bridge.decide_launch() == "proceed"
@@ -749,8 +807,9 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
             if custom_programs.is_custom(node["program"]):
                 node["gpu"] = (chosen_gpu or "") if custom_programs.gpu_wanted(node["program"]) else ""
         try:
-            made = on_loop(assistant_workflows.create_custom(graph, out["steps"], graph_project(project), name,
-                                                             auto=auto, chat_id=chat_id))
+            made = on_loop(assistant_workflows.create_custom(graph, out["steps"], graph_project(project),
+                                                             assistant_workflows.prefixed(name, job_prefix),
+                                                             auto=auto, chat_id=chat_id, labels=labels))
         except assistant_workflows.CreateError as exc:
             return {"status": "not_created", "reason": exc.detail}
         for _, n, _ in clicked:
@@ -903,7 +962,16 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                "project": {"type": "string", "description": "one of the user's GUI projects (name or id) to "
                                                             "add it to; omit for the chat's project, or a new one"},
                "name": {"type": "string", "description": "workflow name"},
-               "gpu": {"type": "string", "description": "GPU index"}}
+               "gpu": {"type": "string", "description": "GPU index"},
+               "overrides": {"type": "object", "description": "{step (key or title, e.g. train): {flag: value}} "
+                                                              "changing the template's values; null removes a flag; "
+                                                              "\"name\" renames the job"},
+               "job_prefix": {"type": "string", "description": "prefix for every job's name and the workflow's, kept "
+                                                                "exactly (e.g. 'TEST - ')"}}
+    as_planned = {"overrides": {"type": "object", "description": "as in plan_workflow"},
+                  "job_prefix": {"type": "string", "description": "as in plan_workflow"}}
+    labels_arg = {"type": "array", "items": {"type": "string"}, "description": "label names for the new job(s), "
+                                                                               "created if missing"}
     checked_arg = {"type": "string", "description": "why refused inputs are right"}
     then_arg = {"type": "string", "description": "your note for what to do once this run has succeeded (e.g. "
                                               "select the states on the predict job and decode them): this chat "
@@ -937,25 +1005,37 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
     script_tools = assistant_scripts.tools(loop, cancel, project_id, chat_id, started=started, looks_only=bool(review))
     return report_tool + script_tools + ([] if review else notes_tools(project_id)) + [
         Tool(spec("list_jobs", "The jobs of a GUI project (default: the chat's project; all projects when it has "
-                               "none), newest first: id, name, program, status, run folder, workflow step, and "
-                               "whether the assistant launched it. Read-only.",
+                               "none), newest first: id, name, program, status, run folder, workflow step, labels, "
+                               "and whether the assistant launched it. Read-only.",
                   {"project": {"type": "string", "description": "project name or id"},
                    "status": {"type": "string", "description": "only this status (running, queued, succeeded, "
                                                                "failed, cancelled), or active"}}, []), list_jobs),
+        *([] if review else [Tool(spec(
+            "label_jobs", "Add or remove labels (by name) on GUI jobs: job ids, run folders, job names, or a project "
+                          "or workflow (all its jobs). A missing label is created; remove only takes it off. Returns "
+                          "each job's labels.",
+            {"jobs": {"type": "array", "items": {"type": "string"}},
+             "add": {"type": "array", "items": {"type": "string"}, "description": "label names"},
+             "remove": {"type": "array", "items": {"type": "string"}, "description": "label names"}},
+            ["jobs"]), label_jobs)]),
         Tool(spec("watch_run", "Watch a job of the GUI from this chat: the run monitor's findings for it are "
                                "posted here (stop: true stops watching it). Changes it proposes still follow "
                                "the autonomy level; a job the user started is never changed without their OK.",
                   {"job": job, "run_dir": run_dir, "stop": {"type": "boolean", "description": "stop watching it"}},
                   []), watch_run),
-        Tool(spec("plan_workflow", "Plan a workflow from a ready-made template you may start from (continuous "
-                                   "motion, improve resolution, reconstruction) in one of the user's GUI projects or "
-                                   "a new one: steps, parameters with reasons and pre-flight checks. Creates nothing.",
+        Tool(spec("plan_workflow", "Plan a workflow from a ready-made template (continuous motion, improve "
+                                   "resolution, reconstruction) in one of the user's GUI projects or a new one: steps, "
+                                   "parameters with reasons, pre-flight checks, and what the request or overrides set "
+                                   "(decided). Template values are a starting point: the user's request wins (use "
+                                   "overrides). Creates nothing.",
                   wf_args, ["request"]), plan_workflow),
         Tool(spec("launch_workflow", "Create a workflow from a ready-made template in one of the user's GUI "
                                      "projects (or a new one) and start it in the GUI's workflow engine; its steps "
-                                     "run as new jobs of that project. Returns the project, the workflow and each "
-                                     "step's job.",
-                  {**wf_args, "then": then_arg, "checked": checked_arg}, ["request"]),
+                                     "run as new jobs of that project. Returns the project, the workflow, each "
+                                     "step's job and what was decided: tell the user what the jobs use from this "
+                                     "result, not from memory, and which values you changed and why.",
+                  {**wf_args, **as_planned, "then": then_arg, "checked": checked_arg, "labels": labels_arg},
+                  ["request"]),
              launch_workflow, side_effect="launch", describe=describe_launch, owned=lambda a: True,
              refuse=lambda a: refused_inputs(template_runs(a), a)),
         Tool(spec("check_custom_workflow", "Check a workflow you design without creating anything: the errors, "
@@ -973,7 +1053,8 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                             "motion_correction). The GUI sets every output folder. State selection "
                                             "is not a step: after the predict job, use select_states and launch_job.",
                   {"name": {"type": "string", "description": "workflow name"}, **graph_args, "then": then_arg,
-                   "checked": checked_arg}, ["name", "steps"]),
+                   "checked": checked_arg, "job_prefix": as_planned["job_prefix"], "labels": labels_arg},
+                  ["name", "steps"]),
              launch_custom_workflow, side_effect="launch", describe=describe_custom, refuse=workflow_refusal,
              # a custom step reading unapproved data asks; one that may use a GPU asks which, in the tool itself
              owned=lambda a: not (clicks := workflow_clicks(a)) or any(c["gpu"] for _, _, c in clicks)),
@@ -996,8 +1077,9 @@ def chat_tools(loop: asyncio.AbstractEventLoop, interaction, cancel, project_id:
                                                              "multi-valued flag"},
                    "project": {"type": "string", "description": "the GUI project (name or id); omit for the "
                                                                 "chat's project, or the project its paths are in"},
-                   "name": {"type": "string", "description": "job name"},
-                   "gpu": {"type": "string", "description": "GPU index"}, "then": then_arg, "checked": checked_arg},
+                   "name": {"type": "string", "description": "job name (with any prefix the user asked for)"},
+                   "gpu": {"type": "string", "description": "GPU index"}, "then": then_arg, "checked": checked_arg,
+                   "labels": labels_arg},
                   ["program", "args"]),
              launch_job, side_effect="launch", describe=describe_job, refuse=job_refusal,
              # a custom program reading unapproved data asks; one that may use a GPU asks which, in the tool itself

@@ -129,6 +129,32 @@ def test_a_rebound_step_can_be_relaunched_again(client, run, project, data, held
     assert _bound(manager.get(w["run_state"]["n2"]["job_id"]), "reload") == done["job"]["id"]
 
 
+def test_renamed_steps_keep_their_names_everywhere(client, run, project, data, held, no_destruction):
+    """A job prefix and a name override: the monitor, step_jobs, find_jobs, the job session and the rebind all go
+    by the step's job name."""
+    from hax_gui import assistant_job_session, assistant_tools
+    out = run(assistant_workflows.create(ask(data, MOTION), project["id"], run=True, prefix="REBIND - ",
+                                         overrides={"predict": {"name": "latents"}}))
+    wid, names = out["workflow_id"], ["REBIND - hetsiren train", "REBIND - latents"]
+    assert out["name"].startswith("REBIND - ")
+    _until(run, lambda: ((wf.get(wid)["run_state"] or {}).get("n1") or {}).get("status") == "running")
+    old = manager.get(wf.get(wid)["run_state"]["n1"]["job_id"])
+    _until(run, lambda: assistant_bridge.owned(old["workdir"]))
+    assert old["name"] == names[0]
+    assert assistant_monitor.step_of(old["id"]) == {"workflow_id": wid, "workflow": out["name"], "step": names[0]}
+    assert [s["step"] for s in run(assistant_workflows.step_jobs(wid))] == names
+    hit, how = assistant_tools.find_jobs(names[0].lower(), project["id"])
+    assert [j["id"] for j in hit] == [old["id"]] and how == "name"
+    status, job, title, rows = assistant_job_session._workflow_now({"target": wid})
+    assert job["id"] == old["id"] and title == names[0] and [r[0] for r in rows] == names
+    done = run(watch.relaunch(old, "scratch", {"epochs": 3}))
+    assert f"“{names[0]}” step" in done["message"] and "its later steps (REBIND - latents)" in done["message"]
+    held.unlink()
+    w = _settle(client, run, wid)
+    assert w["status"] == "succeeded" and manager.get(w["run_state"]["n2"]["job_id"])["name"] == names[1]
+    assert assistant_monitor.step_of(done["job"]["id"])["step"] == names[0]
+
+
 # ── refusals: the workflow stays exactly as it was ───────────────────────────
 @pytest.fixture
 def settled(client, run, project, data, held):

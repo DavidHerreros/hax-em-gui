@@ -55,6 +55,26 @@ def test_designed_workflow_runs_in_the_gui_engine(client, run, project, data, st
     assert all(Path(e["args"]["output_path"]).parent == Path(project["path"]) for e in trace[-3:])
 
 
+def test_designed_workflow_takes_a_job_prefix_and_labels(client, run, project, data, stub, schema, ready,
+                                                         no_destruction, no_assistant_runner):
+    from hax_gui.labels import manager as labels
+    _set_autonomy("ask")
+    steps, edges = _design(data)
+    be = Backend(("launch_custom_workflow", {"name": "my chain", "steps": steps, "edges": edges, "job_prefix": "TEST - ",
+                                             "labels": ["Custom set"], "project": project["name"]}), "Started.")
+    _, inter = _turn(run, _session(be, schema), "go", {"confirm_launch_custom_workflow": "yes"})
+    launched = be.tool_result()
+    assert "“TEST - my chain”" in inter.asked[-1].text and "Labels on every job: Custom set" in inter.asked[-1].text
+    assert launched["status"] == "started" and launched["workflow"]["name"] == "TEST - my chain", launched
+    w = _settle(client, run, launched["workflow"]["id"])
+    assert w["status"] == "succeeded", w["run_state"]
+    assert sorted(n["name"] for n in w["graph"]["nodes"]) == ["TEST - hetsiren predict", "TEST - hetsiren train",
+                                                              "TEST - motion-corrected map"]
+    for node in w["graph"]["nodes"]:
+        job = manager.get(w["run_state"][node["id"]]["job_id"])
+        assert job["name"] == node["name"] and [lab["name"] for lab in labels.labels_for(job["id"])] == ["Custom set"]
+
+
 @pytest.mark.parametrize("change, words", [
     (lambda s, e: (s + [{"id": "decode", "program": "decode_states_from_latents", "args": {}}],
                    e + [{"from": "predict", "to": "decode", "field": "latents_file"},
