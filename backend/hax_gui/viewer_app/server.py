@@ -37,8 +37,9 @@ _DECODE_SLOTS = threading.BoundedSemaphore(
 # Extracted pieces (script-style imports: these files sit beside this script, whose
 # directory Python puts on sys.path when it is run directly or spawned by the manager).
 from exporter import Exporter, _parse_seeds  # noqa: E402
-from landscape import Landscape  # noqa: E402
+from landscape import Landscape, random_walk  # noqa: E402
 from meshing import enclosed_mass, grid_box, level_for_mass, level_for_sigma, mesh_at  # noqa: E402
+from sessions import SessionError, SessionStore  # noqa: E402
 from vlog import _TIMING, log_exc as _log_exc, timing as _timing  # noqa: E402
 import wirefmt  # noqa: E402
 
@@ -64,6 +65,23 @@ class SnapCurve(BaseModel):
 
 class PathSpec(BaseModel):
     indices: list[int] = []            # the states a morph walks through, in order
+
+
+class WalkSpec(BaseModel):
+    indices: list[int] = []            # the states to visit (already sampled by the browser)
+    seed: int | None = None
+
+
+class SessionSave(BaseModel):
+    id: str | None = None              # None creates a session; otherwise it is overwritten
+    name: str | None = None
+    state: dict = {}                   # the browser's side of the session, opaque here
+    summary: dict = {}
+
+
+class SessionRef(BaseModel):
+    id: str | None = None              # None on open = a new session (filter and centres reset)
+    name: str | None = None
 
 
 class FilterSpec(BaseModel):
@@ -356,10 +374,13 @@ def _load_latents(path: str) -> np.ndarray:
 # App
 # --------------------------------------------------------------------------
 def build_app(decoder: Decoder, title: str = "Conformational landscape",
-              metadata: str | None = None, project_dir: str | None = None) -> FastAPI:
+              metadata: str | None = None, project_dir: str | None = None,
+              sessions_dir: str | None = None, max_clusters: int = 100) -> FastAPI:
     app = FastAPI(title="Hax WebGL viewer")
     ls = decoder.landscape
+    ls.max_k = int(max(2, min(1000, max_clusters)))
     exporter = Exporter(decoder, metadata, project_dir)
+    store = SessionStore(sessions_dir) if sessions_dir else None
 
     # The frontend is plain ES modules served statically; tell the browser never to
     # cache them so code changes always take effect on a reload (no stale app.js).
@@ -427,6 +448,8 @@ def build_app(decoder: Decoder, title: str = "Conformational landscape",
             "dims": int(ls.dim),
             "pca_var": ls.pca_var,
             "pca_k": int(ls.pca.shape[1]),
+            "max_clusters": int(ls.max_k),
+            "sessions": store is not None,
         }
 
     @app.post("/api/filter")
@@ -446,6 +469,7 @@ def build_app(decoder: Decoder, title: str = "Conformational landscape",
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
         decoder.invalidate_states()   # index i means a different state now
+        _drop_drafts()
         print(f"[viewer] filter: {before} -> {ls.n} of {ls.n_all} states"
               + (f" (z < {body.thr}, k = {body.k})" if body.thr is not None else " (reset)"), flush=True)
         # `removed` is how many are gone *now*, not the delta — a reset would otherwise
@@ -499,6 +523,7 @@ def build_app(decoder: Decoder, title: str = "Conformational landscape",
         seed_list = _parse_seeds(seeds)
         _labels, centroids, cpca = ls.kmeans_full(k, seed_list)
         base = decoder.set_centroids(centroids)
+        _drop_drafts()
         # The per-state labels come back through /api/kmeans.bin instead of riding along
         # here as a million boxed Python ints. kmeans_full is memoised, so that second
         # call is a dict lookup, not a second clustering.
@@ -507,6 +532,36 @@ def build_app(decoder: Decoder, title: str = "Conformational landscape",
             "base": int(base),
             "centroid_pca": cpca.tolist(),
         }
+
+    @app.get("/api/pcabins")
+    def pcabins(pc: int = Query(0), k: int = Query(5)) -> dict:
+        """Cluster along one principal component (see Landscape.pca_bins). Same shape as
+        /api/kmeans: the bin centres become decodable virtual states base..base+k-1."""
+        try:
+            _labels, centres, cpca, _t = ls.pca_bins(pc, k)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        base = decoder.set_centroids(centres)
+        _drop_drafts()
+        return {"k": int(centres.shape[0]), "base": int(base), "centroid_pca": cpca.tolist()}
+
+    @app.get("/api/pcabins.bin")
+    def pcabins_bin(pc: int = Query(0), k: int = Query(5)) -> Response:
+        try:
+            return _i32_vector(ls.pca_bins(pc, k)[0])
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.post("/api/walk")
+    def walk(body: WalkSpec) -> dict:
+        """Order a sample of states as a local random walk (see landscape.random_walk),
+        measured in the latent space the decoder interpolates in."""
+        idx = list(dict.fromkeys(int(i) for i in body.indices if 0 <= int(i) < decoder.total))[:500]
+        if len(idx) < 2:
+            return {"indices": idx}
+        lat = np.stack([decoder.latent(i) for i in idx])
+        order = random_walk(lat, np.random.default_rng(body.seed))
+        return {"indices": [idx[j] for j in order]}
 
     @app.post("/api/snap")
     def snap(body: SnapCurve) -> dict:
@@ -524,13 +579,19 @@ def build_app(decoder: Decoder, title: str = "Conformational landscape",
         return _i32_vector(labels)
 
     @app.get("/api/centroid_coords")
-    def centroid_coords(embed: str = Query("pca"), k: int = Query(5), seeds: str = Query("")) -> dict:
+    def centroid_coords(embed: str = Query("pca"), k: int = Query(5), seeds: str = Query(""),
+                        pc: int = Query(-1)) -> dict:
         """Centroid positions in one embedding's coordinates (see Landscape.centroid_coords).
 
         The browser asks for these when it switches to an embedding it hasn't got centroid
         coordinates for yet — a marker drawn in PCA units on a UMAP frame lands nowhere
         near its cluster."""
         embed = embed if embed in ("pca", "umap", "latent") else "pca"
+        if pc >= 0:      # bin centres of a PCA-axis clustering
+            try:
+                return {"embed": embed, "coords": ls.bin_centre_coords(embed, pc, k)}
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
         return {"embed": embed, "coords": ls.centroid_coords(embed, k, _parse_seeds(seeds)).tolist()}
 
     def _resolve_volume(index: int, index2: int | None, t: float) -> np.ndarray:
@@ -551,6 +612,12 @@ def build_app(decoder: Decoder, title: str = "Conformational landscape",
     # latent, so nothing would ever be reused, and the client caches the finished meshes.
     _drafts: dict[tuple, tuple[np.ndarray, int]] = {}
     _draft_order: list[tuple] = []
+
+    def _drop_drafts() -> None:
+        """Forget the strided copies: they are keyed on state indices, which a filter
+        renumbers and a new clustering reuses for different generated states."""
+        _drafts.clear()
+        _draft_order.clear()
 
     def _draft_grid(index: int, index2: int | None, t: float, size: int) -> tuple[np.ndarray, int]:
         if index2 is not None:
@@ -798,6 +865,76 @@ def build_app(decoder: Decoder, title: str = "Conformational landscape",
             _log_exc("save_layer failed")
             raise HTTPException(status_code=500, detail=f"save failed: {exc}")
 
+    # -- saved sessions ----------------------------------------------------
+    # A session is two halves. The browser's half (layers, colours, view) is an opaque
+    # dict stored as it was sent. The backend's half is what the browser's indices refer
+    # to and cannot recreate: which original particles the filter kept, and the latents of
+    # the generated states (cluster centres) that sit above the real ones.
+    def _store() -> SessionStore:
+        if store is None:
+            raise HTTPException(status_code=400, detail="sessions need a run: open the viewer from a job")
+        return store
+
+    @app.get("/api/sessions")
+    def sessions_list() -> dict:
+        return {"sessions": store.list() if store is not None else []}
+
+    @app.post("/api/session/save")
+    def session_save(body: SessionSave) -> dict:
+        arrays = {}
+        if ls.filtered:
+            arrays["rows"] = np.asarray(ls.rows, dtype=np.int64)
+        if decoder.extra:
+            arrays["extra"] = np.stack(decoder.extra).astype(np.float32)
+        summary = {**body.summary, "n": int(ls.n), "n_all": int(ls.n_all)}
+        try:
+            return _store().save(body.id, body.name, body.state, summary, arrays)
+        except SessionError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.post("/api/session/rename")
+    def session_rename(body: SessionRef) -> dict:
+        try:
+            return _store().rename(body.id or "", body.name or "")
+        except SessionError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.post("/api/session/open")
+    def session_open(body: SessionRef) -> dict:
+        """Put the backend in a session's state and hand the browser its half.
+
+        Runs before the page loads its arrays, so what it then fetches is already the
+        saved landscape. ``id`` None is a new session: the full set, no generated states."""
+        meta, state, arrays = None, None, {}
+        if body.id is not None:
+            try:
+                meta = _store().get(body.id)
+                state = _store().state(body.id)
+                arrays = _store().arrays(body.id)
+            except SessionError as exc:
+                raise HTTPException(status_code=404, detail=str(exc))
+        rows = arrays.get("rows")
+        extra = arrays.get("extra")
+        saved_n = ((meta or {}).get("summary") or {}).get("n_all")
+        if saved_n is not None and int(saved_n) != ls.n_all:
+            raise HTTPException(status_code=409, detail=f"this session was saved for {saved_n} particles, "
+                                                        f"but this run now has {ls.n_all}")
+        if rows is not None and (rows.size == 0 or rows.min() < 0 or rows.max() >= ls.n_all):
+            raise HTTPException(status_code=409, detail="this session was saved for a different set "
+                                                        "of particles than this run has now")
+        if extra is not None and (extra.ndim != 2 or extra.shape[1] != decoder.latents.shape[1]):
+            raise HTTPException(status_code=409, detail="this session was saved for a different "
+                                                        "latent space than this run has now")
+        same = (rows is None and not ls.filtered) or (
+            rows is not None and rows.shape == ls.rows.shape and np.array_equal(rows, ls.rows))
+        if not same:
+            ls.set_filter(rows)       # refits PCA/UMAP on the saved set, exactly as Apply did
+        decoder.invalidate_states()
+        _drop_drafts()
+        if extra is not None:
+            decoder.set_centroids(extra)
+        return {"session": meta, "state": state}
+
     @app.get("/")
     def index() -> FileResponse:
         return FileResponse(str(STATIC / "index.html"))
@@ -840,6 +977,10 @@ def main() -> None:
     parser.add_argument("--gpu", default=None,
                         help="device to load the network and decode maps on: a GPU index (e.g. 0), or 'cpu' for none. "
                              "Omit to inherit CUDA_VISIBLE_DEVICES and let JAX choose.")
+    parser.add_argument("--sessions-dir", dest="sessions_dir", default=None,
+                        help="folder where this run's saved viewer sessions live (omit to disable sessions)")
+    parser.add_argument("--max-clusters", dest="max_clusters", type=int, default=100,
+                        help="upper limit for k in the cluster controls")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8051)
     args = parser.parse_args()
@@ -847,7 +988,8 @@ def main() -> None:
     select_gpu(args.gpu)   # must precede the first JAX import; see select_gpu()
 
     decoder = Decoder(args.latents, args.reload, reduced_path=args.reduced)
-    app = build_app(decoder, title=args.title, metadata=args.metadata, project_dir=args.project_dir)
+    app = build_app(decoder, title=args.title, metadata=args.metadata, project_dir=args.project_dir,
+                    sessions_dir=args.sessions_dir, max_clusters=args.max_clusters)
 
     import uvicorn
 

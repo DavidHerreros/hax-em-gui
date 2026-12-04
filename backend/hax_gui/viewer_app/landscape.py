@@ -43,7 +43,35 @@ def _knn_distances(x: np.ndarray, k: int) -> tuple[np.ndarray, str]:
         dist, _idx = SkNN(n_neighbors=k, n_jobs=-1).fit(x).kneighbors(x)
         return np.asarray(dist, dtype=np.float32), "sklearn"
 
+def random_walk(lat: np.ndarray, rng: np.random.Generator, fan: int = 3) -> list[int]:
+    """Order the rows of `lat` as a random walk that stays local.
+
+    Starts on a random row and keeps hopping to one of the `fan` nearest rows it has not
+    visited yet, chosen at random. Every row is visited once, the hops are short (so a
+    morph along the walk moves smoothly), and no two walks through the same rows agree.
+    """
+    m = lat.shape[0]
+    if m == 0:
+        return []
+    lat = np.asarray(lat, dtype=np.float64)
+    left = np.ones(m, dtype=bool)
+    cur = int(rng.integers(m))
+    order = [cur]
+    left[cur] = False
+    while len(order) < m:
+        cand = np.flatnonzero(left)
+        d = np.linalg.norm(lat[cand] - lat[cur], axis=1)
+        near = cand[np.argsort(d)[:max(1, fan)]]
+        cur = int(near[rng.integers(len(near))])
+        order.append(cur)
+        left[cur] = False
+    return order
+
+
 class Landscape:
+    # Upper limit for k in every clustering here; the GUI's "maximum clusters" setting.
+    max_k = 100
+
     def __init__(self, latents: np.ndarray, decode: np.ndarray | None = None) -> None:
         # `latents` drives the display (embedding/clustering); `decode` is the
         # full latent space whose rows decode to volumes. They differ only when a
@@ -84,6 +112,7 @@ class Landscape:
         self._umap = None
         self._clusters: dict[int, list[int]] = {}
         self._kmeans: dict[tuple, tuple] = {}   # (k, seeds, space) -> (labels, centroids, cpca)
+        self._bins: dict[tuple, tuple] = {}     # (pc, k) -> (labels, centres, cpca, centre scores)
         self._trees: dict[str, object] = {}     # embed -> cKDTree, for snapping drawn curves
         self._zscores: dict[int, np.ndarray] = {}   # k -> per-state outlier z-score
 
@@ -174,7 +203,7 @@ class Landscape:
             return hit
         try:
             init = data[seeds] if len(seeds) >= 2 else None
-            labels = self._fit_labels(data, len(seeds) if init is not None else int(max(2, min(100, k, self.n))),
+            labels = self._fit_labels(data, len(seeds) if init is not None else int(max(2, min(self.max_k, k, self.n))),
                                       init=init).astype(int)
         except Exception:  # noqa: BLE001 - degenerate fallback: one cluster
             labels = np.zeros(self.n, dtype=int)
@@ -203,6 +232,62 @@ class Landscape:
         labels, _c, _p = self.kmeans_full(k, seeds)
         coords = np.asarray(self._coords(embed))
         return np.stack([coords[labels == c].mean(0) for c in np.unique(labels)]).astype(np.float32)
+
+    def pca_bins(self, pc: int, k: int):
+        """Cluster along one principal component -> (labels, decodable centres, centre PCA coords).
+
+        The k bins are equal-width slices of that component between its 1st and 99th
+        percentiles; the tails join the end bins, so a handful of outliers cannot leave
+        most bins empty. Labels are bin numbers and are not compacted: an empty bin keeps
+        its place, and its centre, so the centres stay an even sweep along the axis.
+
+        A centre is the latent with that component at the middle of its bin and every other
+        component at zero: the mean plus a multiple of one direction. The direction is the
+        least-squares slope of the decode latents on the component's score, which is the
+        principal axis itself whenever the landscape is drawn from the decode latents, and
+        the closest linear equivalent when a reduced display space was supplied.
+        """
+        scores = self.pca
+        pc = int(pc)
+        if not 0 <= pc < scores.shape[1]:
+            raise ValueError(f"there is no principal component {pc + 1}")
+        k = int(max(2, min(self.max_k, k)))
+        hit = self._bins.get((pc, k))
+        if hit is not None:
+            return hit
+        t = scores[:, pc].astype(np.float64)
+        lo, hi = (float(v) for v in np.percentile(t, [1.0, 99.0]))
+        if not hi > lo:
+            lo, hi = float(t.min()), float(t.max())
+        if not hi > lo:
+            hi = lo + 1.0
+        width = (hi - lo) / k
+        labels = np.clip(np.floor((t - lo) / width), 0, k - 1).astype(np.int32)
+        centre_t = lo + (np.arange(k) + 0.5) * width
+        mean = self.decode.mean(0, dtype=np.float64)
+        tt = float(t @ t)
+        slope = ((self.decode - mean).T @ t) / tt if tt > 0 else np.zeros(self.decode.shape[1])
+        centres = (mean[None, :] + centre_t[:, None] * slope[None, :]).astype(np.float32)
+        cpca = np.zeros((k, scores.shape[1]), dtype=np.float32)
+        cpca[:, pc] = centre_t
+        out = (labels, centres, cpca, centre_t)
+        self._bins[(pc, k)] = out
+        return out
+
+    def bin_centre_coords(self, embed: str, pc: int, k: int) -> list:
+        """Where the bin centres sit in the coordinate table `embed` is drawn from.
+
+        Exact in the two linear views (PCA, raw latents). UMAP has no basis to project a
+        new point through, so there a centre goes to the mean of its bin's members, and an
+        empty bin gets no marker (None)."""
+        labels, _c, cpca, centre_t = self.pca_bins(pc, k)
+        if embed == "latent":
+            return (self._pca_mean[None, :] + centre_t[:, None] * self._pca_comp[int(pc)][None, :]).tolist()
+        if embed != "umap":
+            return cpca.tolist()
+        coords = np.asarray(self.umap())
+        return [coords[labels == j].mean(0).tolist() if np.any(labels == j) else None
+                for j in range(len(centre_t))]
 
     @property
     def pca_var(self):
@@ -313,7 +398,7 @@ class Landscape:
         return seq
 
     def clusters(self, k: int) -> np.ndarray:
-        k = int(max(1, min(100, k, self.n)))
+        k = int(max(1, min(self.max_k, k, self.n)))
         if k not in self._clusters:
             try:
                 labels = self._fit_labels(self.latents, k)

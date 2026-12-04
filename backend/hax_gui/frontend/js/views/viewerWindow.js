@@ -52,6 +52,7 @@ export function mountViewerWindow() {
 
   // ── theme: mirror the GUI light/dark into each viewer iframe ──
   const themeOf = () => (document.documentElement.dataset.theme === "light" ? "light" : "dark");
+  const shownRev = new Map();   // viewer id -> the `rev` its page was loaded at
   const withTheme = (url) => url + (url.includes("?") ? "&" : "?") + "theme=" + themeOf();
   window.addEventListener("hax-theme", (e) => {
     const theme = e.detail === "light" ? "light" : "dark";
@@ -69,6 +70,19 @@ export function mountViewerWindow() {
     if (![...frames.values()].some((f) => f.contentWindow === e.source) && ![...popped.values()].includes(e.source)) return;
     const reply = (path) => { try { e.source.postMessage({ type: "hax-picked-file", token: d.token, path }, "*"); } catch { /* frame gone */ } };
     openFilePicker("file", reply, d.startPath || undefined);
+  });
+
+  // A landscape viewer says which saved session it now holds (after Save / Save as), so
+  // that popping it out or re-docking it — both reload the page from `url` — reopens
+  // that session instead of the one it was launched with.
+  window.addEventListener("message", (e) => {
+    const d = e.data;
+    if (!d || d.type !== "hax-viewer-session" || !/^[0-9a-f]{12}$/.test(d.session || "")) return;
+    let id = null;
+    for (const [k, f] of frames) if (f.contentWindow === e.source) id = k;
+    for (const [k, w] of popped) if (w === e.source) id = k;
+    const v = id && getState().openViewers.find((x) => x.id === id);
+    if (v) v.url = v.url.split("?")[0] + "?session=" + d.session;
   });
 
   function applyGeom() {
@@ -154,6 +168,7 @@ export function mountViewerWindow() {
       `popup=yes,width=${geom.width},height=${geom.height},left=${geom.left + 40},top=${geom.top + 40}`);
     if (!w) { toast("Pop-out blocked by the browser — allow popups for this site.", { kind: "error" }); return; }
     popped.set(v.id, w);
+    shownRev.set(v.id, v.rev || 0);
     const f = frames.get(v.id);
     if (f) { f.remove(); frames.delete(v.id); }
     startPopPoll();
@@ -244,9 +259,16 @@ export function mountViewerWindow() {
         h("button", { class: "tab-close", title: "Close", onclick: (e) => { e.stopPropagation(); closeOne(v.id); } }, icon("x", 14))));
     }
     for (const v of openViewers) {
+      // An open viewer asked to load a different session (store.openViewer with reload).
+      if ((frames.has(v.id) || popped.has(v.id)) && shownRev.get(v.id) !== (v.rev || 0)) {
+        shownRev.set(v.id, v.rev || 0);
+        if (frames.has(v.id)) frames.get(v.id).src = withTheme(v.url);
+        else { try { popped.get(v.id).location.href = withTheme(v.url); } catch { /* window gone */ } }
+      }
       if (!frames.has(v.id) && !popped.has(v.id)) {
         const f = h("iframe", { class: "vwin-frame", src: withTheme(v.url), title: "Viewer " + v.id });
         frames.set(v.id, f); body.appendChild(f);
+        shownRev.set(v.id, v.rev || 0);
       }
     }
     for (const id of [...frames.keys()]) if (!knownIds.has(id)) { frames.get(id).remove(); frames.delete(id); }

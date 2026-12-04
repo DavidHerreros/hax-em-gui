@@ -142,6 +142,18 @@ async function boot() {
   applyTheme(new URLSearchParams(location.search).get("theme"));
   window.addEventListener("message", (e) => { if (e.data && e.data.type === "hax-theme") applyTheme(e.data.theme); });
 
+  // A session is opened on the backend *before* the arrays are fetched: it puts the saved
+  // filter and generated states back, so what loads below is already that landscape.
+  const want = new URLSearchParams(location.search).get("session");
+  let opened = null, openError = "";
+  if (want) {
+    status("Opening the session…", "busy");
+    try {
+      const r = await fetch("./api/session/open", jsonPost({ id: want === "new" ? null : want }));
+      if (!r.ok) throw new Error(await errorDetail(r));
+      opened = await r.json();
+    } catch (err) { openError = "Could not open that session: " + err.message; }
+  }
   try {
     L = await (await fetch("./api/landscape")).json();   // metadata only; arrays follow as binary
     L.pca = await fetchMatrix("./api/pca.bin");
@@ -152,15 +164,55 @@ async function boot() {
   $("title").textContent = L.title || "Conformational landscape";
   updateMetaLabel();
   populateAxes();
+  applyClusterLimit();
+  populateClusterPcs();
   wireControls();
   setupLasso();
   setupResizers();
+  setupSession();
   fetchExportInfo();
   renderLayers();
   updatePoints();
   applyColor();
   status("Click a point to decode · shift-click to build a morph path · ▱ Lasso to select.");
-  if (L.n > 0) { scatter.select(0); onSelect(0, {}); }
+  if (opened && opened.state) await restoreSession(opened);
+  else if (L.n > 0) { scatter.select(0); onSelect(0, {}); }
+  if (openError) status(openError, "err");
+  sessionTrack = true;   // from here on, a change is the user's
+}
+
+const jsonPost = (body) => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+// The reason a request failed, as the backend put it (FastAPI's `detail`), else the status.
+async function errorDetail(r) {
+  try { const d = (await r.json()).detail; return typeof d === "string" ? d : JSON.stringify(d); }
+  catch { return r.statusText || `HTTP ${r.status}`; }
+}
+
+// The "maximum clusters" setting, fixed when the viewer was started.
+const maxClusters = () => (L && L.max_clusters) || 100;
+function applyClusterLimit() {
+  for (const id of ["k", "clusterK"]) {
+    $(id).max = String(maxClusters());
+    if (+$(id).value > maxClusters()) $(id).value = String(maxClusters());
+  }
+  state.k = Math.min(state.k, maxClusters());
+  $("kval").textContent = $("k").value;
+}
+// The components a PCA-axis clustering can cut along — the same list the axis selects show.
+function populateClusterPcs() {
+  const sel = $("clusterPc"), keep = sel.value;
+  const opts = [];
+  for (let i = 0; i < L.pca_k; i++) opts.push(`<option value="${i}" title="${pcLabel(i)}">${i + 1}</option>`);
+  sel.innerHTML = opts.join("");
+  sel.value = +keep < L.pca_k ? (keep || "0") : "0";
+}
+function syncClusterMethod() {
+  const pca = $("clusterMethod").value === "pca";
+  $("clusterPcWrap").style.display = pca ? "" : "none";
+  $("clusterSeedBtn").disabled = pca;
+  $("clusterSeedBtn").title = pca
+    ? "Seeding applies to K-Means only"
+    : "Use your shift-clicked states as the initial cluster centers (k = their count)";
 }
 
 // Populate the X/Y/Z selectors for the active embedding (PCA / UMAP / latent),
@@ -223,6 +275,8 @@ function wireControls() {
     status(state.pickRestrict ? pickScopeMsg() : "Picking any point again.");
   });
   $("clusterBtn").addEventListener("click", () => computeClusters());
+  $("clusterMethod").addEventListener("change", syncClusterMethod);
+  $("rewalk").addEventListener("click", () => { if (seriesNote && layers.includes(seriesNote.ly)) playLayerSeries(seriesNote.ly); });
   $("clusterSeedBtn").addEventListener("click", clusterFromPicks);
   $("saveAll").addEventListener("click", saveAllLayers);
   $("layersBtn").classList.add("active");   // rail visible by default
@@ -330,6 +384,7 @@ function editPathLayer(ly) {
 }
 
 function clearPath() {
+  markDirty();
   if (editingPathLayer) { editingPathLayer = null; setPathDrawArmed(false); }
   if (playing) setPlaying(false);
   state.path = []; state.frame = 0; syncSelection(); updatePathLabel();
@@ -641,12 +696,18 @@ function trajectory() {
   const raw = [state.current, ...state.path].filter((v) => v >= 0);
   return raw.filter((v, i) => i === 0 || v !== raw[i - 1]);
 }
+// What the morph bar says while a layer's random walk is the path: which layer, and how
+// many of its states were sampled. It lasts exactly as long as the path is that walk.
+let seriesNote = null;   // { ly, key, text }
 function updatePathLabel() {
   const traj = trajectory();
-  const long = traj.length > 6;
+  if (seriesNote && (seriesNote.key !== traj.join(",") || !layers.includes(seriesNote.ly))) seriesNote = null;
+  $("rewalk").style.display = seriesNote ? "" : "none";
+  const long = !seriesNote && traj.length > 6;
   $("pathToggle").style.display = long ? "" : "none";
   $("pathToggle").textContent = state.pathExpanded ? "▾" : "▸";
-  if (!traj.length) $("morphto").textContent = "—";
+  if (seriesNote) $("morphto").textContent = seriesNote.text;
+  else if (!traj.length) $("morphto").textContent = "—";
   else if (!long || state.pathExpanded) $("morphto").textContent = traj.map((i) => `#${i}`).join(" → ");
   else $("morphto").textContent = `${traj.length} states · #${traj[0]} → … → #${traj[traj.length - 1]}`;
   buildTimeline();        // async (it prices the hops in latent space); nothing here awaits it
@@ -1223,6 +1284,7 @@ async function reloadLandscape(oldRows) {
   state.current = remap(state.current);
 
   populateAxes();
+  populateClusterPcs();   // same components, new variances
   refreshAxisEnabled();
   renderLayers();
   updatePoints();
@@ -1637,6 +1699,7 @@ async function onSelect(i, opts) {
   }
   if (playing) setPlaying(false);              // editing the path stops playback
   hidePathPicks = false;                       // manual interaction -> show path picks again
+  markDirty();
   if (opts.shift) {
     // shift-click toggles a waypoint: remove it if already on the path, else append
     const at = state.path.indexOf(i);
@@ -2758,6 +2821,7 @@ function pointInPoly(pt, poly) {
   return inside;
 }
 function setSelectionState(idx) {
+  markDirty();
   state.selection = idx;
   scatter.setSelection(idx); if (cloud) cloud.setSelection(idx);
   $("addLayer").disabled = idx.length === 0;
@@ -2778,6 +2842,7 @@ function iconBtn(txt, title, fn) {
   b.addEventListener("click", fn); return b;
 }
 function renderLayers() {
+  markDirty();   // every change to a layer ends up here
   const ul = $("layerList"); ul.innerHTML = "";
   $("noLayers").style.display = layers.length ? "none" : "";
   $("layerSelRow").style.display = layers.length ? "" : "none";
@@ -2923,7 +2988,7 @@ async function ensureCentroidCoords() {
   try {
     const d = await (await fetch(`./api/centroid_coords?embed=${state.embedding}&${clusterQuery.q}`)).json();
     const m = {};
-    d.coords.forEach((v, j) => { m[clusterQuery.base + j] = v; });
+    d.coords.forEach((v, j) => { if (v) m[clusterQuery.base + j] = v; });   // null = nowhere to put it
     centroidVecs[state.embedding] = m;
   } catch (err) {
     // Leave the map absent rather than falling back to another embedding's coordinates:
@@ -2935,42 +3000,64 @@ async function ensureCentroidCoords() {
 // ---- KMeans clustering -> one layer per cluster + a decodable centroid layer ----
 // Use your shift-clicked states (the morph picks) as the initial cluster centers.
 function clusterFromPicks() {
+  if ($("clusterMethod").value === "pca") { status("Seeding applies to K-Means — switch “by” back to K-Means.", "warn"); return; }
   const seeds = [...new Set([state.current, ...state.path].filter((v) => v >= 0 && v < L.n))];
   if (seeds.length < 2) { status("Shift-click at least two states first, then “Seed from picks”.", "warn"); return; }
   computeClusters(seeds);
 }
+// Two ways to cut the landscape into k layers plus a decodable "centers" layer:
+//   K-Means   groups by proximity in the latent space; a center is its cluster's mean.
+//   PCA axis  k equal-width bins along one principal component; a center sits on that
+//             axis with every other component at zero, so morphing through the centers
+//             shows the motion along that component and nothing else.
+// Both come back in the same shape, so everything downstream (layers, markers, morphs,
+// colours) is shared.
 async function computeClusters(seeds) {
-  const seeded = Array.isArray(seeds) && seeds.length >= 2;
-  const k = Math.max(2, Math.min(100, +$("clusterK").value || 5));
-  const q = seeded ? `seeds=${seeds.join(",")}` : `k=${k}`;
-  const url = `./api/kmeans?${q}`;
-  const label = seeded ? `seeded KMeans (${seeds.length} picks)` : `KMeans (k=${k})`;
+  const pca = $("clusterMethod").value === "pca";
+  const seeded = !pca && Array.isArray(seeds) && seeds.length >= 2;
+  const k = Math.max(2, Math.min(maxClusters(), +$("clusterK").value || 5));
+  const pc = Math.max(0, +$("clusterPc").value || 0);
+  const q = pca ? `pc=${pc}&k=${k}` : seeded ? `seeds=${seeds.join(",")}` : `k=${k}`;
+  const route = pca ? "pcabins" : "kmeans";
+  const label = pca ? `${k} bins along PC${pc + 1}` : seeded ? `seeded KMeans (${seeds.length} picks)` : `KMeans (k=${k})`;
   status(`Computing ${label}…`, "busy");
   let d, kLabels;
   // Metadata and the per-state labels come over separately — the labels as binary. The
   // server memoises the clustering, so the second request is a lookup, not a second run.
   try {
-    d = await (await fetch(url)).json();
-    kLabels = await fetchLabels(`./api/kmeans.bin?${q}`);
-  } catch (err) { status("Clustering failed: " + err, "err"); return; }
-  if (seeded) $("clusterK").value = d.k;   // reflect the seed-derived cluster count
+    const r = await fetch(`./api/${route}?${q}`);
+    if (!r.ok) throw new Error(await errorDetail(r));
+    d = await r.json();
+    kLabels = await fetchLabels(`./api/${route}.bin?${q}`);
+  } catch (err) { status("Clustering failed: " + err.message, "err"); return; }
+  if (d.k !== k || seeded) $("clusterK").value = d.k;   // reflect the count actually made
   // drop previous auto-generated cluster/centroid layers (keep manual ones)
   for (let i = layers.length - 1; i >= 0; i--) if (layers[i].kind === "cluster" || layers[i].kind === "centroid") layers.splice(i, 1);
   indexColor = {}; centroidVecs = {}; clusterQuery = { q, base: d.base };
   const groups = Array.from({ length: d.k }, () => []);
   for (let i = 0; i < kLabels.length; i++) { const g = groups[kLabels[i]]; if (g) g.push(i); }
   // Tag each cluster with its centroid's virtual index so deleting the cluster
-  // can drop the matching point from the Centroids layer.
-  groups.forEach((idxs, j) => layers.push({ name: `Cluster ${j + 1}`, color: clusterColor(j), indices: idxs, visible: true, kind: "cluster", centroid: d.base + j }));
+  // can drop the matching point from the Centroids layer. A bin can be empty (K-Means
+  // clusters cannot): it gets no layer, but keeps its center, so the centers stay an
+  // even sweep along the axis.
+  const stem = pca ? `PC${pc + 1} bin` : "Cluster";
+  let made = 0;
+  groups.forEach((idxs, j) => {
+    if (!idxs.length) return;
+    made += 1;
+    layers.push({ name: `${stem} ${j + 1}`, color: clusterColor(j), indices: idxs, visible: true, kind: "cluster", centroid: d.base + j });
+  });
   const cents = [];
   const pcaMap = {};
   for (let j = 0; j < d.k; j++) { const idx = d.base + j; cents.push(idx); indexColor[idx] = clusterColor(j); pcaMap[idx] = d.centroid_pca[j]; }
   centroidVecs.pca = pcaMap;
   await ensureCentroidCoords();   // the active view may not be PCA
-  layers.push({ name: "Centroids", color: "#ffffff", indices: cents, visible: true, kind: "centroid" });
+  layers.push({ name: pca ? `PC${pc + 1} bin centers` : "Centroids", color: "#ffffff", indices: cents, visible: true, kind: "centroid" });
   $("colorby").value = "layers"; state.colorBy = "layers"; toggleColorWraps();
   renderLayers(); applyColor();
-  status(`${seeded ? "Seeded KMeans" : "KMeans"} k=${d.k}: ${d.k} cluster layers + a centroid layer (▶ to morph between clusters).`);
+  status(pca
+    ? `PC${pc + 1} cut into ${d.k} bins: ${made} bin layers + a centers layer (▶ on it to morph along PC${pc + 1} alone).`
+    : `${seeded ? "Seeded KMeans" : "KMeans"} k=${d.k}: ${d.k} cluster layers + a centroid layer (▶ to morph between clusters).`);
 }
 
 // Surface/volume color for a decoded state: cluster color for centroids, else the picker.
@@ -3001,14 +3088,44 @@ async function saveAllLayers() {
   status(`Saved ${saveable.length} layer(s) to the project.`);
 }
 
+// A selection or cluster layer is a *set*: it has no order to play in, and it can hold
+// hundreds of thousands of states. Morphing it used to mean ordering all of them along
+// the X axis and pricing every hop — slow in proportion to the layer, for a tour that was
+// thinned to ~120 states anyway. Instead take at most WALK_MAX states at random and let
+// the backend string them into a random walk that keeps hopping to a nearby state, so the
+// map moves smoothly. Each ▶ (or ↻ new walk) draws a different one.
+const WALK_MAX = 100;
+async function randomWalk(indices) {
+  let pick = indices;
+  if (indices.length > WALK_MAX) {
+    const chosen = new Set();
+    for (let tries = 0; chosen.size < WALK_MAX && tries < WALK_MAX * 50; tries++) chosen.add(indices[(Math.random() * indices.length) | 0]);
+    pick = [...chosen];
+  }
+  try {
+    const r = await fetch("./api/walk", jsonPost({ indices: pick }));
+    if (r.ok) { const o = (await r.json()).indices; if (o && o.length >= 2) return o; }
+  } catch { /* fall through: the sample in the order it was drawn */ }
+  return pick;
+}
+
 async function playLayerSeries(ly) {
-  // curve = snap the spline to states (silently); path = stored waypoint order; else order along the axis
+  // curve = snap the spline to states (silently); path = stored waypoint order;
+  // centers = in order along the axis; any other layer = a random walk through a sample
+  const walk = ly.kind !== "curve" && ly.kind !== "path" && ly.kind !== "centroid";
   if (ly.kind === "curve") status("Snapping the curve to states…", "busy");
+  const members = walk ? ly.indices.filter((v) => v >= 0) : null;
   const ordered = ly.kind === "curve" ? await curveToIndices(ly)
     : ly.kind === "path" ? ly.indices.filter((v) => v >= 0)
-      : orderAlongAxis(ly.indices);
+      : walk ? await randomWalk(members)
+        : orderAlongAxis(ly.indices);
   if (ordered.length < 2) { status(ly.kind === "curve" ? "Draw the curve across at least two states." : "A series needs ≥2 states.", "warn"); return; }
   if (playing) setPlaying(false);
+  seriesNote = walk ? {
+    ly, key: ordered.join(","),
+    text: `${ly.name} · random walk, ${ordered.length < members.length ? `${ordered.length} of ${members.length.toLocaleString()}` : `all ${ordered.length}`} states`,
+  } : null;
+  markDirty();
   hidePathPicks = ly.kind === "curve";   // curve snap stays internal-only; other series show their picks
   state.current = ordered[0]; state.path = ordered.slice(1); state.frame = 0;
   syncSelection(); updatePathLabel(); $("sel").textContent = `state #${ordered[0]}`;
@@ -3021,20 +3138,289 @@ async function playLayerSeries(ly) {
   togglePlay();
 }
 
+// ---- saved sessions ----
+// A session is the viewer exactly as it stands: the filtered landscape, the layers and
+// their colours, the clustering, the selection and morph path, the view and every control.
+// The backend keeps the part only it can restore (which particles the filter kept, the
+// latents of the generated centers); the rest is captured here and stored as it is.
+let session = null;                               // { id, name } of the open session
+let sessionDirty = false, sessionTrack = false;   // tracking starts once boot has finished
+function markDirty() {
+  if (!sessionTrack || sessionDirty) return;
+  sessionDirty = true;
+  syncSessionUi();
+}
+function syncSessionUi() {
+  if (!L || !L.sessions) return;
+  $("sessName").textContent = session ? session.name : "unsaved session";
+  $("sessName").title = session ? session.name : "";
+  $("sessName").classList.toggle("none", !session);
+  $("sessDot").style.display = sessionDirty ? "" : "none";
+  $("sessRename").disabled = !session;
+  $("sessSave").title = session ? `Save over “${session.name}”` : "Save this session (asks for a name)";
+}
+
+function setupSession() {
+  if (!L.sessions) return;       // opened from a file, not a run: nowhere to keep them
+  $("sessWrap").style.display = "";
+  const menu = $("sessMenu"), caret = $("sessCaret");
+  const close = () => { menu.classList.remove("open"); caret.setAttribute("aria-expanded", "false"); };
+  caret.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const open = !menu.classList.contains("open");
+    close();
+    if (!open) return;
+    menu.style.right = "0"; menu.style.left = "auto";
+    menu.classList.add("open"); caret.setAttribute("aria-expanded", "true");
+    // On a narrow window the group wraps to the left edge, where a right-aligned menu
+    // would hang off the page.
+    if (menu.getBoundingClientRect().left < 6) { menu.style.right = "auto"; menu.style.left = "0"; }
+  });
+  document.addEventListener("click", close);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  $("sessSave").addEventListener("click", () => { close(); if (session) saveSession(session.id, null); else saveSessionAs("Save new session"); });
+  $("sessSaveAs").addEventListener("click", () => { close(); saveSessionAs("Save as new session"); });
+  $("sessRename").addEventListener("click", () => { close(); renameSession(); });
+  // Any control the user moves is a change worth saving; the calls to markDirty() elsewhere
+  // cover what is not a form control (picking, lassoing, layers).
+  const fromControl = (e) => { if (!(e.target.closest && e.target.closest(".dlg-ov"))) markDirty(); };
+  document.addEventListener("change", fromControl, true);
+  document.addEventListener("input", fromControl, true);
+  syncSessionUi();
+}
+
+// Ask for a session name. `submit(name)` resolves to null when it worked, or to the reason
+// it did not (a name already in use is only known to the backend), which is shown in place.
+function askName(title, value, okText, submit) {
+  const ov = document.createElement("div"); ov.className = "dlg-ov";
+  ov.innerHTML = '<div class="dlg" role="dialog" aria-modal="true"><b></b>'
+    + '<label for="dlgName">Session name</label><input id="dlgName" maxlength="80" autocomplete="off" />'
+    + '<div class="dlg-err" aria-live="polite"></div>'
+    + '<div class="dlg-foot"><button type="button" class="btn" data-act="cancel">Cancel</button>'
+    + '<button type="button" class="btn primary" data-act="ok"></button></div></div>';
+  const dlg = ov.firstChild, inp = dlg.querySelector("input"), err = dlg.querySelector(".dlg-err");
+  const ok = dlg.querySelector('[data-act="ok"]');
+  dlg.querySelector("b").textContent = title;
+  dlg.setAttribute("aria-label", title);
+  ok.textContent = okText; inp.value = value || "";
+  const close = () => ov.remove();
+  let busy = false;
+  const commit = async () => {
+    if (busy) return;
+    const name = inp.value.trim();
+    if (!name) { err.textContent = "Give the session a name."; return; }
+    busy = true; ok.disabled = true;
+    const problem = await submit(name);
+    busy = false; ok.disabled = false;
+    if (problem) { err.textContent = problem; inp.focus(); } else close();
+  };
+  ok.addEventListener("click", commit);
+  dlg.querySelector('[data-act="cancel"]').addEventListener("click", close);
+  ov.addEventListener("pointerdown", (e) => { if (e.target === ov) close(); });
+  dlg.addEventListener("click", (e) => e.stopPropagation());
+  dlg.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") { e.preventDefault(); commit(); } else if (e.key === "Escape") close();
+  });
+  document.body.appendChild(ov);
+  inp.focus(); inp.select();
+}
+
+async function saveSession(id, name) {
+  status("Saving the session…", "busy");
+  try {
+    const r = await fetch("./api/session/save", jsonPost({ id, name, state: captureSession(), summary: { layers: layers.length } }));
+    if (!r.ok) throw new Error(await errorDetail(r));
+    const meta = await r.json();
+    session = { id: meta.id, name: meta.name };
+    sessionDirty = false;
+    syncSessionUi(); announceSession();
+    status(`Saved “${meta.name}”.`);
+    return null;
+  } catch (err) { status("Session not saved: " + err.message, "err"); return err.message; }
+}
+const saveSessionAs = (title) => askName(title, "", "Save", (name) => saveSession(null, name));
+function renameSession() {
+  if (!session) return;
+  askName("Rename session", session.name, "Rename", async (name) => {
+    if (name === session.name) return null;
+    try {
+      const r = await fetch("./api/session/rename", jsonPost({ id: session.id, name }));
+      if (!r.ok) throw new Error(await errorDetail(r));
+      session.name = (await r.json()).name;
+      syncSessionUi();
+      status(`Renamed to “${session.name}”.`);
+      return null;
+    } catch (err) { return err.message; }
+  });
+}
+// Keep "which session is this" where a reload will find it: in this page's own address,
+// and with the GUI that embeds it (which reloads from the address it holds when the
+// viewer is popped out into its own window).
+function announceSession() {
+  try {
+    const u = new URL(location.href);
+    u.searchParams.set("session", session.id);
+    history.replaceState(null, "", u);
+  } catch { /* an odd embedding; the session is saved either way */ }
+  try {
+    const host = window.opener || (window.parent !== window ? window.parent : null);
+    if (host) host.postMessage({ type: "hax-viewer-session", session: session.id }, "*");
+  } catch { /* no host */ }
+}
+
+const SESSION_STATE_KEYS = ["embedding", "dims", "x", "y", "z", "colorBy", "k", "densBandwidth", "densIntensity",
+  "densMap", "densStyle", "densGamma", "densLevels", "densShade", "densFog", "densCbar", "current", "path",
+  "selection", "sigma", "render", "vGamma", "vBright", "fps", "pointAlpha", "pathExpanded", "smooth",
+  "pickRestrict", "zThr", "zK", "zMode"];
+const SESSION_VALUES = ["clusterMethod", "clusterPc", "clusterK", "frames", "light", "color", "slicemap",
+  "slicelo", "slicehi", "dpi", "saveFmt"];
+const SESSION_CHECKS = ["slicecross", "transparent"];
+
+function captureSession() {
+  const st = {};
+  for (const k of SESSION_STATE_KEYS) st[k] = state[k];
+  // Typed arrays do not survive JSON (they become {"0":…}), so copy them into plain ones.
+  const cam = (c) => (c ? { R: Array.from(c.R), dist: c.dist, offset: Array.from(c.offset), pivot: Array.from(c.pivot) } : null);
+  const vecs = {};
+  for (const [embed, m] of Object.entries(centroidVecs)) {
+    vecs[embed] = {};
+    for (const [i, v] of Object.entries(m)) vecs[embed][i] = Array.from(v);
+  }
+  const theme = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  const ui = {};
+  for (const id of SESSION_VALUES) ui[id] = $(id).value;
+  for (const id of SESSION_CHECKS) ui[id] = $(id).checked;
+  // The background follows the theme unless it was picked by hand; only a picked one is kept.
+  ui.bg = $("bg").value.toLowerCase() !== THEME_BG[theme] ? $("bg").value : null;
+  ui.railCollapsed = $("layersRail").classList.contains("collapsed");
+  ui.railWidth = $("layersRail").style.width || null;
+  ui.landFlex = $("landPane").style.flex || null;
+  return {
+    v: 1,
+    state: st,
+    layers: layers.map((ly) => ({
+      ...ly,
+      indices: ly.indices ? Array.from(ly.indices) : undefined,
+      ctrl: ly.ctrl ? ly.ctrl.map((p) => Array.from(p)) : undefined,
+    })),
+    layerSeq, indexColor, centroidVecs: vecs, clusterQuery, hidePathPicks, landView, ui,
+    view: {
+      scatter: scatter.getView(),
+      cloud: cloud ? cam(cloud.getCamera()) : null,
+      map: cam(renderer.getCamera()),
+    },
+  };
+}
+
+// Rebuild the page from a saved session. The backend is already in the session's state
+// (see boot), and the arrays on screen are that landscape's; this puts the rest back.
+async function restoreSession(opened) {
+  const s = opened.state || {}, st = s.state || {}, ui = s.ui || {}, view = s.view || {};
+  session = opened.session ? { id: opened.session.id, name: opened.session.name } : null;
+  try {
+    for (const k of SESSION_STATE_KEYS) if (st[k] !== undefined && st[k] !== null) state[k] = st[k];
+    state.k = Math.min(state.k, maxClusters());
+
+    // the embedding's coordinates, if it is not the PCA that is already loaded
+    if (state.embedding === "umap") {
+      status("Computing UMAP…", "busy");
+      try { umapData = await fetchMatrix("./api/umap.bin"); } catch { state.embedding = "pca"; }
+    } else if (state.embedding === "latent") {
+      try { L.latents = await fetchMatrix("./api/latents.bin"); } catch { state.embedding = "pca"; }
+    }
+    $("embed").value = state.embedding;
+    populateAxes();
+
+    layers.length = 0;
+    for (const ly of s.layers || []) layers.push(ly);
+    layerSeq = s.layerSeq || layers.length;
+    indexColor = s.indexColor || {};
+    centroidVecs = s.centroidVecs || {};
+    clusterQuery = s.clusterQuery || null;
+
+    // controls that mirror `state`
+    const set = (id, v) => { if (v !== undefined && v !== null) $(id).value = String(v); };
+    set("colorby", state.colorBy); set("k", state.k); $("kval").textContent = state.k;
+    set("ptsalpha", state.pointAlpha); set("smooth", state.smooth);
+    set("vgamma", state.vGamma); set("vbright", state.vBright); set("speed", state.fps);
+    set("denssigma", state.densBandwidth); set("densint", state.densIntensity); set("densgamma", state.densGamma);
+    set("densmap", state.densMap); set("denslevels", state.densLevels.join(","));
+    $("densshade").checked = !!state.densShade; $("densfog").checked = !!state.densFog; $("denscbar").checked = !!state.densCbar;
+    $("denssigmaOut").textContent = (0.04 + state.densBandwidth * 0.02).toFixed(2);
+    $("densintOut").textContent = state.densIntensity.toFixed(2);
+    $("densgammaOut").textContent = state.densGamma.toFixed(1);
+    set("zthr", state.zThr); set("zk", state.zK);
+    for (const el of $("zModes").children) el.setAttribute("aria-pressed", String(el.dataset.zmode === state.zMode));
+    $("pickRestrict").checked = !!state.pickRestrict;
+    // controls that are their own state
+    for (const id of SESSION_VALUES) set(id, ui[id]);
+    for (const id of SESSION_CHECKS) if (ui[id] !== undefined) $(id).checked = !!ui[id];
+    syncClusterMethod();
+    renderer.setLighting($("light").value);
+    $("color").dispatchEvent(new Event("input"));
+    if (ui.bg) { $("bg").value = ui.bg; $("bg").dispatchEvent(new Event("input")); }
+    scatter.setPointAlpha(state.pointAlpha);
+    applyColormap();
+    if (ui.railCollapsed) { $("layersRail").classList.add("collapsed"); $("layersBtn").classList.remove("active"); }
+    if (ui.railWidth) $("layersRail").style.width = ui.railWidth;
+    if (ui.landFlex) $("landPane").style.flex = ui.landFlex;
+
+    // 3D goes through the control's own handler, which is what creates the cloud
+    if (state.dims === 3) {
+      $("dims").value = "3"; $("dims").dispatchEvent(new Event("change"));
+      if (cloud) cloud.setPointAlpha(state.pointAlpha);
+    }
+    toggleColorWraps();
+    setSelectionState(state.selection || []);
+    renderLayers(); updatePoints();
+    await applyColor();
+    if (view.scatter) scatter.setView(view.scatter);
+    if (cloud && view.cloud) cloud.setCamera(view.cloud);
+    if (view.map) renderer.setCamera(view.map);
+    if (state.render !== "surface") { const mode = state.render; state.render = "surface"; setRenderMode(mode); }
+    if (s.landView === "slices") setLandView("slices");
+
+    // a generated state is only valid if this session's clustering made it
+    const known = (i) => i >= 0 && (i < L.n || !!indexColor[i]);
+    state.path = (state.path || []).filter(known);
+    if (!known(state.current)) state.current = L.n > 0 ? 0 : -1;
+    const path = state.path;
+    if (state.current >= 0) await onSelect(state.current, {});
+    state.path = path;
+    hidePathPicks = !!s.hidePathPicks;     // onSelect shows the picks again; a curve morph hid them
+    syncSelection(); updatePathLabel();
+    if (session) status(`Opened “${session.name}”.`);
+  } catch (err) {
+    status("The session opened only in part: " + err.message, "warn");
+  }
+  sessionDirty = false;
+  syncSessionUi(); updateMetaLabel();
+}
+
 // ---- exports ----
-async function saveMrc() {
-  if (state.current < 0) return;
-  try { const blob = await (await fetch(`./api/mrc?index=${state.current}`)).blob(); downloadBlob(blob, `state_${state.current}.mrc`); }
-  catch (err) { status("MRC export failed: " + err.message, "err"); }
+// The map is a file the backend already serves as an attachment, so hand the browser the
+// link and let it download: nothing is buffered here, and the click that asked for it is
+// still the event in progress. (It used to be fetched into a blob first and saved from
+// there, which only starts once the whole map has been decoded, written and transferred.)
+function saveMrc() {
+  if (state.current < 0) { status("Pick a state first.", "warn"); return; }
+  triggerDownload(`./api/mrc?index=${state.current}`, `state_${state.current}.mrc`);
+  status(`Preparing state_${state.current}.mrc — the download starts once the map is written.`);
 }
 async function savePng(src, name) {
-  const scale = +$("dpi").value || 2;
-  const transparent = $("transparent").checked;
-  let blob = await src.snapshot({ scale, transparent });
-  // The bar lives on a separate overlay canvas, so the renderer's snapshot knows nothing
-  // about it. Composite it in here, at the export scale, so the PNG carries its own scale.
-  if (blob && name === "landscape" && densityBarVisible()) blob = await stampDensityBar(blob, scale);
-  if (blob) downloadBlob(blob, `${name}.png`);
+  if (!src) { status("Nothing to save in this view yet.", "warn"); return; }
+  try {
+    const scale = +$("dpi").value || 2;
+    const transparent = $("transparent").checked;
+    let blob = await src.snapshot({ scale, transparent });
+    // The bar lives on a separate overlay canvas, so the renderer's snapshot knows nothing
+    // about it. Composite it in here, at the export scale, so the PNG carries its own scale.
+    if (blob && name === "landscape" && densityBarVisible()) blob = await stampDensityBar(blob, scale);
+    if (!blob) throw new Error("the browser returned no image (try a smaller export scale)");
+    downloadBlob(blob, `${name}.png`);
+    status(`Saved ${name}.png.`);
+  } catch (err) { status("PNG export failed: " + err.message, "err"); }
 }
 async function stampDensityBar(blob, scale) {
   try {
@@ -3053,8 +3439,18 @@ async function stampDensityBar(blob, scale) {
 }
 function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
-  const a = document.createElement("a"); a.href = url; a.download = filename; a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  triggerDownload(url, filename);
+  // Generous: revoking while the browser is still asking where to save cancels the download.
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+// The link is put in the document for the click. A detached one is not followed by every
+// browser, and then the button does nothing at all, with no error to show for it.
+function triggerDownload(href, filename) {
+  const a = document.createElement("a");
+  a.href = href; a.download = filename; a.rel = "noopener"; a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => a.remove(), 1000);
 }
 
 function hexToRgb(hex) { const n = parseInt(hex.slice(1), 16); return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]; }

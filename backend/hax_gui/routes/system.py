@@ -8,7 +8,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .. import adapters, branches, gpus, groups, registry, settings_store
 from .. import files as filebrowser
@@ -180,6 +180,8 @@ class SettingsUpdate(BaseModel):
     # Device the landscape viewer loads the network and decodes maps on: a GPU index
     # ("0"), "cpu", or "" to be asked at launch time (see _viewer_gpu).
     viewer_gpu: str | None = None
+    # Upper limit for k in the landscape viewer's cluster controls.
+    viewer_max_clusters: int | None = Field(default=None, ge=2, le=1000)
     # Jobs admitted per GPU at once (admission control; 0 disables the queue).
     max_jobs_per_gpu: int | None = None
     # Where jobs execute: "local" (subprocess on this machine, the default) or

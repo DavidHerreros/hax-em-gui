@@ -52,7 +52,7 @@ export function SettingsView() {
 
   // The device the landscape viewer pins itself to. "" = decide at launch: with two
   // or more GPUs the viewer asks, otherwise it just lets JAX choose.
-  function gpuField(gpus, current, onChange) {
+  function gpuField(gpus, current, onChange, values) {
     const sel = h("select", { class: "input", style: { maxWidth: "420px" }, onchange: (e) => onChange(e.target.value) },
       h("option", { value: "", selected: !current }, "Ask each time"),
       ...gpus.map((g) => h("option", { value: String(g.index), selected: String(g.index) === current },
@@ -60,14 +60,21 @@ export function SettingsView() {
       h("option", { value: "cpu", selected: current === "cpu" }, "CPU (no GPU)"));
     onChange(current);
     return h("div", { class: "card", id: "setting-viewer_gpu", style: { padding: "22px", marginBottom: "16px" } },
-      h("h2", { class: "section" }, "Landscape viewer device"),
+      h("h2", { class: "section" }, "Landscape viewer"),
       h("p", { class: "field-help", style: { margin: "0 0 12px" } },
         gpus.length
           ? "Where the conformational-landscape viewer loads the network and decodes maps. It is fixed when the "
             + "viewer opens, so pick a card with room to spare. \"Ask each time\" prompts on launch when there is "
             + "more than one GPU to choose between."
           : "No GPUs detected (nvidia-smi found none), so the viewer will decode on the CPU regardless."),
-      sel);
+      sel,
+      h("div", { class: "field", id: "setting-viewer_max_clusters", style: { marginTop: "16px" } },
+        h("div", { class: "field-label" }, h("span", { class: "flag" }, "maximum clusters")),
+        h("p", { class: "field-help", style: { margin: "0 0 6px" } },
+          "Upper limit for k in the viewer's cluster controls (2 to 1000). Applies to viewers opened after saving."),
+        h("input", { class: "input", type: "number", min: "2", max: "1000", step: "1", style: { maxWidth: "140px" },
+                     value: String(values.viewer_max_clusters),
+                     oninput: (e) => (values.viewer_max_clusters = e.target.value) })));
   }
 
   // Where jobs execute: this machine, or a Slurm cluster. The Slurm fields only
@@ -117,6 +124,7 @@ export function SettingsView() {
       projects_root: s.projects_root || "",
       ssd_scratch_root: s.ssd_scratch_root || "",
       viewer_gpu: s.viewer_gpu || "",
+      viewer_max_clusters: s.viewer_max_clusters || 100,
       execution_backend: s.execution_backend === "slurm" ? "slurm" : "local",
       slurm_partition: s.slurm_partition || "",
       slurm_gres: s.slurm_gres || "",
@@ -135,6 +143,7 @@ export function SettingsView() {
           projects_root: values.projects_root.trim(),
           ssd_scratch_root: values.ssd_scratch_root.trim(),
           viewer_gpu: values.viewer_gpu,
+          viewer_max_clusters: Math.max(2, Math.min(1000, Math.round(+values.viewer_max_clusters) || 100)),
           execution_backend: values.execution_backend,
           slurm_partition: values.slurm_partition.trim(),
           slurm_gres: values.slurm_gres.trim(),
@@ -161,7 +170,7 @@ export function SettingsView() {
       pathField("ssd_scratch_root", "SSD scratch folder",
         "Optional fast-disk scratch space. Each project gets a folder at <ssd>/<project>, shared by all its programs: the particle images are cached there once (per dataset) and reused by every run, instead of each program re-reading the original stack. Leave empty to disable — then SSD scratch paths are simply not passed to programs.",
         values.ssd_scratch_root, (v) => (values.ssd_scratch_root = v)),
-      gpuField(gpus, values.viewer_gpu, (v) => (values.viewer_gpu = v)),
+      gpuField(gpus, values.viewer_gpu, (v) => (values.viewer_gpu = v), values),
       backendField(values),
       h("div", { style: { marginTop: "4px" } }, saveBtn),
       status);

@@ -917,6 +917,8 @@ export function createCloud(canvas, onSelect) {
     orbitPan(dx, dy) { orbit.pan(dx, dy); },       // pan the camera from an external drag (overlay / middle-mouse)
     orbitZoom(e) { orbit.wheel(e); },              // wheel-zoom forwarded from the overlay
     resetView() { orbit.reset(); },
+    getCamera() { return orbit.getState(); },      // for saved sessions
+    setCamera(cam) { orbit.setState(cam); },
     render,
     get selected() { return selected; },
     async snapshot({ scale = 2, transparent = false } = {}) {

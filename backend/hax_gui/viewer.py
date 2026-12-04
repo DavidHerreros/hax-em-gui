@@ -69,7 +69,8 @@ class ViewerManager:
 
     async def ensure(self, latents: str, reload: str, title: str = "Conformational landscape",
                      metadata: str | None = None, project_dir: str | None = None,
-                     reduced: str | None = None, gpu: str | None = None) -> dict[str, Any]:
+                     reduced: str | None = None, gpu: str | None = None,
+                     sessions_dir: str | None = None, max_clusters: int | None = None) -> dict[str, Any]:
         """Start (or reuse) a viewer for (latents, reload, gpu) and wait until it's up.
 
         ``gpu`` pins the subprocess to one device (an index, or "cpu"); None lets
@@ -78,6 +79,10 @@ class ViewerManager:
         subprocess — so a live viewer cannot be moved. Keying on it means asking
         for a different device starts a second viewer instead of silently handing
         back the one still bound to the old one.
+
+        ``sessions_dir`` (where the run's saved sessions live) and ``max_clusters`` are
+        fixed at spawn too, so they are part of the key for the same reason: two runs
+        that share latents keep their sessions apart.
         """
         if not _SERVER.exists():
             raise RuntimeError(f"viewer backend not found at {_SERVER}")
@@ -91,7 +96,8 @@ class ViewerManager:
         if red is not None and not red.exists():
             red = None   # ignore a missing reduced-space file rather than failing the launch
 
-        key = (str(lat), str(ckpt), str(red) if red else "", gpu or "")
+        key = (str(lat), str(ckpt), str(red) if red else "", gpu or "",
+               str(sessions_dir or ""), str(max_clusters or ""))
         async with self._spawn_locks.setdefault(key, asyncio.Lock()):
             existing = self._by_key.get(key)
             if existing and existing["proc"].poll() is None:
@@ -126,6 +132,10 @@ class ViewerManager:
                     cmd += ["--metadata", str(metadata)]
                 if gpu:
                     cmd += ["--gpu", str(gpu)]
+                if sessions_dir:
+                    cmd += ["--sessions-dir", str(sessions_dir)]
+                if max_clusters:
+                    cmd += ["--max-clusters", str(max_clusters)]
                 with viewer_logs.spawn_log(log) as log_fh:
                     proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
                 children.register("viewer", proc.pid)

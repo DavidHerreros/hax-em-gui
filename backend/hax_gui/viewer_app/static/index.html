@@ -14,6 +14,21 @@
       <span id="meta" class="muted"></span>
     </div>
     <div class="topright">
+      <!-- Saved sessions. Hidden unless the viewer was opened from a run (sessions live in
+           the run's folder). Save overwrites the open session, or asks for a name when
+           there is none yet; the arrow holds the two variants. -->
+      <span class="sess" id="sessWrap" style="display:none">
+        <span class="sess-name none" id="sessName">unsaved session</span>
+        <span class="sess-dot" id="sessDot" title="Unsaved changes" style="display:none"></span>
+        <span class="vsplit">
+          <button id="sessSave" class="btn" title="Save this session">Save</button>
+          <button id="sessCaret" class="btn caret" aria-label="More save options" aria-haspopup="menu" aria-expanded="false">▾</button>
+          <span class="menu" id="sessMenu" role="menu">
+            <button type="button" role="menuitem" id="sessSaveAs">Save as new session…</button>
+            <button type="button" role="menuitem" id="sessRename">Rename session…</button>
+          </span>
+        </span>
+      </span>
       <label class="muted">export
         <select id="dpi" title="Image scale / DPI">
           <option value="1">1×</option>
@@ -170,8 +185,11 @@
             <label title="Restrict clicking &amp; lasso to points in the checked layers"><input type="checkbox" id="pickRestrict" /> pick only</label>
           </div>
           <div class="cluster-row">
+            <label>by <select id="clusterMethod" title="K-Means groups states by proximity in the latent space. PCA axis cuts one principal component into k equal-width bins; the centers then lie on that axis, so morphing them shows the motion along that component alone.">
+              <option value="kmeans" selected>K-Means</option><option value="pca">PCA axis</option></select></label>
+            <label id="clusterPcWrap" style="display:none">PC <select id="clusterPc" title="The principal component to cut into bins"></select></label>
             <label>k <input id="clusterK" type="number" min="2" max="100" value="5" /></label>
-            <button id="clusterBtn" class="btn small" title="Cluster the latent space into k layers + a centroid layer. K-Means runs on the latent coordinates, not on the PCA/UMAP projection — switching embedding changes the view, never the clusters.">Cluster</button>
+            <button id="clusterBtn" class="btn small" title="Cluster the latent space into k layers + a centers layer. Clustering runs on the latent coordinates, not on the UMAP projection — switching embedding changes the view, never the clusters.">Cluster</button>
             <button id="clusterSeedBtn" class="btn small" title="Use your shift-clicked states as the initial cluster centers (k = their count)">Seed</button>
           </div>
           <div class="cluster-row" id="saveRow" style="display:none">
@@ -244,7 +262,8 @@
       <!-- Same gesture set as the map viewer; the rim spin has no cursor of its own. -->
       <div class="canvas-wrap" title="Drag to rotate · drag near the edge to spin in-plane · middle-drag to pan · wheel to zoom"><canvas id="gl"></canvas><canvas id="glvol" style="display:none"></canvas><div id="slices" class="slices" style="display:none"></div></div>
       <div class="morph-bar">
-        <span class="muted">Path <button id="pathToggle" class="iconbtn" title="Show / hide the full path" style="display:none">▸</button> <span id="morphto" class="mono">—</span></span>
+        <span class="muted">Path <button id="pathToggle" class="iconbtn" title="Show / hide the full path" style="display:none">▸</button> <span id="morphto" class="mono">—</span>
+          <button id="rewalk" class="btn small" title="Draw a different random walk through this layer" style="display:none">↻ new walk</button></span>
         <button id="clearpath" class="btn" title="Clear the morph path">Clear</button>
         <label class="muted">frames/seg <input id="frames" type="number" min="4" max="120" value="36" /></label>
         <label class="muted">speed <input id="speed" type="range" min="2" max="200" value="60" title="Playback speed — frames advanced per second. Above 30 it skips frames so long morphs traverse faster." /></label>
