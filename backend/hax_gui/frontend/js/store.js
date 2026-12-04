@@ -102,8 +102,12 @@ export const store = {
   },
   setActiveMetrics(id) { state.activeMetricsId = id; emit(); },
 
-  openViewer(inst) {
-    if (!state.openViewers.some((x) => x.id === inst.id)) state.openViewers.push(inst);
+  // `reload`: the viewer is already open but should load `inst.url` afresh (a different
+  // saved session was chosen for it). `rev` is what tells the window to do so.
+  openViewer(inst, reload = false) {
+    const open = state.openViewers.find((x) => x.id === inst.id);
+    if (!open) state.openViewers.push(inst);
+    else if (reload) { open.url = inst.url; open.rev = (open.rev || 0) + 1; }
     state.activeViewerId = inst.id;
     emit();
   },

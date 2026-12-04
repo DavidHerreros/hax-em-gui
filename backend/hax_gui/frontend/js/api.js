@@ -194,6 +194,12 @@ export const api = {
     return req(`/api/viewer/from-job/${jobId}${qs ? `?${qs}` : ""}`, { method: "POST" });
   },
   flexconsensusSpaces: (jobId) => req(`/api/viewer/flexconsensus/${jobId}`),
+  // Saved landscape-viewer sessions of a run (`space`: the FlexConsensus space, if any).
+  viewerSessions: (jobId, space) => req(`/api/viewer/sessions/${jobId}${space != null ? `?space=${space}` : ""}`),
+  renameViewerSession: (jobId, sid, name, space) =>
+    req(`/api/viewer/sessions/${jobId}/${sid}/rename${space != null ? `?space=${space}` : ""}`, { method: "POST", body: JSON.stringify({ name }) }),
+  deleteViewerSession: (jobId, sid, space) =>
+    req(`/api/viewer/sessions/${jobId}/${sid}${space != null ? `?space=${space}` : ""}`, { method: "DELETE" }),
   stopViewer: (id) => req(`/api/viewer/${id}`, { method: "DELETE" }),
 
   // Map (.mrc) viewer sessions — inspect any volume a job produced

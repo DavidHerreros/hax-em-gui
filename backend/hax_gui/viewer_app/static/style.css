@@ -176,6 +176,32 @@ input[type="color"] { width: 26px; height: 22px; padding: 0; border: 1px solid v
 }
 .btn.primary:hover:not(:disabled) { filter: brightness(1.12); }
 
+/* ── saved sessions (top bar) ─────────────────────────────────────────────
+   Name, unsaved-changes dot, and a split button: the action joined to a caret that
+   holds its variants. The name truncates so the group survives a narrow window, and
+   the top bar already wraps, so on a small one the group simply takes its own line. */
+.sess { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.sess-name { max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.sess-name.none { color: var(--muted); font-style: italic; }
+.sess-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
+.vsplit { display: inline-flex; position: relative; flex-shrink: 0; }
+.vsplit > .btn:first-child { border-radius: 8px 0 0 8px; }
+.vsplit > .caret { border-radius: 0 8px 8px 0; border-left: none; padding: 5px 7px; }
+.vsplit > .menu { min-width: 190px; }
+.vsplit > .menu > button { justify-content: flex-start; white-space: nowrap; }
+.vsplit > .menu > button:disabled { color: var(--muted); opacity: 0.6; cursor: default; background: none; }
+
+/* name dialog — prompt() is not available to an embedded page everywhere, and a native
+   dialog would not match the rest of the viewer */
+.dlg-ov { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; background: rgba(2, 6, 23, 0.55); padding: 12px; }
+.dlg { width: 320px; max-width: 100%; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 11px; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45); padding: 14px; display: flex; flex-direction: column; gap: 10px; font-size: 13px; }
+.dlg b { font-size: 14px; font-weight: 600; }
+.dlg label { color: var(--muted); font-size: 12px; }
+.dlg input { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; font: inherit; }
+.dlg input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dlg-err { color: var(--err); font-size: 12px; min-height: 16px; }
+.dlg-foot { display: flex; justify-content: flex-end; gap: 8px; }
+
 /* ── pane body: layers rail + canvas ── */
 .pane-body { flex: 1; display: flex; min-height: 0; min-width: 0; }
 .layers { width: 196px; flex-shrink: 0; border-right: 1px solid var(--border); background: rgba(15, 23, 42, 0.55); display: flex; flex-direction: column; min-height: 0; }
@@ -196,6 +222,7 @@ input[type="color"] { width: 26px; height: 22px; padding: 0; border: 1px solid v
 .cluster-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 7px 10px; border-bottom: 1px solid var(--border); font-size: 12px; color: var(--muted); }
 .cluster-row label { display: inline-flex; align-items: center; gap: 5px; }
 .cluster-row input[type="number"] { width: 48px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 2px 5px; }
+.cluster-row select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 2px 4px; font-size: 12px; }
 .cluster-row .btn { white-space: nowrap; }
 .cluster-row .btn:first-of-type { margin-left: auto; }
 /* the layer bulk-action row keeps its controls grouped left (not pushed apart) */

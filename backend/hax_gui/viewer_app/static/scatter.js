@@ -531,6 +531,8 @@ export function createScatter(canvas, onSelect) {
     zoomAt,   // app forwards the wheel here when the overlay is armed
     panBy,    // app forwards middle-mouse drags here when the overlay is armed (CSS px)
     resetView() { view = { ...bounds }; scheduleDraw(); },
+    getView() { return { ...view }; },                                   // the zoom/pan window, for saved sessions
+    setView(v) { if (v && isFinite(v.minX)) { view = { ...v }; clampView(); scheduleDraw(); } },
     setSelection(arr) { selSet = new Set(arr || []); scheduleDraw(); },
     // CSS-space screen coords of every point (for app-driven lasso enclosure)
     projectedPoints() { const r = dpr(); return points.map(([x, y]) => { const [sx, sy] = toScreen(x, y); return [sx / r, sy / r]; }); },

@@ -19,6 +19,7 @@ from ..jobs import manager
 from ..md_viewer import md_viewer_manager
 from ..mrc_viewer import mrc_viewer_manager
 from ..viewer import viewer_manager
+from ..viewer_app.sessions import SessionError, SessionStore
 from .artifacts import (
     _find_latent_metadata, _flexconsensus_spaces, _job_file, _list_job_files,
     _list_job_input_files,
@@ -82,7 +83,8 @@ async def start_viewer_from_job(job_id: str, space: int | None = None,
         metadata = await asyncio.to_thread(
             _find_latent_metadata, project_dir, sp["input_space"], job.get("project_id"))
         return await _ensure_viewer(sp["input_space"], sp["reload"], title, metadata,
-                                    str(project_dir) if project_dir else None, sp["consensus"], gpu)
+                                    str(project_dir) if project_dir else None, sp["consensus"], gpu,
+                                    _sessions_dir(job, space))
     reload_raw = args.get("pickled_nn") or args.get("reload")
     # Full latents: a direct input (annotate_space), or derived from this run's
     # own output (a predict run's predicted latents).
@@ -109,7 +111,58 @@ async def start_viewer_from_job(job_id: str, space: int | None = None,
     metadata = await asyncio.to_thread(
         _find_latent_metadata, project_dir, latents, job.get("project_id"))
     return await _ensure_viewer(latents, reload, title, metadata,
-                                str(project_dir) if project_dir else None, reduced, gpu)
+                                str(project_dir) if project_dir else None, reduced, gpu,
+                                _sessions_dir(job))
+
+
+# -- saved viewer sessions ---------------------------------------------------
+# They live in the run's own folder, so they travel with it and go when it goes. The
+# viewer subprocess reads and writes the same folder (it is handed the path at spawn);
+# these routes exist for the chooser, which runs before any viewer is up.
+def _sessions_dir(job: dict[str, Any], space: int | None = None) -> str | None:
+    workdir = job.get("workdir")
+    if not workdir:
+        return None
+    folder = Path(workdir) / "viewer_sessions"
+    if job.get("program") == "flexconsensus":      # one landscape per consensus space
+        folder = folder / f"space_{int(space or 0)}"
+    return str(folder)
+
+
+def _session_store(job_id: str, space: int | None) -> SessionStore:
+    job = manager.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    folder = _sessions_dir(job, space)
+    if folder is None:
+        raise HTTPException(status_code=422, detail="this run has no folder to keep sessions in")
+    return SessionStore(folder)
+
+
+class SessionName(BaseModel):
+    name: str
+
+
+@router.get("/api/viewer/sessions/{job_id}", dependencies=[Depends(auth)])
+def viewer_sessions(job_id: str, space: int | None = None) -> dict[str, Any]:
+    return {"sessions": _session_store(job_id, space).list()}
+
+
+@router.post("/api/viewer/sessions/{job_id}/{sid}/rename", dependencies=[Depends(auth)])
+def rename_viewer_session(job_id: str, sid: str, body: SessionName, space: int | None = None) -> dict[str, Any]:
+    try:
+        return _session_store(job_id, space).rename(sid, body.name)
+    except SessionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.delete("/api/viewer/sessions/{job_id}/{sid}", dependencies=[Depends(auth)])
+def delete_viewer_session(job_id: str, sid: str, space: int | None = None) -> dict[str, bool]:
+    try:
+        _session_store(job_id, space).delete(sid)
+    except SessionError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {"deleted": True}
 
 
 # Programs whose predict run yields latents + a decoder — derived from the
@@ -124,12 +177,21 @@ def _viewer_gpu(explicit: str | None) -> str | None:
     return (gpu or "").strip() or None
 
 
+def _max_clusters() -> int:
+    """The saved "maximum clusters" setting, kept inside what the viewer accepts."""
+    try:
+        return max(2, min(1000, int(settings_store.load().get("viewer_max_clusters") or 100)))
+    except (TypeError, ValueError):
+        return 100
+
+
 async def _ensure_viewer(latents: str, reload: str, title: str,
                          metadata: str | None = None, project_dir: str | None = None,
-                         reduced: str | None = None, gpu: str | None = None) -> dict[str, Any]:
+                         reduced: str | None = None, gpu: str | None = None,
+                         sessions_dir: str | None = None) -> dict[str, Any]:
     try:
         return await viewer_manager.ensure(latents, reload, title, metadata, project_dir,
-                                           reduced, _viewer_gpu(gpu))
+                                           reduced, _viewer_gpu(gpu), sessions_dir, _max_clusters())
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except (RuntimeError, TimeoutError) as exc:
