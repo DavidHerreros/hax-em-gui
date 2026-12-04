@@ -199,3 +199,18 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(fn):
             fn()
             print("ok", name)
+
+
+def test_browser_made_files_come_back_as_attachments():
+    from fastapi.testclient import TestClient
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _, app = _app(tmp, np.random.default_rng(0).normal(size=(60, 4)).astype(np.float32))
+        c = TestClient(app)
+        r = c.post("/api/download?name=my map.png", content=b"\x89PNG", headers={"Content-Type": "image/png"})
+        token = r.json()["token"]
+        got = c.get(f"/api/download/{token}")
+        assert got.content == b"\x89PNG" and got.headers["content-type"] == "image/png"
+        assert got.headers["content-disposition"] == 'attachment; filename="my_map.png"'
+        assert c.get(f"/api/download/{token}").status_code == 404
+        assert c.post("/api/download?name=a.png", content=b"").status_code == 400

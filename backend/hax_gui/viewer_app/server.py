@@ -44,7 +44,7 @@ from vlog import _TIMING, log_exc as _log_exc, timing as _timing  # noqa: E402
 import wirefmt  # noqa: E402
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -846,6 +846,33 @@ def build_app(decoder: Decoder, title: str = "Conformational landscape",
             headers={"Content-Disposition": f'attachment; filename="state_{index:04d}.mrc"'},
             background=BackgroundTask(lambda: Path(path).unlink(missing_ok=True)),
         )
+
+    # Files the browser made itself (PNG snapshots, morph movies) come back through here: a
+    # blob: link is not downloaded by every browser, an attachment from the server is.
+    stash: dict[str, tuple[str, str, bytes]] = {}
+
+    @app.post("/api/download")
+    async def download_put(request: Request, name: str = Query(...)) -> dict:
+        import re
+        import secrets
+        data = await request.body()
+        if not data:
+            raise HTTPException(400, "empty file")
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", name)[:80] or "file"
+        while len(stash) >= 4:                      # abandoned ones, oldest first
+            stash.pop(next(iter(stash)))
+        token = secrets.token_hex(8)
+        stash[token] = (name, request.headers.get("content-type") or "application/octet-stream", data)
+        return {"token": token}
+
+    @app.get("/api/download/{token}")
+    def download_get(token: str) -> Response:
+        item = stash.pop(token, None)
+        if item is None:
+            raise HTTPException(404, "this download is no longer available")
+        name, ctype, data = item
+        return Response(data, media_type=ctype,
+                        headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     @app.get("/api/export_info")
     def export_info() -> dict:
