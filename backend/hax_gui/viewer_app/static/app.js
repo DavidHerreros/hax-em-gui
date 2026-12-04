@@ -2509,8 +2509,10 @@ async function recordSeries() {
   for (let i = recStep; i < state.timeline.length && playing; i += recStep) { await renderFrame(i, false); status(`Recording… ${i + 1}/${state.timeline.length}`, "busy"); await sleep(recDelay); }
   fillToken++;
   setPlaying(false); recording = false;
-  downloadBlob(await rec.stop(), "morph.webm");
-  status("Recording saved (morph.webm).");
+  try {
+    await downloadBlob(await rec.stop(), "morph.webm");
+    status("Downloading morph.webm.");
+  } catch (err) { status("Movie export failed: " + err.message, "err"); }
 }
 
 // ---- resizable panels (drag the divider between panes / the layers-rail edge) ----
@@ -3418,8 +3420,8 @@ async function savePng(src, name) {
     // about it. Composite it in here, at the export scale, so the PNG carries its own scale.
     if (blob && name === "landscape" && densityBarVisible()) blob = await stampDensityBar(blob, scale);
     if (!blob) throw new Error("the browser returned no image (try a smaller export scale)");
-    downloadBlob(blob, `${name}.png`);
-    status(`Saved ${name}.png.`);
+    await downloadBlob(blob, `${name}.png`);
+    status(`Downloading ${name}.png.`);
   } catch (err) { status("PNG export failed: " + err.message, "err"); }
 }
 async function stampDensityBar(blob, scale) {
@@ -3437,11 +3439,12 @@ async function stampDensityBar(blob, scale) {
     return blob;   // an image without its legend still beats no image
   }
 }
-function downloadBlob(blob, filename) {
-  const url = URL.createObjectURL(blob);
-  triggerDownload(url, filename);
-  // Generous: revoking while the browser is still asking where to save cancels the download.
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
+// Through the backend, like the .mrc: a blob: link is not downloaded by every browser.
+async function downloadBlob(blob, filename) {
+  const r = await fetch(`./api/download?name=${encodeURIComponent(filename)}`,
+    { method: "POST", headers: { "Content-Type": blob.type || "application/octet-stream" }, body: blob });
+  if (!r.ok) throw new Error(await errorDetail(r));
+  triggerDownload(`./api/download/${(await r.json()).token}`, filename);
 }
 // The link is put in the document for the click. A detached one is not followed by every
 // browser, and then the button does nothing at all, with no error to show for it.
