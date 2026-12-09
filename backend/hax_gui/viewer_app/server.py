@@ -58,6 +58,13 @@ class SaveLayer(BaseModel):
     format: str = "xmd"
 
 
+class SaveMap(BaseModel):
+    name: str
+    index: int
+    order: int = 1
+    first: bool = False
+
+
 class SnapCurve(BaseModel):
     embed: str = "pca"                 # which coordinate table the curve was drawn in
     points: list[list[float]] = []     # the dense spline samples, in that space
@@ -387,13 +394,24 @@ def _load_latents(path: str) -> np.ndarray:
 # --------------------------------------------------------------------------
 # App
 # --------------------------------------------------------------------------
+def _export_dir(sessions_dir: str | None, project_dir: str | None) -> str | None:
+    """Layer exports go beside the run's saved sessions, in ``3DViewer`` (per consensus
+    space where the sessions are); without a run folder, in the project as before."""
+    if not sessions_dir:
+        return project_dir
+    p = Path(sessions_dir)
+    if p.name.startswith("space_"):
+        return str(p.parent.parent / "3DViewer" / p.name)
+    return str(p.parent / "3DViewer")
+
+
 def build_app(decoder: Decoder, title: str = "Conformational landscape",
               metadata: str | None = None, project_dir: str | None = None,
               sessions_dir: str | None = None, max_clusters: int = 100) -> FastAPI:
     app = FastAPI(title="Hax WebGL viewer")
     ls = decoder.landscape
     ls.max_k = int(max(2, min(1000, max_clusters)))
-    exporter = Exporter(decoder, metadata, project_dir)
+    exporter = Exporter(decoder, metadata, _export_dir(sessions_dir, project_dir))
     store = SessionStore(sessions_dir) if sessions_dir else None
 
     # The frontend is plain ES modules served statically; tell the browser never to
@@ -904,8 +922,19 @@ def build_app(decoder: Decoder, title: str = "Conformational landscape",
         return {
             "available": exporter.available,
             "has_metadata": exporter.metadata_path is not None,
-            "project": str(exporter.project_dir) if exporter.project_dir else None,
+            "folder": str(exporter.out_dir) if exporter.out_dir else None,
+            "map_bytes": decoder._box ** 3 * 4 if decoder._box else None,
         }
+
+    @app.post("/api/save_map")
+    def save_map(body: SaveMap) -> dict:
+        try:
+            return exporter.save_map(body.name, body.index, body.order, body.first)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            _log_exc("save_map failed")
+            raise HTTPException(status_code=500, detail=f"save failed: {exc}")
 
     @app.post("/api/save_layer")
     def save_layer(body: SaveLayer) -> dict:

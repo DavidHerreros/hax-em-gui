@@ -3204,8 +3204,10 @@ function layerMenu(x, y) {
     ly && { label: "Rename…", fn: () => renameLayer(ly) },
     { label: `${shown ? "Hide" : "Show"} ${what}`, fn: () => { sel.forEach((l) => (l.visible = !shown)); renderLayers(); if (state.colorBy === "layers") applyColor(); } },
     "-",
-    savable.length && { label: `Save ${what} to the project`, hint: `metadata (${$("saveFmt").value}) + average volume`,
-      fn: async () => { for (const l of savable) await saveLayer(l); if (savable.length > 1) status(`Saved ${savable.length} layers to the project.`); } },
+    savable.length && { label: `Save ${what} to the run folder`, hint: `metadata (${$("saveFmt").value}) + average volume`,
+      fn: async () => { for (const l of savable) await saveLayer(l); if (savable.length > 1) status(`Saved ${savable.length} layers to the run folder.`); } },
+    ly && savable.length && { label: "Save decoded maps…", hint: ly.kind === "centroid" ? "one map per center" : ly.kind === "path" ? "its waypoints, in order" : "a random sample of its states",
+      fn: () => saveLayerMaps(ly) },
     { label: `Remove ${what}`, danger: true, hint: sel.some((l) => l.kind === "cluster" || l.kind === "centroid") ? "a cluster and its center go together" : "", fn: () => removeLayers(sel) },
   ]);
 }
@@ -3387,7 +3389,7 @@ async function fetchExportInfo() {
   $("saveRow").style.display = exportAvailable ? "" : "none";
 }
 async function saveLayer(ly) {
-  if (!exportAvailable) { status("Export needs a project — open the viewer from a job.", "warn"); return; }
+  if (!exportAvailable) { status("Export needs a run folder — open the viewer from a job.", "warn"); return; }
   const fmt = $("saveFmt").value;
   status(`Saving “${ly.name}”…`, "busy");
   try {
@@ -3401,7 +3403,47 @@ async function saveAllLayers() {
   const saveable = layers.filter((ly) => ly.kind !== "curve");
   if (!saveable.length) { status("No layers to save.", "warn"); return; }
   for (const ly of saveable) await saveLayer(ly);
-  status(`Saved ${saveable.length} layer(s) to the project.`);
+  status(`Saved ${saveable.length} layer(s) to the run folder.`);
+}
+
+// The states of a layer to decode: every center, a path's waypoints in order (evenly
+// thinned), or a random sample of a set.
+function mapSample(ly, k) {
+  const idx = ly.indices;
+  if (k >= idx.length) return idx.slice();
+  if (ly.kind === "centroid") return idx.slice(0, k);
+  if (ly.kind === "path") return Array.from({ length: k }, (_, j) => idx[Math.round((j * (idx.length - 1)) / Math.max(1, k - 1))]);
+  const pool = idx.slice();
+  for (let j = 0; j < k; j++) { const r = j + Math.floor(Math.random() * (pool.length - j)); [pool[j], pool[r]] = [pool[r], pool[j]]; }
+  return pool.slice(0, k).sort((a, b) => a - b);
+}
+const MAPS_DEFAULT = 20;
+// Decoded maps of a layer, written one request per map: the GPU holds one map at a
+// time and closing the dialog stops between two of them.
+async function saveLayerMaps(ly) {
+  let each = 0;
+  try { each = (await (await fetch("./api/export_info")).json()).map_bytes || 0; } catch { /* size stays unknown */ }
+  const size = (n) => (each ? ` ≈ ${((n * each) / 1e9).toFixed(n * each < 1e8 ? 2 : 1)} GB` : "");
+  const total = ly.indices.length, all = ly.kind === "centroid" || ly.kind === "path";
+  const label = `Number of maps, up to ${total.toLocaleString()}` + (each ? ` · ${Math.round(each / 1e6)} MB each` : "");
+  askName(`Save maps of “${ly.name}”`, String(all ? total : Math.min(MAPS_DEFAULT, total)), "Save maps", async (text, dlg) => {
+    const k = Number(text);
+    if (!Number.isInteger(k) || k < 1 || k > total) return `Give a whole number from 1 to ${total.toLocaleString()}.`;
+    const pick = mapSample(ly, k);
+    let done = 0, folder = "";
+    for (const index of pick) {
+      if (!dlg.open()) break;
+      dlg.note(`Decoding map ${done + 1} of ${k}${size(k)} — Cancel stops`);
+      try {
+        const r = await fetch("./api/save_map", jsonPost({ name: ly.name, index, order: done + 1, first: done === 0 }));
+        if (!r.ok) throw new Error(await errorDetail(r));
+        folder = (await r.json()).folder;
+      } catch (err) { status(`Saving maps stopped after ${done} of ${k}: ${err.message}`, "err"); return "Save failed: " + err.message; }
+      done += 1;
+    }
+    status(done < k ? `Stopped: ${plural(done, "map")} of ${k} saved → ${folder}` : `Saved ${plural(done, "map")} of “${ly.name}” → ${folder}`, done < k ? "warn" : undefined);
+    return "";
+  }, label);
 }
 
 // A selection or cluster layer is a *set*: it has no order to play in, and it can hold
@@ -3527,7 +3569,8 @@ function askName(title, value, okText, submit, label = "Session name") {
     const name = inp.value.trim();
     if (!name) { err.textContent = "Give it a name."; return; }
     busy = true; ok.disabled = true;
-    const problem = await submit(name);
+    const problem = await submit(name, { open: () => ov.isConnected, note: (t) => { err.classList.add("info"); err.textContent = t; } });
+    err.classList.remove("info");
     busy = false; ok.disabled = false;
     if (problem) { err.textContent = problem; inp.focus(); } else close();
   };
