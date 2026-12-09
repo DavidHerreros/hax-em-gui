@@ -214,3 +214,22 @@ def test_browser_made_files_come_back_as_attachments():
         assert got.headers["content-disposition"] == 'attachment; filename="my_map.png"'
         assert c.get(f"/api/download/{token}").status_code == 404
         assert c.post("/api/download?name=a.png", content=b"").status_code == 400
+
+
+def test_an_edited_cluster_moves_its_centroid():
+    from fastapi.testclient import TestClient
+
+    with tempfile.TemporaryDirectory() as tmp:
+        lat = _latents(n=300)
+        dec, app = _app(tmp, lat)
+        c = TestClient(app)
+        base = c.get("/api/kmeans?k=4").json()["base"]
+        other = dec.extra[0].copy()
+        c.get(f"/api/decode?index={base + 1}")                      # cached from the old latent
+        assert (base + 1) in dec._cache
+        r = c.post("/api/centroid", json={"index": base + 1, "indices": [3, 7, 11, -1, 10 ** 6]})
+        assert r.status_code == 200 and r.json()["n"] == 3
+        assert np.allclose(dec.extra[1], lat[[3, 7, 11]].mean(0), atol=1e-6)
+        assert np.array_equal(dec.extra[0], other) and (base + 1) not in dec._cache
+        assert c.post("/api/centroid", json={"index": 5, "indices": [1, 2]}).status_code == 422
+        assert c.post("/api/centroid", json={"index": base, "indices": []}).status_code == 422
