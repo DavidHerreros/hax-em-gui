@@ -67,6 +67,11 @@ class PathSpec(BaseModel):
     indices: list[int] = []            # the states a morph walks through, in order
 
 
+class CentroidEdit(BaseModel):
+    index: int
+    indices: list[int]
+
+
 class WalkSpec(BaseModel):
     indices: list[int] = []            # the states to visit (already sampled by the browser)
     seed: int | None = None
@@ -172,6 +177,15 @@ class Decoder:
                 self._icache.pop(k, None)
         self._icache_order = [k for k in self._icache_order if k[0] < n and k[1] < n]
         return self.landscape.n
+
+    def move_centroid(self, index: int, latent: np.ndarray) -> None:
+        """Replace one generated state's latent; what was decoded from the old one is stale."""
+        self.extra[index - self.landscape.n] = np.asarray(latent, dtype=np.float32)
+        self._cache.pop(index, None)
+        self._cache_order = [i for i in self._cache_order if i != index]
+        for k in [k for k in self._icache if index in k[:2]]:
+            self._icache.pop(k, None)
+        self._icache_order = [k for k in self._icache_order if index not in k[:2]]
 
     def _latent(self, index: int) -> np.ndarray:
         n = self.landscape.n
@@ -544,6 +558,17 @@ def build_app(decoder: Decoder, title: str = "Conformational landscape",
         base = decoder.set_centroids(centres)
         _drop_drafts()
         return {"k": int(centres.shape[0]), "base": int(base), "centroid_pca": cpca.tolist()}
+
+    @app.post("/api/centroid")
+    def centroid(body: CentroidEdit) -> dict:
+        """Move a K-Means centroid to the mean of the given states: its cluster's members,
+        after they were edited in the browser."""
+        members = [int(i) for i in body.indices if 0 <= int(i) < ls.n]
+        if not (ls.n <= body.index < decoder.total) or not members:
+            raise HTTPException(status_code=422, detail="unknown center, or no member states")
+        decoder.move_centroid(body.index, ls.decode[members].mean(0))
+        _drop_drafts()
+        return {"index": body.index, "n": len(members)}
 
     @app.get("/api/pcabins.bin")
     def pcabins_bin(pc: int = Query(0), k: int = Query(5)) -> Response:

@@ -473,7 +473,7 @@ export function createScatter(canvas, onSelect) {
   canvas.addEventListener("pointerup", (e) => { panning = false; try { canvas.releasePointerCapture(e.pointerId); } catch {} });
   // Always report the click (with coords) even when no base point is hit, so the app can
   // still resolve it to a centroid marker (which this renderer can't pick).
-  canvas.addEventListener("click", (e) => { if (panned) return; const i = nearestAnywhere(e.clientX, e.clientY); onSelect(i, { shift: e.shiftKey, cx: e.clientX, cy: e.clientY }); });
+  canvas.addEventListener("click", (e) => { if (panned) return; const i = nearestAnywhere(e.clientX, e.clientY); onSelect(i, { shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey, cx: e.clientX, cy: e.clientY }); });
   // Hover is coalesced onto an animation frame: mousemove fires far faster than we can
   // usefully repaint, and every repaint at 1e6 points is real work.
   canvas.addEventListener("mousemove", (e) => {

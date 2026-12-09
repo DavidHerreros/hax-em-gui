@@ -6,7 +6,7 @@
   <title>Hax — conformational landscape</title>
   <link rel="stylesheet" href="./style.css" />
 </head>
-<body>
+<body class="lv">
   <header class="topbar">
     <div class="brand">
       <span class="dot"></span>
@@ -29,252 +29,296 @@
           </span>
         </span>
       </span>
-      <label class="muted">export
-        <select id="dpi" title="Image scale / DPI">
-          <option value="1">1×</option>
-          <option value="2" selected>2×</option>
-          <option value="3">3×</option>
-          <option value="4">4×</option>
-        </select>
-      </label>
-      <label class="muted"><input id="transparent" type="checkbox" /> transparent</label>
-      <span id="status" class="status" title="">Loading…</span>
     </div>
   </header>
 
-  <main class="split">
+  <!-- Two views and one panel. Everything that is not a view lives in the panel, behind the
+       tab strip on the right; the tools that act on a view float on that view. -->
+  <main class="lv-main" id="lvMain">
     <!-- ───────────────── Landscape ───────────────── -->
     <section class="pane" id="landPane">
-      <div class="pane-head">
-        <div class="pane-title">Latent space <span id="axisinfo" class="muted"></span></div>
-        <div class="toolbar">
-          <label>dims <select id="dims"><option value="2" selected>2D</option><option value="3">3D</option></select></label>
-          <label>view <select id="embed"><option value="pca" selected>PCA</option><option value="umap">UMAP</option><option value="latent">Latent (raw)</option></select></label>
-          <label>X <select id="xaxis"></select></label>
-          <label>Y <select id="yaxis"></select></label>
-          <label id="zwrap" style="display:none">Z <select id="zaxis"></select></label>
-          <label>color
-            <select id="colorby">
-              <option value="none" selected>none</option>
-              <option value="cluster">cluster</option>
-              <option value="density">density</option>
-              <option value="layers">layers</option>
-            </select>
-          </label>
-          <label>points <input id="ptsalpha" type="range" min="0" max="1" step="0.05" value="1" title="Point opacity (0 = hide, to see the density)" /></label>
-          <span id="kwrap" class="kwrap" style="display:none"><label>k <input id="k" type="range" min="2" max="100" value="5" /></label><span id="kval" class="muted">5</span></span>
-          <span id="denswrap" class="kwrap" style="display:none">
-            <button id="densBtn" class="btn" aria-expanded="false" aria-controls="densPop" title="Density render style and parameters">⬡ Density · <span id="densBtnStyle">shells</span> ▾</button>
-          <!-- Density settings. One panel behind one toolbar button, because the toolbar has
-               no room left; it lists only the parameters the selected style actually reads. -->
-          <div class="dens-pop" id="densPop" role="dialog" aria-label="Density render settings">
-            <h4>Render</h4>
-            <div class="dens-styles" id="densStyles"></div>
-            <div class="dens-note" id="densNote"></div>
+      <div class="canvas-wrap" id="landWrap">
+        <canvas id="scatter"></canvas>
+        <canvas id="scatter3d" style="display:none"></canvas>
+        <canvas id="densBar" class="overlay"></canvas>
+        <canvas id="centroidOverlay" class="overlay"></canvas>
+        <canvas id="lassoCanvas" class="overlay"></canvas>
+        <div id="landSlices" class="slices" style="display:none"></div>
 
-            <hr class="dens-sep" />
-            <h4>Parameters</h4>
-            <div class="dens-row" data-when="all">
-              <span>bandwidth</span>
-              <input id="denssigma" type="range" min="1" max="20" value="6" title="KDE bandwidth, as a fraction of the bounding-box diagonal" />
-              <output id="denssigmaOut"></output>
-            </div>
-            <div class="dens-row" data-when="all">
-              <span>opacity</span>
-              <input id="densint" type="range" min="0.02" max="1" step="0.02" value="0.3" title="Density opacity" />
-              <output id="densintOut"></output>
-            </div>
-            <div class="dens-row" data-when="gamma">
-              <span>transfer γ</span>
-              <input id="densgamma" type="range" min="0.3" max="3" step="0.1" value="1.4" title="Transfer-function gamma" />
-              <output id="densgammaOut"></output>
-            </div>
-            <div class="dens-row" data-when="cmap">
-              <span>colormap</span>
-              <select id="densmap" title="Density colormap">
-                <option value="viridis">viridis</option>
-                <option value="magma">magma</option>
-                <option value="plasma">plasma</option>
-                <option value="inferno" selected>inferno</option>
-                <option value="turbo">turbo</option>
-                <option value="cividis">cividis</option>
-                <option value="gray">gray</option>
-                <option value="teal">teal</option>
-              </select>
-              <span></span>
-            </div>
-            <div class="dens-row" data-when="levels">
-              <span>levels</span>
-              <select id="denslevels" title="Each shell encloses this share of the particles">
-                <option value="25,50,75,90" selected>25 · 50 · 75 · 90 %</option>
-                <option value="50,90">50 · 90 %</option>
-                <option value="10,25,50,75,90">10 · 25 · 50 · 75 · 90 %</option>
-              </select>
-              <span></span>
-            </div>
-            <label class="dens-check" data-when="shade"><input type="checkbox" id="densshade" checked /> shade gradients</label>
-            <label class="dens-check" data-when="all"><input type="checkbox" id="densfog" checked /> depth cue</label>
-            <label class="dens-check" data-when="all"><input type="checkbox" id="denscbar" checked /> colour bar</label>
-
-            <div class="dens-foot">
-              <button id="densReset" class="btn small">Reset</button>
-              <span class="muted small mono" id="densHint"></span>
-            </div>
-          </div>
+        <div class="lv-float lv-chips">
+          <span class="lv-glass">
+            <select id="embed" title="Embedding"><option value="pca" selected>PCA</option><option value="umap">UMAP</option><option value="latent">Latent (raw)</option></select>
+            <label>X <select id="xaxis"></select></label>
+            <label>Y <select id="yaxis"></select></label>
+            <label id="zwrap" style="display:none">Z <select id="zaxis"></select></label>
           </span>
-          <button id="drawBtn" class="btn" title="Draw a smooth editable curve across the landscape; it snaps to states only when you morph it (2D & 3D)">✎ Draw path</button>
-          <button id="lassoBtn" class="btn" title="Lasso-select points (drag a loop)">▱ Lasso</button>
-          <span id="outwrap" class="kwrap">
-            <button id="outBtn" class="btn" aria-expanded="false" aria-controls="outPop" title="Drop outlying states and refit the landscape without them">⧗ Filter<span id="outBtnState" class="btn-state"></span> ▾</button>
-          <!-- Outlier filter. Preview is free — the neighbour search runs once per k on the
-               backend and the threshold is then a comparison against the vector it returned.
-               Applying is not: it drops those states and refits the PCA and UMAP on the rest,
-               which is the point of removing them. -->
-          <div class="dens-pop" id="outPop" role="dialog" aria-label="Outlier filter">
-            <h4>Neighbourhood z-score</h4>
-            <canvas id="zhist" class="zhist" title="Distribution of z-scores — drag the line to set the threshold"></canvas>
-            <div class="dens-row">
-              <span>threshold</span>
-              <input id="zthr" type="range" min="0.05" max="4" step="0.01" value="1" title="Keep the states whose z-score is below this — filter_latents --thr" />
-              <output id="zthrOut">1.00</output>
-            </div>
-            <div class="dens-row">
-              <span>neighbours</span>
-              <input id="zk" type="range" min="2" max="50" step="1" value="10" title="Neighbours the mean distance is taken over — filter_latents --n_neighbours. Changing this refits on the backend." />
-              <output id="zkOut">10</output>
-            </div>
-
-            <hr class="dens-sep" />
-            <h4>Preview</h4>
-            <div class="z-modes" id="zModes">
-              <button class="btn small" data-zmode="dim" aria-pressed="true">dim outliers</button>
-              <button class="btn small" data-zmode="flag" aria-pressed="false">flag outliers</button>
-            </div>
-
-            <div class="z-verdict">
-              <span class="z-big"><span id="zKept">—</span> kept · <em id="zCut">—</em></span>
-              <span class="z-bar"><i id="zBarKeep"></i><u id="zBarCut"></u></span>
-            </div>
-            <div class="dens-note" id="zNote"></div>
-
-            <div class="dens-foot">
-              <button id="zApply" class="btn small primary" title="Drop these states and recompute the PCA, UMAP and clustering without them">Apply &amp; refit</button>
-              <button id="zReset" class="btn small" title="Restore every state and refit on the full set" style="display:none">Reset</button>
-              <span class="muted small mono" id="zTiming"></span>
-            </div>
-          </div>
+          <span class="lv-glass lv-seg" id="dimsSeg">
+            <button type="button" data-dims="2" class="on">2D</button>
+            <button type="button" data-dims="3">3D</button>
+            <button type="button" id="landSlicesBtn" title="View the landscape as an orthogonal-slice density map (of the current X/Y/Z axes)">Slices</button>
           </span>
-          <button id="landSlicesBtn" class="btn" title="View the landscape as an orthogonal-slice density map (of the current X/Y/Z axes)">◫ Slices</button>
-          <button id="layersBtn" class="btn" title="Show / hide the layers panel">Layers</button>
-          <button id="saveLand" class="btn" title="Save landscape as PNG">Save PNG</button>
-        </div>
-
-      </div>
-      <div class="pane-body">
-        <aside class="layers" id="layersRail">
-          <div class="layers-head">
-            <span>Layers</span>
-            <button id="toggleAllLayers" class="iconbtn" title="Show / hide all layers">◉</button>
-            <button id="addPath" class="btn small" title="Save the current morph path as an editable path layer">+ path</button>
-            <button id="addLayer" class="btn small" disabled title="Make a layer from the current lasso selection">+ selection</button>
-          </div>
-          <div class="cluster-row layer-sel-row" id="layerSelRow" style="display:none">
-            <label title="Check / uncheck every layer"><input type="checkbox" id="selAllLayers" /> select</label>
-            <button id="showSelLayers" class="btn small" title="Show the checked layers (all, if none are checked)">Show</button>
-            <button id="hideSelLayers" class="btn small" title="Hide the checked layers (all, if none are checked)">Hide</button>
-            <label title="Restrict clicking &amp; lasso to points in the checked layers"><input type="checkbox" id="pickRestrict" /> pick only</label>
-          </div>
-          <div class="cluster-row">
-            <label>by <select id="clusterMethod" title="K-Means groups states by proximity in the latent space. PCA axis cuts one principal component into k equal-width bins; the centers then lie on that axis, so morphing them shows the motion along that component alone.">
-              <option value="kmeans" selected>K-Means</option><option value="pca">PCA axis</option></select></label>
-            <label id="clusterPcWrap" style="display:none">PC <select id="clusterPc" title="The principal component to cut into bins"></select></label>
-            <label>k <input id="clusterK" type="number" min="2" max="100" value="5" /></label>
-            <button id="clusterBtn" class="btn small" title="Cluster the latent space into k layers + a centers layer. Clustering runs on the latent coordinates, not on the UMAP projection — switching embedding changes the view, never the clusters.">Cluster</button>
-            <button id="clusterSeedBtn" class="btn small" title="Use your shift-clicked states as the initial cluster centers (k = their count)">Seed</button>
-          </div>
-          <div class="cluster-row" id="saveRow" style="display:none">
-            <label>save as <select id="saveFmt"><option value="xmd">.xmd</option><option value="star">.star</option><option value="cs">.cs</option></select></label>
-            <button id="saveAll" class="btn small" title="Save every layer to the project">Save all</button>
-          </div>
-          <ul id="layerList" class="layer-list"></ul>
-          <div id="noLayers" class="muted small layers-hint">Use <b>▱ Lasso</b> to select points, then <b>+ selection</b> to make a layer. A layer can be morphed as a volume series.</div>
-        </aside>
-        <div class="rail-resize" id="railResize" title="Drag to resize the layers panel"></div>
-        <div class="canvas-wrap">
-          <canvas id="scatter"></canvas>
-          <canvas id="scatter3d" style="display:none"></canvas>
-          <canvas id="densBar" class="overlay"></canvas>
-          <canvas id="centroidOverlay" class="overlay"></canvas>
-          <canvas id="lassoCanvas" class="overlay"></canvas>
-          <div id="landSlices" class="slices" style="display:none"></div>
-        </div>
-      </div>
-    </section>
-
-    <div class="divider" id="paneDivider" title="Drag to resize the panes"></div>
-
-    <!-- ───────────────── Volume ───────────────── -->
-    <section class="pane" id="volPane">
-      <div class="pane-head">
-        <div class="pane-title">Decoded map <span id="sel" class="muted"></span></div>
-        <div class="toolbar">
-          <label>render
-            <select id="rendermode">
-              <option value="surface" selected>Surface</option>
-              <option value="mip">Volume · MIP</option>
-              <option value="emission">Volume · glow</option>
-              <option value="iso">Volume · shaded iso</option>
-              <option value="slices">Orthogonal slices</option>
-            </select>
-          </label>
-          <label id="lightlbl">light <select id="light"><option value="standard" selected>standard</option><option value="smooth">smooth</option><option value="raytraced">ray traced</option></select></label>
-          <label id="smoothlbl">smooth <input id="smooth" type="range" min="0" max="20" value="6" title="Surface mesh smoothing (Taubin iterations)" /></label>
-          <span id="volctrls" style="display:none">
-            <label>γ <input id="vgamma" type="range" min="0.3" max="3" step="0.1" value="1.4" title="Transfer-function gamma" /></label>
-            <label>bright <input id="vbright" type="range" min="0.2" max="3" step="0.1" value="1.2" title="Brightness / opacity" /></label>
-          </span>
-          <span id="slicectrls" style="display:none">
-            <label>map
-              <select id="slicemap" title="Slice colormap">
-                <option value="gray" selected>gray</option>
-                <option value="viridis">viridis</option>
-                <option value="magma">magma</option>
-                <option value="inferno">inferno</option>
-                <option value="hot">hot</option>
+          <select id="dims" hidden><option value="2" selected>2D</option><option value="3">3D</option></select>
+          <span class="lv-glass">
+            <label>colour
+              <select id="colorby">
+                <option value="none" selected>none</option>
+                <option value="cluster">cluster</option>
+                <option value="density">density</option>
+                <option value="layers">layers</option>
               </select>
             </label>
-            <label>low <input id="slicelo" type="range" min="0" max="1" step="0.01" value="0" title="Contrast — black point" /></label>
-            <label>high <input id="slicehi" type="range" min="0" max="1" step="0.01" value="1" title="Contrast — white point" /></label>
-            <label><input id="slicecross" type="checkbox" checked /> crosshair</label>
-            <button id="sliceReset" class="btn" title="Reset slice zoom / pan (mouse wheel zooms)">Reset zoom</button>
+            <span id="kwrap" class="kwrap" style="display:none"><label>k <input id="k" type="range" min="2" max="100" value="5" /></label><span id="kval" class="muted">5</span></span>
+            <span id="denswrap" class="kwrap" style="display:none">
+              <button id="densBtn" class="btn small" aria-expanded="false" aria-controls="densPop" title="Density render style and parameters">⬡ <span id="densBtnStyle">shells</span> ▾</button>
+              <!-- Density settings. One panel behind one toolbar button, because the toolbar has
+                   no room left; it lists only the parameters the selected style actually reads. -->
+              <div class="dens-pop" id="densPop" role="dialog" aria-label="Density render settings">
+                <h4>Render</h4>
+                <div class="dens-styles" id="densStyles"></div>
+                <div class="dens-note" id="densNote"></div>
+
+                <hr class="dens-sep" />
+                <h4>Parameters</h4>
+                <div class="dens-row" data-when="all">
+                  <span>bandwidth</span>
+                  <input id="denssigma" type="range" min="1" max="20" value="6" title="KDE bandwidth, as a fraction of the bounding-box diagonal" />
+                  <output id="denssigmaOut"></output>
+                </div>
+                <div class="dens-row" data-when="all">
+                  <span>opacity</span>
+                  <input id="densint" type="range" min="0.02" max="1" step="0.02" value="0.3" title="Density opacity" />
+                  <output id="densintOut"></output>
+                </div>
+                <div class="dens-row" data-when="gamma">
+                  <span>transfer γ</span>
+                  <input id="densgamma" type="range" min="0.3" max="3" step="0.1" value="1.4" title="Transfer-function gamma" />
+                  <output id="densgammaOut"></output>
+                </div>
+                <div class="dens-row" data-when="cmap">
+                  <span>colormap</span>
+                  <select id="densmap" title="Density colormap">
+                    <option value="viridis">viridis</option>
+                    <option value="magma">magma</option>
+                    <option value="plasma">plasma</option>
+                    <option value="inferno" selected>inferno</option>
+                    <option value="turbo">turbo</option>
+                    <option value="cividis">cividis</option>
+                    <option value="gray">gray</option>
+                    <option value="teal">teal</option>
+                  </select>
+                  <span></span>
+                </div>
+                <div class="dens-row" data-when="levels">
+                  <span>levels</span>
+                  <select id="denslevels" title="Each shell encloses this share of the particles">
+                    <option value="25,50,75,90" selected>25 · 50 · 75 · 90 %</option>
+                    <option value="50,90">50 · 90 %</option>
+                    <option value="10,25,50,75,90">10 · 25 · 50 · 75 · 90 %</option>
+                  </select>
+                  <span></span>
+                </div>
+                <label class="dens-check" data-when="shade"><input type="checkbox" id="densshade" checked /> shade gradients</label>
+                <label class="dens-check" data-when="all"><input type="checkbox" id="densfog" checked /> depth cue</label>
+                <label class="dens-check" data-when="all"><input type="checkbox" id="denscbar" checked /> colour bar</label>
+
+                <div class="dens-foot">
+                  <button id="densReset" class="btn small">Reset</button>
+                  <span class="muted small mono" id="densHint"></span>
+                </div>
+              </div>
+            </span>
           </span>
-          <label id="colorlbl">surface <input id="color" type="color" value="#dcdcdc" title="Surface / volume color" /></label>
-          <label>bg <input id="bg" type="color" value="#040610" title="Background color" /></label>
-          <button id="reset" class="btn">Reset view</button>
-          <button id="saveMap" class="btn" title="Save map as PNG">Save PNG</button>
-          <button id="mrc" class="btn" title="Download decoded map as .mrc">.mrc</button>
         </div>
-      </div>
-      <div class="hist-strip" id="histStrip">
-        <span class="hist-label muted">contour</span>
-        <canvas id="hist"></canvas>
-      </div>
-      <!-- Same gesture set as the map viewer; the rim spin has no cursor of its own. -->
-      <div class="canvas-wrap" title="Drag to rotate · drag near the edge to spin in-plane · middle-drag to pan · wheel to zoom"><canvas id="gl"></canvas><canvas id="glvol" style="display:none"></canvas><div id="slices" class="slices" style="display:none"></div></div>
-      <div class="morph-bar">
-        <span class="muted">Path <button id="pathToggle" class="iconbtn" title="Show / hide the full path" style="display:none">▸</button> <span id="morphto" class="mono">—</span>
-          <button id="rewalk" class="btn small" title="Draw a different random walk through this layer" style="display:none">↻ new walk</button></span>
-        <button id="clearpath" class="btn" title="Clear the morph path">Clear</button>
-        <label class="muted">frames/seg <input id="frames" type="number" min="4" max="120" value="36" /></label>
-        <label class="muted">speed <input id="speed" type="range" min="2" max="200" value="60" title="Playback speed — frames advanced per second. Above 30 it skips frames so long morphs traverse faster." /></label>
-        <button id="play" class="btn" disabled>▶ Play</button>
-        <button id="record" class="btn" disabled title="Record the morph as a .webm video">● Record</button>
-        <button id="stop" class="btn" disabled title="Stop and rewind to the start">■ Stop</button>
-        <input id="scrub" class="scrub" type="range" min="0" max="0" value="0" step="1" disabled title="Scrub through the morph / series" />
-        <span id="framelbl" class="muted small mono">—</span>
+
+        <!-- One tool at a time, so the active one is always visible. -->
+        <div class="lv-float lv-tools">
+          <span class="lv-glass">
+            <button type="button" id="pickBtn" class="lv-tool active" title="Pick: click a state to decode it · Ctrl-click adds it to the selection · Shift-click adds a waypoint"><svg viewBox="0 0 20 20"><path d="M5 3l10 6-4.5 1.2L13 15l-2 1-2.4-4.6L5 14z"/></svg></button>
+            <button type="button" id="lassoBtn" class="lv-tool" title="Lasso: drag a loop to select states"><svg viewBox="0 0 20 20"><ellipse cx="10" cy="8" rx="7" ry="4.5"/><path d="M6 12c-1 2 0 4 2 5"/></svg></button>
+            <button type="button" id="drawBtn" class="lv-tool" title="Path: click states to add waypoints, or drag to draw a smooth editable curve (2D &amp; 3D)"><svg viewBox="0 0 20 20"><path d="M3 15c3-9 6 3 9-5 1-3 3-4 5-5"/><circle cx="3" cy="15" r="1.3"/><circle cx="17" cy="5" r="1.3"/></svg></button>
+          </span>
+        </div>
+
+        <div class="lv-float lv-hintrow">
+          <button type="button" id="selChip" class="btn small" style="display:none" title="Actions for the selected states (same as a right-click)"></button>
+          <span class="lv-glass lv-hint" id="hint"></span>
+        </div>
+        <span id="axisinfo" hidden></span>
       </div>
     </section>
+
+    <div class="divider" id="paneDivider" title="Drag to resize the views"></div>
+
+    <!-- ───────────────── Decoded map ───────────────── -->
+    <section class="pane" id="volPane">
+      <!-- Same gesture set as the map viewer; the rim spin has no cursor of its own. -->
+      <div class="canvas-wrap">
+        <canvas id="gl" title="Drag to rotate · drag near the edge to spin in-plane · middle-drag to pan · wheel to zoom"></canvas>
+        <canvas id="glvol" style="display:none"></canvas>
+        <div id="slices" class="slices" style="display:none"></div>
+        <div class="lv-float lv-chips"><span class="lv-glass mono" id="sel">—</span></div>
+        <div class="lv-float lv-topright"><button id="reset" class="btn small">Reset view</button></div>
+        <div class="hist-strip" id="histStrip">
+          <span class="hist-label muted">contour</span>
+          <canvas id="hist"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <div class="rail-resize" id="railResize" title="Drag to resize the panel"></div>
+
+    <!-- ───────────────── Panel ───────────────── -->
+    <aside class="lv-panel" id="sidePanel">
+      <div class="lv-panel-head"><span id="panelTitle">Layers</span><button type="button" id="panelClose" class="iconbtn" title="Close the panel">✕</button></div>
+
+      <div class="lv-body on" data-panel="layers">
+        <div class="lv-row">
+          <button id="addLayer" class="btn small" title="Make a layer from the selected states">+ Layer from selection</button>
+          <button id="addPath" class="btn small" title="Save the current morph path as an editable path layer">+ Path</button>
+          <button id="toggleAllLayers" class="iconbtn" title="Show / hide all layers">◉</button>
+        </div>
+        <ul id="layerList" class="layer-list"></ul>
+        <div id="noLayers" class="muted small layers-hint">No layers yet. Select states and right-click them, draw a path, or cluster the space. A layer can be morphed as a volume series.</div>
+      </div>
+
+      <div class="lv-body" data-panel="cluster">
+        <div class="lv-field"><span>Method</span>
+          <select id="clusterMethod" title="K-Means groups states by proximity in the latent space. PCA axis cuts one principal component into k equal-width bins; the centers then lie on that axis, so morphing them shows the motion along that component alone.">
+            <option value="kmeans" selected>K-Means</option><option value="pca">PCA axis</option></select></div>
+        <div class="lv-field" id="clusterPcWrap" style="display:none"><span>Component</span><select id="clusterPc" title="The principal component to cut into bins"></select></div>
+        <div class="lv-field"><span>Clusters</span><input id="clusterK" type="number" min="2" max="100" value="5" /></div>
+        <div class="lv-row">
+          <button id="clusterBtn" class="btn small primary" title="Cluster the latent space into k layers + a centers layer. Clustering runs on the latent coordinates, not on the UMAP projection — switching embedding changes the view, never the clusters.">Cluster</button>
+          <button id="clusterSeedBtn" class="btn small" title="Use your shift-clicked states as the initial cluster centers (k = their count)">Seed from path</button>
+        </div>
+        <p class="lv-note" id="clusterNote"></p>
+      </div>
+
+      <!-- Outlier filter. Preview is free — the neighbour search runs once per k on the
+           backend and the threshold is then a comparison against the vector it returned.
+           Applying is not: it drops those states and refits the PCA and UMAP on the rest,
+           which is the point of removing them. The preview lasts while this tab is showing. -->
+      <div class="lv-body" data-panel="filter" id="outPop">
+        <h4>Neighbourhood z-score</h4>
+        <canvas id="zhist" class="zhist" title="Distribution of z-scores — drag the line to set the threshold"></canvas>
+        <div class="dens-row">
+          <span>threshold</span>
+          <input id="zthr" type="range" min="0.05" max="4" step="0.01" value="1" title="Keep the states whose z-score is below this — filter_latents --thr" />
+          <output id="zthrOut">1.00</output>
+        </div>
+        <div class="dens-row">
+          <span>neighbours</span>
+          <input id="zk" type="range" min="2" max="50" step="1" value="10" title="Neighbours the mean distance is taken over — filter_latents --n_neighbours. Changing this refits on the backend." />
+          <output id="zkOut">10</output>
+        </div>
+
+        <hr class="dens-sep" />
+        <h4>Preview</h4>
+        <div class="z-modes" id="zModes">
+          <button class="btn small" data-zmode="dim" aria-pressed="true">dim outliers</button>
+          <button class="btn small" data-zmode="flag" aria-pressed="false">flag outliers</button>
+        </div>
+
+        <div class="z-verdict">
+          <span class="z-big"><span id="zKept">—</span> kept · <em id="zCut">—</em></span>
+          <span class="z-bar"><i id="zBarKeep"></i><u id="zBarCut"></u></span>
+        </div>
+        <div class="dens-note" id="zNote"></div>
+
+        <div class="dens-foot">
+          <button id="zApply" class="btn small primary" title="Drop these states and recompute the PCA, UMAP and clustering without them">Apply &amp; refit</button>
+          <button id="zReset" class="btn small" title="Restore every state and refit on the full set" style="display:none">Reset</button>
+          <span class="muted small mono" id="zTiming"></span>
+        </div>
+      </div>
+
+      <div class="lv-body" data-panel="display">
+        <h4>Landscape</h4>
+        <div class="lv-field"><span>Point opacity</span><input id="ptsalpha" type="range" min="0" max="1" step="0.05" value="1" title="Point opacity (0 = hide, to see the density)" /></div>
+        <h4>Map</h4>
+        <div class="lv-field"><span>Render</span>
+          <select id="rendermode">
+            <option value="surface" selected>Surface</option>
+            <option value="mip">Volume · MIP</option>
+            <option value="emission">Volume · glow</option>
+            <option value="iso">Volume · shaded iso</option>
+            <option value="slices">Orthogonal slices</option>
+          </select></div>
+        <div class="lv-field" id="lightlbl"><span>Lighting</span><select id="light"><option value="standard" selected>standard</option><option value="smooth">smooth</option><option value="raytraced">ray traced</option></select></div>
+        <div class="lv-field" id="smoothlbl"><span>Smoothing</span><input id="smooth" type="range" min="0" max="20" value="6" title="Surface mesh smoothing (Taubin iterations)" /></div>
+        <div class="lv-group" id="volctrls" style="display:none">
+          <div class="lv-field"><span>Gamma</span><input id="vgamma" type="range" min="0.3" max="3" step="0.1" value="1.4" title="Transfer-function gamma" /></div>
+          <div class="lv-field"><span>Brightness</span><input id="vbright" type="range" min="0.2" max="3" step="0.1" value="1.2" title="Brightness / opacity" /></div>
+        </div>
+        <div class="lv-group" id="slicectrls" style="display:none">
+          <div class="lv-field"><span>Colormap</span>
+            <select id="slicemap" title="Slice colormap">
+              <option value="gray" selected>gray</option>
+              <option value="viridis">viridis</option>
+              <option value="magma">magma</option>
+              <option value="inferno">inferno</option>
+              <option value="hot">hot</option>
+            </select></div>
+          <div class="lv-field"><span>Black point</span><input id="slicelo" type="range" min="0" max="1" step="0.01" value="0" title="Contrast — black point" /></div>
+          <div class="lv-field"><span>White point</span><input id="slicehi" type="range" min="0" max="1" step="0.01" value="1" title="Contrast — white point" /></div>
+          <div class="lv-row"><label class="dens-check"><input id="slicecross" type="checkbox" checked /> crosshair</label>
+            <button id="sliceReset" class="btn small" title="Reset slice zoom / pan (mouse wheel zooms)">Reset zoom</button></div>
+        </div>
+        <div class="lv-field" id="colorlbl"><span>Surface</span><input id="color" type="color" value="#dcdcdc" title="Surface / volume color" /></div>
+        <div class="lv-field"><span>Background</span><input id="bg" type="color" value="#040610" title="Background color" /></div>
+      </div>
+
+      <div class="lv-body" data-panel="export">
+        <h4>Images</h4>
+        <div class="lv-field"><span>Scale</span>
+          <select id="dpi" title="Image scale / DPI">
+            <option value="1">1×</option>
+            <option value="2" selected>2×</option>
+            <option value="3">3×</option>
+            <option value="4">4×</option>
+          </select>
+          <label class="dens-check"><input id="transparent" type="checkbox" /> transparent</label></div>
+        <div class="lv-exp">
+          <div>Landscape<small>the latent space as shown, with its colour bar</small></div><button id="saveLand" class="btn small">PNG</button>
+          <div>Map<small>the decoded map as shown</small></div><button id="saveMap" class="btn small">PNG</button>
+        </div>
+        <h4>Data</h4>
+        <div class="lv-exp">
+          <div>Current map<small>the selected state as a volume</small></div><button id="mrc" class="btn small">.mrc</button>
+          <div>Morph movie<small>records the path in the timeline as .webm</small></div><button id="recordExp" class="btn small">● Record</button>
+        </div>
+        <div class="lv-group" id="saveRow" style="display:none">
+          <h4>Layers to the project</h4>
+          <div class="lv-field"><span>Format</span><select id="saveFmt"><option value="xmd">.xmd</option><option value="star">.star</option><option value="cs">.cs</option></select>
+            <button id="saveAll" class="btn small" title="Save every layer (metadata + average volume) to the project">Save all</button></div>
+        </div>
+      </div>
+    </aside>
+
+    <nav class="lv-tabs" id="tabs" aria-label="Panels">
+      <button type="button" class="lv-tab" data-panel="layers"><svg viewBox="0 0 20 20"><path d="M10 3l7 4-7 4-7-4z"/><path d="M3 11l7 4 7-4"/></svg>Layers</button>
+      <button type="button" class="lv-tab" data-panel="cluster"><svg viewBox="0 0 20 20"><circle cx="6" cy="6" r="2.3"/><circle cx="14" cy="8" r="2.3"/><circle cx="8" cy="14" r="2.3"/></svg>Cluster</button>
+      <button type="button" class="lv-tab" data-panel="filter" id="outBtn" title="Drop outlying states and refit the landscape without them"><svg viewBox="0 0 20 20"><path d="M3 4h14l-5.5 6.5V16l-3-1.5v-4z"/></svg>Filter<span id="outBtnState" class="lv-badge"></span></button>
+      <button type="button" class="lv-tab" data-panel="display"><svg viewBox="0 0 20 20"><path d="M3 6h14M3 14h14"/><circle cx="7" cy="6" r="2"/><circle cx="13" cy="14" r="2"/></svg>Display</button>
+      <button type="button" class="lv-tab" data-panel="export"><svg viewBox="0 0 20 20"><path d="M10 3v9M6.5 8.5L10 12l3.5-3.5M4 16h12"/></svg>Export</button>
+    </nav>
   </main>
+
+  <!-- The timeline: shown only while there is a path to play. -->
+  <div class="morph-bar" id="morphBar">
+    <button id="play" class="btn" disabled>▶ Play</button>
+    <button id="stop" class="btn" disabled title="Stop and rewind to the start">■ Stop</button>
+    <span class="lv-pathlabel"><button id="pathToggle" class="iconbtn" title="Show / hide the full path" style="display:none">▸</button> <span id="morphto" class="mono">—</span></span>
+    <button id="rewalk" class="btn small" title="Draw a different random walk through this layer" style="display:none">↻ new walk</button>
+    <input id="scrub" class="scrub" type="range" min="0" max="0" value="0" step="1" disabled title="Scrub through the morph / series" />
+    <span id="framelbl" class="muted small mono">—</span>
+    <label class="muted">frames/seg <input id="frames" type="number" min="4" max="120" value="36" /></label>
+    <label class="muted">speed <input id="speed" type="range" min="2" max="200" value="60" title="Playback speed — frames advanced per second. Above 30 it skips frames so long morphs traverse faster." /></label>
+    <button id="record" class="btn" disabled title="Record the morph as a .webm video">● Record</button>
+    <button id="clearpath" class="iconbtn" title="Clear the morph path">✕</button>
+  </div>
+
+  <footer class="lv-statusbar"><span id="status" class="status" title="">Loading…</span></footer>
 
   <script type="module" src="./app.js"></script>
 </body>

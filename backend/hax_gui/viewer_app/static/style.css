@@ -30,8 +30,6 @@
 :root[data-theme="light"] #scatter,
 :root[data-theme="light"] #scatter3d { background: radial-gradient(120% 120% at 50% 0%, rgba(13,148,136,0.08), transparent 60%); }
 :root[data-theme="light"] #gl { background: #e7ecf3; }
-/* the layers rail hardcodes a dark navy fill; make it follow the theme */
-:root[data-theme="light"] .layers { background: rgba(226, 232, 240, 0.55); }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body {
@@ -66,11 +64,7 @@ body {
 .divider:hover, .divider.dragging { background: var(--accent); }
 .rail-resize { flex: 0 0 5px; cursor: col-resize; background: transparent; transition: background .12s; }
 .rail-resize:hover, .rail-resize.dragging { background: var(--accent); }
-.layers.collapsed + .rail-resize { display: none; }
 
-/* stacked header: title line + a wrapping toolbar (never overlaps the canvas) */
-.pane-head { display: flex; flex-direction: column; gap: 7px; padding: 8px 12px; border-bottom: 1px solid var(--border); flex-shrink: 0; background: var(--panel); }
-.pane-title { font-size: 13px; color: var(--text); }
 .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
 .toolbar label { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; }
 .toolbar select, .ctrls select {
@@ -202,12 +196,7 @@ input[type="color"] { width: 26px; height: 22px; padding: 0; border: 1px solid v
 .dlg-err { color: var(--err); font-size: 12px; min-height: 16px; }
 .dlg-foot { display: flex; justify-content: flex-end; gap: 8px; }
 
-/* ── pane body: layers rail + canvas ── */
-.pane-body { flex: 1; display: flex; min-height: 0; min-width: 0; }
-.layers { width: 196px; flex-shrink: 0; border-right: 1px solid var(--border); background: rgba(15, 23, 42, 0.55); display: flex; flex-direction: column; min-height: 0; }
-.layers.collapsed { display: none; }
-.layers-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; row-gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--border); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); flex-shrink: 0; }
-.layers-head #toggleAllLayers { font-size: 15px; margin-right: auto; }
+/* ── layers ── */
 .layer-list { list-style: none; margin: 0; padding: 6px; display: flex; flex-direction: column; gap: 5px; overflow: auto; }
 .layer-item { display: flex; align-items: center; gap: 6px; padding: 5px 6px; border: 1px solid var(--border); border-radius: 7px; font-size: 12px; background: var(--panel); }
 .layer-item .swatch { width: 13px; height: 13px; border-radius: 3px; flex-shrink: 0; border: 1px solid rgba(255,255,255,0.15); padding: 0; cursor: pointer; }
@@ -219,19 +208,6 @@ input[type="color"] { width: 26px; height: 22px; padding: 0; border: 1px solid v
 .layer-item.path { border-style: dashed; }
 .layer-item.editing { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .layers-hint { padding: 10px; line-height: 1.5; }
-.cluster-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 7px 10px; border-bottom: 1px solid var(--border); font-size: 12px; color: var(--muted); }
-.cluster-row label { display: inline-flex; align-items: center; gap: 5px; }
-.cluster-row input[type="number"] { width: 48px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 2px 5px; }
-.cluster-row select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 2px 4px; font-size: 12px; }
-.cluster-row .btn { white-space: nowrap; }
-.cluster-row .btn:first-of-type { margin-left: auto; }
-/* the layer bulk-action row keeps its controls grouped left (not pushed apart) */
-.layer-sel-row .btn:first-of-type { margin-left: 0; }
-.layer-sel-row label { cursor: pointer; }
-.layer-item .lsel { flex-shrink: 0; margin: 0; cursor: pointer; }
-/* a layer inside the active pick scope reads brighter than the rest */
-.layer-item.in-scope { border-color: var(--accent); }
-
 /* ── canvas area ── */
 .canvas-wrap { flex: 1; position: relative; min-width: 0; min-height: 0; }
 .canvas-wrap > canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
@@ -279,9 +255,8 @@ input[type="color"] { width: 26px; height: 22px; padding: 0; border: 1px solid v
 
 @media (max-width: 820px) {
   .split { flex-direction: column; }
-  .pane { flex: 1 1 0; border-bottom: 1px solid var(--border); }
-  .divider { display: none; }
-  .layers { width: 150px; }
+  .split > .pane { flex: 1 1 0; border-bottom: 1px solid var(--border); }
+  .split > .divider { display: none; }
 }
 
 /* ══════════════ metadata (.xmd/.star/.cs) viewer ══════════════ */
@@ -530,3 +505,124 @@ input[type="color"] { width: 26px; height: 22px; padding: 0; border: 1px solid v
 .hist-opt { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; opacity: 0.85; white-space: nowrap; }
 .viewbtns { display: inline-flex; gap: 2px; }
 .viewbtns .btn { padding: 2px 7px; }
+
+/* ══════════════ landscape viewer layout (body.lv) ══════════════
+   Two full-height views and one panel. The panel is opened from the tab strip on the
+   right; the tools that act on a view float on that view; the timeline exists only while
+   there is a path to play. */
+.lv .topbar { min-height: 42px; padding: 5px 12px; flex-wrap: nowrap; }
+.lv .brand { overflow: hidden; white-space: nowrap; }
+.lv .brand #meta { overflow: hidden; text-overflow: ellipsis; }
+.lv .topright { flex-wrap: nowrap; flex-shrink: 0; }
+.lv-main { flex: 1; display: flex; min-height: 0; min-width: 0; position: relative; }
+.lv-main > .pane { min-width: 160px; }
+.lv-main > .divider { display: block; }
+.lv-main.panel-off > .lv-panel, .lv-main.panel-off > .rail-resize { display: none; }
+
+/* controls floating on a view: the row lets clicks through, its chips take them */
+.lv-float { position: absolute; z-index: 5; display: flex; align-items: center; gap: 6px; pointer-events: none; }
+.lv-float > * { pointer-events: auto; }
+.lv-chips { top: 8px; left: 8px; right: 8px; flex-wrap: wrap; align-items: flex-start; }
+.lv-topright { top: 8px; right: 8px; }
+.lv-tools { top: 50%; left: 8px; transform: translateY(-50%); }
+.lv .layer-item .swatch { appearance: none; -webkit-appearance: none; background: none; }
+.lv .layer-item .swatch::-webkit-color-swatch-wrapper { padding: 0; }
+.lv .layer-item .swatch::-webkit-color-swatch { border: 0; border-radius: 2px; }
+.lv .layer-item .swatch::-moz-color-swatch { border: 0; border-radius: 2px; }
+.lv-hintrow { left: 8px; right: 8px; bottom: 8px; justify-content: flex-end; flex-wrap: wrap-reverse; }
+.lv-glass {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 7px; min-height: 28px;
+  border: 1px solid var(--border); border-radius: 8px; font-size: 12px; color: var(--muted);
+  background: color-mix(in srgb, var(--panel) 90%, transparent);
+}
+.lv-glass label { display: inline-flex; align-items: center; gap: 4px; }
+.lv-glass select { background: transparent; color: var(--text); border: 0; border-radius: 5px; padding: 2px; font-size: 12px; max-width: 150px; }
+.lv-glass select option { background: var(--panel); color: var(--text); }
+.lv-glass #k { width: 70px; }
+.lv-glass.mono { color: var(--text); }
+.lv-hint { max-width: 100%; }
+.lv-seg { padding: 2px; gap: 1px; }
+.lv-seg button { border: 0; background: none; color: var(--muted); padding: 3px 9px; border-radius: 6px; font: inherit; cursor: pointer; }
+.lv-seg button:hover { color: var(--text); }
+.lv-seg button.on, .lv-seg button.active { background: rgba(45, 212, 191, 0.14); color: var(--accent); font-weight: 600; }
+.lv-tools .lv-glass { flex-direction: column; padding: 3px; gap: 2px; }
+.lv-tool { width: 32px; height: 32px; display: grid; place-items: center; border: 0; background: none; color: var(--muted); border-radius: 6px; cursor: pointer; }
+.lv-tool:hover { color: var(--text); background: rgba(148, 163, 184, 0.14); }
+.lv-tool.active, .lv-tool.active:hover { background: var(--accent-strong); color: var(--on-accent); }
+.lv-tool svg, .lv-tab svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+/* the density slices have no states to pick, lasso or draw through */
+.lv #landWrap.slices-on .lv-tools, .lv #landWrap.slices-on .lv-hintrow { display: none; }
+.lv .canvas-wrap > .slices { padding-top: 44px; }
+
+/* the contour strip floats on the map it contours */
+.lv .hist-strip {
+  position: absolute; left: 8px; right: 8px; bottom: 8px; z-index: 5; height: 46px; padding: 3px 9px;
+  border: 1px solid var(--border); border-radius: 8px; background: color-mix(in srgb, var(--panel) 90%, transparent);
+}
+.lv .hist-strip #hist { height: 38px; }
+
+/* ── panel + tab strip ── */
+.lv-panel { width: 300px; flex: 0 0 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--border); background: var(--panel); z-index: 10; }
+.lv-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 10px 6px 12px; font-size: 13px; font-weight: 600; flex-shrink: 0; }
+.lv-body { display: none; flex: 1; min-height: 0; flex-direction: column; gap: 9px; padding: 4px 12px 12px; overflow-y: auto; overscroll-behavior: contain; font-size: 12px; }
+.lv-body.on { display: flex; }
+.lv-body h4 { margin: 6px 0 0; font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); font-weight: 500; }
+.lv-body .dens-sep { width: 100%; margin: 2px 0; }
+.lv-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.lv-row #toggleAllLayers { margin-left: auto; font-size: 15px; }
+.lv-group { display: flex; flex-direction: column; gap: 9px; }
+.lv-field { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.lv-field > span:first-child { width: 84px; flex: none; }
+.lv-field select, .lv-field input[type="number"] { flex: 1; min-width: 0; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 3px 6px; font-size: 12px; }
+.lv-field input[type="range"] { flex: 1; min-width: 0; width: auto; }
+.lv-note { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
+.lv-exp { display: grid; grid-template-columns: 1fr auto; gap: 8px 10px; align-items: center; }
+.lv-exp small { display: block; color: var(--muted); font-size: 11px; }
+.lv-tabs { flex: 0 0 58px; display: flex; flex-direction: column; gap: 2px; padding: 6px 4px; border-left: 1px solid var(--border); background: var(--panel); z-index: 11; }
+.lv-tab { position: relative; display: grid; justify-items: center; gap: 2px; border: 1px solid transparent; background: none; color: var(--muted); font: inherit; font-size: 10.5px; padding: 6px 2px 4px; border-radius: 7px; cursor: pointer; }
+.lv-tab:hover { background: rgba(148, 163, 184, 0.12); color: var(--text); }
+.lv-tab.on { background: rgba(45, 212, 191, 0.12); color: var(--accent); font-weight: 600; }
+.lv-badge { position: absolute; top: 1px; right: 2px; font-family: ui-monospace, Menlo, monospace; font-size: 9.5px; color: var(--warn); }
+.lv-badge:empty { display: none; }
+
+/* layer rows: selected by a click, acted on from the row menu or a right-click */
+.lv .layer-list { padding: 0; overflow: visible; gap: 4px; }
+.lv .layer-item { cursor: default; user-select: none; }
+.lv .layer-item .lname { white-space: normal; overflow-wrap: anywhere; cursor: default; }
+.lv .layer-item.sel { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); }
+.lv .layers-hint { padding: 12px; border: 1px dashed var(--border); border-radius: 8px; text-align: center; }
+
+/* context menu (states in the landscape, layers in the list) */
+.ctx-menu { position: fixed; z-index: 70; min-width: 220px; max-width: calc(100vw - 12px); background: var(--panel); border: 1px solid var(--border); border-radius: 9px; padding: 5px; box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45); font-size: 12.5px; }
+.ctx-menu button { display: block; width: 100%; text-align: left; background: none; border: 0; border-radius: 6px; padding: 6px 9px; color: var(--text); font: inherit; cursor: pointer; }
+.ctx-menu button:hover:not(:disabled) { background: rgba(45, 212, 191, 0.12); }
+.ctx-menu button:disabled { opacity: 0.45; cursor: default; }
+.ctx-menu button.danger { color: var(--err); }
+.ctx-menu button small { display: block; color: var(--muted); font-size: 11px; }
+.ctx-menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 2px; }
+
+/* ── timeline + status line ── */
+.lv .morph-bar { display: none; font-size: 12px; padding: 5px 12px; min-height: 0; }
+.lv .morph-bar.on { display: flex; }
+.lv-pathlabel { flex: 1 1 180px; min-width: 0; }
+.lv .morph-bar #speed { width: 76px; }
+.lv-statusbar { flex-shrink: 0; min-width: 0; padding: 4px 12px; border-top: 1px solid var(--border); background: var(--panel); }
+.lv-statusbar .status { display: block; max-width: none; font-size: 12px; }
+
+/* medium: the panel floats over the map instead of taking a column */
+@media (max-width: 1160px) {
+  .lv-panel { position: absolute; top: 0; bottom: 0; right: 58px; width: min(300px, calc(100% - 58px)) !important; box-shadow: -14px 0 34px rgba(0, 0, 0, 0.35); }
+  .lv-main > .rail-resize { display: none; }
+}
+/* narrow: the views stack, the tabs become a bottom bar, the panel a sheet above it */
+@media (max-width: 700px) {
+  .lv-main { flex-direction: column; }
+  .lv-main > .pane { flex: 1 1 0 !important; min-width: 0; border-bottom: 0; }
+  .lv-main > .pane + .divider { display: none; }
+  .lv-main > #volPane { border-top: 1px solid var(--border); }
+  .lv-tabs { flex: 0 0 auto; flex-direction: row; border-left: 0; border-top: 1px solid var(--border); padding: 4px 6px; }
+  .lv-tab { flex: 1; }
+  .lv-panel { left: 0; right: 0; top: auto; bottom: 50px; width: auto !important; max-height: 68%; border-left: 0; border-top: 1px solid var(--border); border-radius: 12px 12px 0 0; }
+  .lv .brand #meta { display: none; }
+  .lv .sess-name { max-width: 12ch; }
+}

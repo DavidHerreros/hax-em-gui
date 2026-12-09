@@ -31,7 +31,7 @@ let renderer, scatter, cloud = null, hist;
 let L = null, umapData = null, points3 = [];
 const clusterCache = {};
 const state = { embedding: "pca", dims: 2, x: 0, y: 1, z: 2, colorBy: "none", k: 5, densBandwidth: 6, densIntensity: 0.3, densMap: "inferno",
-  densStyle: "shells", densGamma: 1.4, densLevels: [25, 50, 75, 90], densShade: true, densFog: true, densCbar: true, current: -1, path: [], selection: [], sigma: 2.5, refMass: -1, render: "surface", vGamma: 1.4, vBright: 1.2, timeline: [], frame: 0, fps: 60, pointAlpha: 1, pathExpanded: false, smooth: 6, pickRestrict: false,
+  densStyle: "shells", densGamma: 1.4, densLevels: [25, 50, 75, 90], densShade: true, densFog: true, densCbar: true, current: -1, path: [], selection: [], sigma: 2.5, refMass: -1, render: "surface", vGamma: 1.4, vBright: 1.2, timeline: [], frame: 0, fps: 60, pointAlpha: 1, pathExpanded: false, smooth: 6,
   // outlier filter: same defaults as `filter_latents` (--thr 1.0, --n_neighbours 10)
   zThr: 1, zK: 10, zMode: "dim" };
 // `state.fps` is the *motion* rate: timeline frames advanced per second. We render
@@ -80,8 +80,11 @@ const DRAG_R = 12;   // px: grab radius for a waypoint / control handle
 let editCurve = null;   // the curve layer currently being edited (control-point handles shown)
 // orbit-while-editing (3D): an empty-space drag rotates the camera instead of editing
 let orbiting = false, orbMoved = false, orbX = 0, orbY = 0, orbDownX = 0, orbDownY = 0;
-const layers = [];   // { name, color(hex), indices[], visible, kind? }  (kind 'path' = ordered morph path)
+const layers = [];   // { name, color(hex), indices[], visible, selected, kind? }  (kind 'path' = ordered morph path)
 let layerSeq = 0;
+let layerAnchor = -1;            // the row a shift-click extends the layer selection from
+const centroidSel = new Set();   // selected centers (virtual indices; state.selection holds real states only)
+let focusArea = "points";        // what Delete acts on: the side touched last, "points" or "layers"
 let editingPathLayer = null;   // the path layer currently being edited (shift-click add/remove)
 // KMeans centroids: virtual indices >= L.n, with per-embedding coords + a per-centroid color
 let indexColor = {};     // index -> hex (decoded maps of these indices are auto-colored)
@@ -170,11 +173,13 @@ async function boot() {
   setupLasso();
   setupResizers();
   setupSession();
+  setupPanel();
+  setupMenus();
   fetchExportInfo();
   renderLayers();
   updatePoints();
   applyColor();
-  status("Click a point to decode · shift-click to build a morph path · ▱ Lasso to select.");
+  status("Click a state to decode it · Ctrl-click adds to the selection · right-click for actions.");
   if (opened && opened.state) await restoreSession(opened);
   else if (L.n > 0) { scatter.select(0); onSelect(0, {}); }
   if (openError) status(openError, "err");
@@ -202,7 +207,7 @@ function applyClusterLimit() {
 function populateClusterPcs() {
   const sel = $("clusterPc"), keep = sel.value;
   const opts = [];
-  for (let i = 0; i < L.pca_k; i++) opts.push(`<option value="${i}" title="${pcLabel(i)}">${i + 1}</option>`);
+  for (let i = 0; i < L.pca_k; i++) opts.push(`<option value="${i}">${pcLabel(i)}</option>`);
   sel.innerHTML = opts.join("");
   sel.value = +keep < L.pca_k ? (keep || "0") : "0";
 }
@@ -213,6 +218,9 @@ function syncClusterMethod() {
   $("clusterSeedBtn").title = pca
     ? "Seeding applies to K-Means only"
     : "Use your shift-clicked states as the initial cluster centers (k = their count)";
+  $("clusterNote").textContent = pca
+    ? "Even slices along one component, between its 1st and 99th percentile; the tails join the end bins. The centers layer holds one generated state per bin, on that component's axis."
+    : "K-Means on the latent coordinates. Each cluster becomes a layer, plus one layer with the centroids.";
 }
 
 // Populate the X/Y/Z selectors for the active embedding (PCA / UMAP / latent),
@@ -239,6 +247,13 @@ function wireControls() {
     updatePoints(); applyColor(); syncSelection();   // re-apply color so 2D↔3D keeps density/cluster/layers
     syncDensityPanel();   // the style list is a 3D control; say so when the pane is flat
   });
+  $("dims").addEventListener("change", syncDimsSeg);   // after the handler above, so it reads the settled value
+  $("dimsSeg").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-dims]");
+    if (!b) return;
+    if (landView === "slices") setLandView("points");
+    if ($("dims").value !== b.dataset.dims) { $("dims").value = b.dataset.dims; $("dims").dispatchEvent(new Event("change")); }
+  });
   $("zaxis").addEventListener("change", (e) => { state.z = +e.target.value; updatePoints(); if (landView === "slices") loadLandSlices(); });
   $("embed").addEventListener("change", async (e) => {
     state.embedding = e.target.value;
@@ -258,28 +273,36 @@ function wireControls() {
   $("lassoBtn").addEventListener("click", () => setLassoArmed(!lassoArmed));
   $("landSlicesBtn").addEventListener("click", () => setLandView(landView === "slices" ? "points" : "slices"));
   $("drawBtn").addEventListener("click", () => setPathDrawArmed(!pathDrawArmed));
-  $("layersBtn").addEventListener("click", () => {
-    const collapsed = $("layersRail").classList.toggle("collapsed");
-    $("layersBtn").classList.toggle("active", !collapsed);
+  $("pickBtn").addEventListener("click", () => { setLassoArmed(false); setPathDrawArmed(false); });
+  // Each button does its job when there is something to do it on, and otherwise hands over
+  // the tool that makes it.
+  $("addLayer").addEventListener("click", () => {
+    if (state.selection.length) { addLayerFromSelection(); return; }
+    setLassoArmed(true);
+    status("Drag around the states for the layer, then press “+ Layer from selection” again or right-click them.");
   });
-  $("addLayer").addEventListener("click", addLayerFromSelection);
-  $("addPath").addEventListener("click", makePathLayer);
-  // ---- layer visibility: show/hide all + bulk on the checked subset ----
+  $("addPath").addEventListener("click", () => {
+    if (trajectory().length >= 2) { makePathLayer(); return; }
+    setPathDrawArmed(true);
+    status("Click states in order to lay the path (or drag to draw a curve), then press “+ Path” again.");
+  });
   $("toggleAllLayers").addEventListener("click", toggleAllLayers);
-  $("selAllLayers").addEventListener("change", (e) => { layers.forEach((l) => (l.selected = e.target.checked)); renderLayers(); });
-  $("showSelLayers").addEventListener("click", () => setCheckedVisible(true));
-  $("hideSelLayers").addEventListener("click", () => setCheckedVisible(false));
-  $("pickRestrict").addEventListener("change", (e) => {
-    state.pickRestrict = e.target.checked;
-    renderLayers();
-    status(state.pickRestrict ? pickScopeMsg() : "Picking any point again.");
+  $("layerList").addEventListener("dblclick", (e) => {
+    const li = e.target.closest(".layer-item");
+    if (li && e.target.closest(".lname") && layers[+li.dataset.i]) renameLayer(layers[+li.dataset.i]);
   });
+  // a click on the empty part of the list releases the layers
+  document.querySelector('.lv-body[data-panel="layers"]').addEventListener("click", (e) => {
+    if ((e.target === e.currentTarget || e.target.id === "layerList") && checkedLayers().length) selectLayers([]);
+  });
+  $("selChip").addEventListener("click", (e) => { const r = e.currentTarget.getBoundingClientRect(); focusArea = "points"; pointsMenu(r.left, r.top - 4, true); });
+  $("recordExp").addEventListener("click", recordSeries);
   $("clusterBtn").addEventListener("click", () => computeClusters());
   $("clusterMethod").addEventListener("change", syncClusterMethod);
+  syncClusterMethod();
   $("rewalk").addEventListener("click", () => { if (seriesNote && layers.includes(seriesNote.ly)) playLayerSeries(seriesNote.ly); });
   $("clusterSeedBtn").addEventListener("click", clusterFromPicks);
   $("saveAll").addEventListener("click", saveAllLayers);
-  $("layersBtn").classList.add("active");   // rail visible by default
   $("k").addEventListener("input", (e) => { $("kval").textContent = e.target.value; });
   $("k").addEventListener("change", (e) => { state.k = +e.target.value; if (state.colorBy === "cluster") applyColor(); });
   $("ptsalpha").addEventListener("input", (e) => { state.pointAlpha = +e.target.value; scatter.setPointAlpha(state.pointAlpha); if (cloud) cloud.setPointAlpha(state.pointAlpha); });
@@ -363,11 +386,12 @@ function wireControls() {
 // Save the current morph path ([current, ...path]) as an editable path layer.
 function makePathLayer() {
   const traj = [state.current, ...state.path].filter((v) => v >= 0);
-  if (traj.length < 2) { status("Build a morph path first (shift-click states), then “+ path”.", "warn"); return; }
+  if (traj.length < 2) { status("Build a morph path first (shift-click states, or click them with the path tool).", "warn"); return; }
   layerSeq += 1;
   const ly = { name: `Path ${layers.length + 1}`, color: clusterColor(layerSeq - 1), indices: [...traj], visible: true, kind: "path" };
   layers.push(ly);
   renderLayers();
+  showPanel("layers");
   status(`Saved “${ly.name}” (${traj.length} waypoints). Press ✎ on it to edit, ▶ to morph along it.`);
 }
 // Load a path layer into the live morph path for editing (toggle off to finish).
@@ -703,6 +727,8 @@ function updatePathLabel() {
   const traj = trajectory();
   if (seriesNote && (seriesNote.key !== traj.join(",") || !layers.includes(seriesNote.ly))) seriesNote = null;
   $("rewalk").style.display = seriesNote ? "" : "none";
+  // The timeline is there only while there is a path to play.
+  if ($("morphBar").classList.contains("on") !== traj.length > 1) { $("morphBar").classList.toggle("on", traj.length > 1); relayout(); }
   const long = !seriesNote && traj.length > 6;
   $("pathToggle").style.display = long ? "" : "none";
   $("pathToggle").textContent = state.pathExpanded ? "▾" : "▸";
@@ -827,12 +853,17 @@ async function applyColor() {
         pushDensityParams();
       });
     } else {
-      cloud.setColors(computeColors(labels));
+      const cols = computeColors(labels), scope = pickScopeSet();
+      if (scope) for (let i = 0; i < L.n; i++) if (!scope.has(i)) { cols[i * 3] = 0.19; cols[i * 3 + 1] = 0.22; cols[i * 3 + 2] = 0.28; }
+      cloud.setColors(cols);
     }
     cloud.showDensity(dens);
     drawDensityBar();
     return;
   }
+  // With layers selected only their states can be picked, so the rest steps back.
+  const scope = state.colorBy === "density" ? null : pickScopeSet();
+  if (scope) { scatter.setDensity(false); scatter.setLabels(null); scatter.setPointColors(scopedColorsCSS(labels, scope)); return; }
   if (state.colorBy === "layers") { scatter.setDensity(false); scatter.setLabels(null); scatter.setPointColors(layerColorsCSS()); return; }
   scatter.setPointColors(null);
   if (state.colorBy === "density") { scatter.setLabels(null); scatter.setDensityBandwidth(state.densBandwidth); scatter.setDensity(true); return; }
@@ -1108,12 +1139,6 @@ function setupOutlierPanel() {
     applyZThreshold(dragging);
   }, { keep: "below" });
 
-  const pop = $("outPop");
-  $("outBtn").addEventListener("click", (e) => { e.stopPropagation(); openOutlierPanel(pop.dataset.open !== "true"); });
-  pop.addEventListener("click", (e) => e.stopPropagation());
-  document.addEventListener("click", () => openOutlierPanel(false));
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") openOutlierPanel(false); });
-
   $("zthr").addEventListener("input", (e) => {
     state.zThr = +e.target.value;
     zHist.setLevel(state.zThr);       // the histogram line is the same threshold
@@ -1138,6 +1163,7 @@ function setupOutlierPanel() {
   $("zReset").addEventListener("click", () => commitFilter(null));
 }
 
+// Called by showPanel as the Filter tab is shown and left.
 // Opening the panel turns the preview on, and closing it turns the preview off — the
 // marking is a thing you do *while* choosing a threshold, so it has no reason to outlive
 // the panel, and it composes with whatever the `color` select is set to instead of
@@ -1153,11 +1179,9 @@ async function openOutlierPanel(on) {
     if (was) applyColor();          // drop the preview colours
     return;
   }
-  const r = $("outBtn").getBoundingClientRect();
-  pop.style.maxHeight = Math.max(200, window.innerHeight - r.bottom - 28) + "px";
   // A canvas inside a display:none panel has no size, so anything drawn into it while the
-  // panel was shut went nowhere. The line above has already forced layout, so by here the
-  // canvas has its real width and a redraw lands.
+  // panel was shut went nowhere. Reading the box forces layout, so the redraw lands.
+  void pop.offsetWidth;
   if (zHist) zHist.setLevel(state.zThr);
   syncOutlierPanel();
   if (!was && await ensureZScores()) { syncOutlierPanel(); applyColor(); }
@@ -1258,7 +1282,7 @@ async function reloadLandscape(oldRows) {
   zData = null; zInflight = null;   // z-scores are re-derived from the states that survived
   invalidateDensity();
   clearFrameCache();                // cached volumes were keyed on the old numbering
-  centroidVecs = {}; indexColor = {}; clusterQuery = null;
+  centroidVecs = {}; indexColor = {}; clusterQuery = null; centroidSel.clear();
 
   // old state index -> new one, via the original particle each one is. Layers and the
   // morph path are real work; losing them to a renumbering would make filtering something
@@ -1306,7 +1330,7 @@ async function reloadLandscape(oldRows) {
 function updateMetaLabel() {
   const base = L.filtered ? `${L.n} of ${L.n_all} states` : `${L.n} states`;
   $("meta").textContent = `${base} · latent dim ${L.dims}`;
-  $("outBtnState").textContent = L.filtered ? ` · ${L.n_all - L.n} cut` : "";
+  $("outBtnState").textContent = L.filtered ? `−${L.n_all - L.n}` : "";
   $("outBtn").classList.toggle("filtered", !!L.filtered);
   $("zReset").style.display = L.filtered ? "" : "none";
 }
@@ -1450,6 +1474,13 @@ function layerColorsCSS() {
   return out;
 }
 
+function scopedColorsCSS(labels, scope) {
+  const base = state.colorBy === "layers" ? layerColorsCSS() : null;
+  const out = new Array(L.n);
+  for (let i = 0; i < L.n; i++) out[i] = !scope.has(i) ? Z_CUT_CSS.dim : base ? base[i] : labels ? clusterColor(labels[i]) : Z_KEEP_CSS;
+  return out;
+}
+
 // Draw the visible Centroids layer's points as ringed markers. Centroids are virtual
 // states (index >= L.n) that live off the base cloud, so they are never part of the
 // scatter/cloud point set — we project their stored coords onto the active view and
@@ -1491,15 +1522,16 @@ function syncCentroidOverlay() {
   const proj = land.projectData(idxs.map((i) => axesOf(cc[i])));
   for (let k = 0; k < proj.length; k++) {
     const p = proj[k];
-    if (p) drawCentroidMarker(centroidCtx, p[0], p[1], indexColor[idxs[k]] || cen.color || "#ffffff", idxs[k] === state.current);
+    if (p) drawCentroidMarker(centroidCtx, p[0], p[1], indexColor[idxs[k]] || cen.color || "#ffffff", idxs[k] === state.current, centroidSel.has(idxs[k]));
   }
 }
-function drawCentroidMarker(ctx, x, y, hex, current) {
+function drawCentroidMarker(ctx, x, y, hex, current, picked) {
   const rad = current ? 8 : 6;
   ctx.beginPath(); ctx.arc(x, y, rad, 0, Math.PI * 2); ctx.fillStyle = hex; ctx.fill();
   ctx.lineWidth = 3; ctx.strokeStyle = "rgba(15,23,42,0.85)"; ctx.stroke();     // dark halo reads on light bg
   ctx.beginPath(); ctx.arc(x, y, rad, 0, Math.PI * 2); ctx.lineWidth = 1.5; ctx.strokeStyle = "rgba(255,255,255,0.95)"; ctx.stroke();
   if (current) { ctx.beginPath(); ctx.arc(x, y, rad + 4, 0, Math.PI * 2); ctx.lineWidth = 2; ctx.strokeStyle = "#2dd4bf"; ctx.stroke(); }   // selection halo
+  if (picked) { ctx.beginPath(); ctx.arc(x, y, rad + 8, 0, Math.PI * 2); ctx.setLineDash([3, 3]); ctx.lineWidth = 1.5; ctx.strokeStyle = "#f472b6"; ctx.stroke(); ctx.setLineDash([]); }
 }
 
 // One kernel-density estimate, shared by everything that needs it.
@@ -1696,6 +1728,7 @@ async function onSelect(i, opts) {
   if (opts.cx != null) {
     i = resolvePick(i, opts.cx, opts.cy);
     if (i < 0) return;
+    focusArea = "points";
   }
   if (playing) setPlaying(false);              // editing the path stops playback
   hidePathPicks = false;                       // manual interaction -> show path picks again
@@ -1715,6 +1748,7 @@ async function onSelect(i, opts) {
     syncSelection(); updatePathLabel();
     return;
   }
+  if (opts.cx != null) pickSelect(i, opts.ctrl);
   state.current = i;
   if (editingPathLayer) { editingPathLayer.indices = [state.current, ...state.path].filter((v) => v >= 0); renderLayers(); if (state.colorBy === "layers") applyColor(); }
   syncSelection(); updatePathLabel(); $("sel").textContent = `state #${i}`;
@@ -1908,6 +1942,8 @@ function setLandView(mode) {
   landView = mode === "slices" ? "slices" : "points";
   const on = landView === "slices";
   $("landSlicesBtn").classList.toggle("active", on);
+  $("landWrap").classList.toggle("slices-on", on);
+  syncDimsSeg();
   const is3 = is3d();
   $("scatter").style.display = on ? "none" : (is3 ? "none" : "");
   $("scatter3d").style.display = on ? "none" : (is3 ? "" : "none");
@@ -2517,18 +2553,18 @@ async function recordSeries() {
 
 // ---- resizable panels (drag the divider between panes / the layers-rail edge) ----
 function setupResizers() {
-  const split = $("paneDivider").parentElement;
+  const main = $("lvMain");
   dragHandle($("paneDivider"), (e) => {
-    const r = split.getBoundingClientRect();
-    const w = Math.max(200, Math.min(r.width - 220, e.clientX - r.left));
-    $("landPane").style.flex = `0 0 ${w}px`;
+    const left = main.getBoundingClientRect().left;
+    const room = $("volPane").getBoundingClientRect().right - left;
+    $("landPane").style.flex = `0 0 ${Math.max(200, Math.min(room - 220, e.clientX - left))}px`;
   });
   dragHandle($("railResize"), (e) => {
-    const rail = $("layersRail");
-    const w = Math.max(120, Math.min(440, e.clientX - rail.getBoundingClientRect().left));
-    rail.style.width = `${w}px`;
+    const p = $("sidePanel");
+    p.style.width = `${Math.max(220, Math.min(520, p.getBoundingClientRect().right - e.clientX))}px`;
   });
 }
+const relayout = () => window.dispatchEvent(new Event("resize"));   // the canvases size themselves on it
 function dragHandle(el, onMove) {
   let active = false;
   el.addEventListener("pointerdown", (e) => { active = true; el.classList.add("dragging"); el.setPointerCapture(e.pointerId); e.preventDefault(); });
@@ -2690,15 +2726,15 @@ function setupLasso() {
       if (traj.length >= 1) { applyTrajectory(traj, true); status(`Retraced into “${editingPathLayer.name}” (${traj.length} states).`); }
       return;
     }
-    // fresh: a tap selects a state, a real stroke draws a new free curve
-    if (tap) { const proj = activeLand().projectedPoints(); const i = nearestPointTo(pts[0][0], pts[0][1], proj); if (i >= 0) onSelect(i, { shift: e.shiftKey }); return; }
+    // fresh: a tap lays a waypoint (or lifts one), a real stroke draws a new free curve
+    if (tap) { const proj = activeLand().projectedPoints(); const i = nearestPointTo(pts[0][0], pts[0][1], proj); if (i >= 0) onSelect(i, { shift: true }); return; }
     startCurveFromStroke(pts);
   });
 }
 function commitCurve() { renderLayers(); refreshFreeCurves(); }
 const pathHexColor = () => (editCurve ? editCurve.color : editingPathLayer ? editingPathLayer.color : "#f472b6");
 function nearestPointTo(sx, sy, proj) {
-  const scope = pickScopeSet();   // Feature 3: only consider points in the checked layers
+  const scope = pickScopeSet();   // only consider points in the selected layers
   let best = -1, bestD = Infinity;
   for (let i = 0; i < proj.length; i++) { const p = proj[i]; if (!p) continue; if (scope && !scope.has(i)) continue; const dd = (p[0] - sx) ** 2 + (p[1] - sy) ** 2; if (dd < bestD) { bestD = dd; best = i; } }
   return best;
@@ -2762,13 +2798,18 @@ function drawDragPreview(traj, pos, cursor, proj) {
   }
 }
 const LASSO_RGB = { replace: "45,212,191", add: "74,222,128", remove: "248,113,113" };
-const syncOverlayArmed = () => $("lassoCanvas").classList.toggle("armed", lassoArmed || pathDrawArmed);
+function syncOverlayArmed() {
+  $("lassoCanvas").classList.toggle("armed", lassoArmed || pathDrawArmed);
+  $("pickBtn").classList.toggle("active", !lassoArmed && !pathDrawArmed);
+  syncHint();
+  if (L && checkedLayers().length) applyColor();   // the path tool lifts the selected layers' pick limit, and its dimming
+}
 function setLassoArmed(on) {
   lassoArmed = on;
   if (on && pathDrawArmed) setPathDrawArmed(false);   // tools are mutually exclusive
   syncOverlayArmed();
   $("lassoBtn").classList.toggle("active", on);
-  if (on) { sizeLasso(); status("Lasso: drag = replace · Shift = add · Alt/Ctrl = remove."); }
+  if (on) { sizeLasso(); status("Lasso: drag = replace · Shift = add · Alt/Ctrl = remove · right-click the selection for actions."); }
 }
 function setPathDrawArmed(on) {
   pathDrawArmed = on;
@@ -2782,7 +2823,7 @@ function setPathDrawArmed(on) {
   }
   syncOverlayArmed();
   $("drawBtn").classList.toggle("active", on);
-  if (on) { sizeLasso(); status(editCurve ? `Editing a curve: ${curveEditHint()}.` : editingPathLayer ? "Editing path: draw to retrace · drag a waypoint · shift-tap a state to add/remove." : "Draw a smooth curve across the landscape · it morphs by snapping to states only at play time."); }
+  if (on) { sizeLasso(); status(editCurve ? `Editing a curve: ${curveEditHint()}.` : editingPathLayer ? "Editing path: draw to retrace · drag a waypoint · shift-tap a state to add/remove." : "Click states to lay waypoints from the current state · or drag a smooth curve, which snaps to states only at play time."); }
 }
 function drawLasso() {
   const lc = $("lassoCanvas"); lctx.clearRect(0, 0, lc.clientWidth, lc.clientHeight);
@@ -2803,16 +2844,23 @@ function finishLasso() {
   const lc = $("lassoCanvas"); lctx.clearRect(0, 0, lc.clientWidth, lc.clientHeight);
   if (poly.length < 3) return;
   const proj = activeLand().projectedPoints();
-  const scope = pickScopeSet();   // Feature 3: lasso only grabs points in the checked layers
+  const scope = pickScopeSet();   // the lasso only grabs points in the selected layers
   const enclosed = [];
   for (let i = 0; i < proj.length; i++) if (proj[i] && (!scope || scope.has(i)) && pointInPoly(proj[i], poly)) enclosed.push(i);
+  // a selected centers layer is in scope too, and its markers are not part of the cloud
+  const cen = layers.find((l) => l.kind === "centroid" && l.visible && l.selected);
+  const cHit = cen ? cen.indices.filter((i) => { const p = screenPosOf(i); return p && pointInPoly(p, poly); }) : [];
+  if (lassoMode === "replace") centroidSel.clear();
+  for (const i of cHit) { if (lassoMode === "remove") centroidSel.delete(i); else centroidSel.add(i); }
+  focusArea = "points";
   let next;
   if (lassoMode === "add") { const s = new Set(state.selection); enclosed.forEach((i) => s.add(i)); next = [...s].sort((a, b) => a - b); }
   else if (lassoMode === "remove") { const s = new Set(state.selection); enclosed.forEach((i) => s.delete(i)); next = [...s]; }
   else next = enclosed;
   setSelectionState(next);
   const verb = lassoMode === "add" ? "added" : lassoMode === "remove" ? "removed" : "selected";
-  status(`${enclosed.length} ${verb} · ${next.length} in selection — “+ selection” to make a layer.`, next.length ? "" : "warn");
+  const total = next.length + centroidSel.size;
+  status(`${enclosed.length + cHit.length} ${verb} · ${total} in selection — right-click for actions.`, total ? "" : "warn");
 }
 function pointInPoly(pt, poly) {
   let inside = false;
@@ -2826,17 +2874,40 @@ function setSelectionState(idx) {
   markDirty();
   state.selection = idx;
   scatter.setSelection(idx); if (cloud) cloud.setSelection(idx);
-  $("addLayer").disabled = idx.length === 0;
+  syncCentroidOverlay();   // selected centers are ringed there
+  syncHint();
+}
+// A click also selects what it hit; with Ctrl/Cmd it joins or leaves the selection instead.
+function pickSelect(i, add) {
+  const cen = i >= L.n;
+  if (!add) { centroidSel.clear(); if (cen) centroidSel.add(i); setSelectionState(cen ? [] : [i]); return; }
+  if (cen) { if (!centroidSel.delete(i)) centroidSel.add(i); setSelectionState(state.selection); return; }
+  setSelectionState(state.selection.includes(i) ? state.selection.filter((v) => v !== i) : [...state.selection, i]);
+}
+function clearPointSelection() { centroidSel.clear(); setSelectionState([]); }
+// What the landscape's hint line says: the tool in hand, or the limit the selected layers put on it.
+function syncHint() {
+  if (!L) return;
+  const sel = checkedLayers();
+  $("hint").textContent = editCurve || editingPathLayer ? "Editing a path · ✓ on its layer to finish"
+    : pathDrawArmed ? "Click states to lay waypoints · drag to draw a curve"
+      : pickScopeSet() ? `Only ${sel.length > 1 ? `the ${sel.length} selected layers` : `“${sel[0].name}”`} can be selected · Esc releases`
+        : lassoArmed ? "Drag to select · Shift adds · Alt removes · right-click for actions"
+          : "Click decodes · Ctrl-click adds to the selection · right-click for actions";
+  const n = state.selection.length + centroidSel.size;
+  $("selChip").style.display = n ? "" : "none";
+  $("selChip").textContent = `${n.toLocaleString()} selected ⋯`;
 }
 
 // ---- layers (named index sets; can drive a volume series) ----
 function addLayerFromSelection() {
-  if (!state.selection.length) { status("Lasso-select points first.", "warn"); return; }
+  if (!state.selection.length) { status("Select states first (click, Ctrl-click or lasso).", "warn"); return; }
   layerSeq += 1;
   layers.push({ name: `Layer ${layers.length + 1}`, color: clusterColor(layerSeq - 1), indices: [...state.selection], visible: true });
-  setSelectionState([]);                       // consume the selection
+  clearPointSelection();                       // consume the selection
   $("colorby").value = "layers"; state.colorBy = "layers"; toggleColorWraps();
   renderLayers(); applyColor();
+  showPanel("layers");
   status(`Created “${layers[layers.length - 1].name}” (${layers[layers.length - 1].indices.length} states).`);
 }
 function iconBtn(txt, title, fn) {
@@ -2845,40 +2916,58 @@ function iconBtn(txt, title, fn) {
 }
 function renderLayers() {
   markDirty();   // every change to a layer ends up here
+  scopeCache = undefined;
   const ul = $("layerList"); ul.innerHTML = "";
   $("noLayers").style.display = layers.length ? "none" : "";
-  $("layerSelRow").style.display = layers.length ? "" : "none";
-  layers.forEach((ly) => {
+  layers.forEach((ly, i) => {
     const isCurve = ly.kind === "curve";
     const editing = editingPathLayer === ly || editCurve === ly;
-    const inScope = state.pickRestrict && ly.selected && ly.indices && ly.indices.length > 0;
-    const li = document.createElement("li"); li.className = "layer-item" + (ly.visible ? "" : " hidden") + (editing ? " editing" : "") + (ly.kind === "path" || isCurve ? " path" : "") + (inScope ? " in-scope" : "");
-    const chk = document.createElement("input"); chk.type = "checkbox"; chk.className = "lsel"; chk.checked = !!ly.selected; chk.title = "Select layer (bulk show / hide · pick-restrict scope)";
-    chk.addEventListener("change", () => { ly.selected = chk.checked; syncSelAll(); if (state.pickRestrict) { renderLayers(); status(pickScopeMsg()); } });
-    const eye = iconBtn(ly.visible ? "◉" : "○", "Show / hide", () => { ly.visible = !ly.visible; renderLayers(); if (state.colorBy === "layers") applyColor(); });
+    const li = document.createElement("li"); li.dataset.i = i;
+    li.className = "layer-item" + (ly.visible ? "" : " hidden") + (editing ? " editing" : "") + (ly.kind === "path" || isCurve ? " path" : "") + (ly.selected ? " sel" : "");
     const sw = document.createElement("input"); sw.type = "color"; sw.className = "swatch"; sw.value = ly.color; sw.title = "Layer color";
     sw.addEventListener("input", (e) => { ly.color = e.target.value; if (state.colorBy === "layers") applyColor(); if (isCurve) refreshFreeCurves(); if (editingPathLayer === ly) syncSelection(); });
-    const name = document.createElement("span"); name.className = "lname"; name.textContent = (ly.kind === "path" ? "↳ " : isCurve ? "∿ " : "") + ly.name; name.title = "Click to rename";
-    name.addEventListener("click", () => { const v = prompt("Layer name", ly.name); if (v) { ly.name = v.trim() || ly.name; renderLayers(); } });
-    const cnt = document.createElement("span"); cnt.className = "lcount"; cnt.textContent = `${isCurve ? ly.ctrl.length : ly.indices.length}`;
-    li.append(chk, eye, sw, name, cnt);
+    const name = document.createElement("span"); name.className = "lname"; name.textContent = (ly.kind === "path" ? "↳ " : isCurve ? "∿ " : "") + ly.name; name.title = "Double-click to rename";
+    const cnt = document.createElement("span"); cnt.className = "lcount"; cnt.textContent = `${(isCurve ? ly.ctrl.length : ly.indices.length).toLocaleString()}`;
+    const eye = iconBtn(ly.visible ? "◉" : "○", "Show / hide", () => { ly.visible = !ly.visible; renderLayers(); if (state.colorBy === "layers") applyColor(); });
+    li.append(sw, name, cnt, eye);
     if (ly.kind === "path") li.append(iconBtn(editing ? "✓" : "✎", editing ? "Finish editing this path" : "Edit waypoints (shift-click to add/remove)", () => editPathLayer(ly)));
     if (isCurve) li.append(iconBtn(editing ? "✓" : "✎", editing ? "Finish editing this curve" : "Edit the curve (drag handles · alt-click delete · tap to insert)", () => editCurveLayer(ly)));
     li.append(iconBtn("▶", isCurve ? "Morph along this curve (snaps to nearest states)" : ly.kind === "path" ? "Morph along this path" : "Morph through this layer as a volume series", () => playLayerSeries(ly)));
-    if (exportAvailable && !isCurve) li.append(iconBtn("⤓", "Save layer (metadata + average volume) to the project", () => saveLayer(ly)));
-    li.append(iconBtn("✕", "Delete layer", () => removeLayer(ly)));
+    // the row menu and a right-click act on every selected layer; one outside the selection becomes it
+    const menuAt = (x, y) => { focusArea = "layers"; if (!ly.selected) selectLayers([ly]); layerMenu(x, y); };
+    li.append(iconBtn("⋯", "Actions for the selected layers (same as a right-click)", (e) => { const r = e.currentTarget.getBoundingClientRect(); menuAt(r.left, r.bottom + 2); }));
+    li.addEventListener("click", (e) => { if (!e.target.closest("button, input")) clickLayer(ly, e); });
+    li.addEventListener("contextmenu", (e) => { e.preventDefault(); menuAt(e.clientX, e.clientY); });
     ul.appendChild(li);
   });
-  syncSelAll();
   refreshFreeCurves();
   syncCentroidOverlay();   // reflect centroid-layer visibility toggles immediately
+  syncHint();
 }
 
-// ---- bulk layer visibility + pick-scope (Features 1–3) ----
+// ---- layer selection: click · Ctrl-click toggles · Shift-click takes a range ----
 const checkedLayers = () => layers.filter((l) => l.selected);
+function selectLayers(list) {
+  layers.forEach((l) => (l.selected = list.includes(l)));
+  renderLayers(); applyColor();   // the selection limits picking, and dims what it excludes
+}
+function clickLayer(ly, e) {
+  const i = layers.indexOf(ly);
+  focusArea = "layers";
+  if (e.shiftKey && layerAnchor >= 0 && layerAnchor < layers.length) {
+    selectLayers(layers.slice(Math.min(layerAnchor, i), Math.max(layerAnchor, i) + 1));
+    return;
+  }
+  layerAnchor = i;
+  if (e.ctrlKey || e.metaKey) selectLayers(ly.selected ? checkedLayers().filter((l) => l !== ly) : [...checkedLayers(), ly]);
+  else selectLayers([ly]);
+}
+function renameLayer(ly) {
+  askName("Rename layer", ly.name, "Rename", async (name) => { ly.name = name; renderLayers(); return null; }, "Layer name");
+}
 
-// Feature 1: one button flips every layer on / off. If any are visible, hide all;
-// otherwise show all — so a single press always changes something visible.
+// One button flips every layer on / off. If any are visible, hide all; otherwise show
+// all — so a single press always changes something visible.
 function toggleAllLayers() {
   const anyVisible = layers.some((l) => l.visible);
   layers.forEach((l) => (l.visible = !anyVisible));
@@ -2886,41 +2975,23 @@ function toggleAllLayers() {
   if (state.colorBy === "layers") applyColor();
 }
 
-// Feature 2: show / hide the checked layers. With none checked it falls back to
-// acting on every layer, so the buttons are never dead.
-function setCheckedVisible(v) {
-  const target = checkedLayers();
-  (target.length ? target : layers).forEach((l) => (l.visible = v));
-  renderLayers();
-  if (state.colorBy === "layers") applyColor();
-}
-
-// Keep the master "select" checkbox in sync (checked / indeterminate / clear).
-function syncSelAll() {
-  const box = $("selAllLayers");
-  if (!box) return;
-  const on = layers.filter((l) => l.selected).length;
-  box.checked = layers.length > 0 && on === layers.length;
-  box.indeterminate = on > 0 && on < layers.length;
-}
-
-// Feature 3: the union of indices in the checked layers (base states *and* centroids —
-// both are selectable), or null when the restriction is off / nothing is checked
-// (→ no restriction). Centroids (index >= L.n) aren't in the base cloud, so the renderer
-// can't pick them; resolvePick() hit-tests their markers app-side instead.
+// While layers are selected, only what they hold can be picked or lassoed: the union of
+// their indices (base states *and* centers — both are selectable), or null for no limit.
+// Centers (index >= L.n) aren't in the base cloud, so the renderer can't pick them;
+// resolvePick() hit-tests their markers app-side instead. The path tool is exempt: a path
+// is laid across the whole landscape, including while its own layer is the selected one.
+let scopeCache;   // undefined = stale; renderLayers drops it, the next pick rebuilds it
 function pickScopeSet() {
-  if (!state.pickRestrict || !L) return null;
-  const s = new Set();
-  for (const l of checkedLayers()) if (l.indices) for (const i of l.indices) s.add(i);
-  return s.size ? s : null;
-}
-function pickScopeMsg() {
-  const s = pickScopeSet();
-  if (!s) return "Pick-restrict on — check one or more layers to limit picking to their points.";
-  return `Picking limited to ${s.size} point(s) in the checked layers.`;
+  if (!L || pathDrawArmed || editingPathLayer || editCurve) return null;
+  if (scopeCache === undefined) {
+    const s = new Set();
+    for (const l of checkedLayers()) if (l.indices) for (const i of l.indices) s.add(i);
+    scopeCache = s.size ? s : null;
+  }
+  return scopeCache;
 }
 // Pick filter handed to the scatter/cloud renderers: their base-point click/hover picking
-// consults this on every pick, so pick-restrict limits which *base* points are selectable.
+// consults this on every pick, so the limit applies to which *base* points are selectable.
 // Centroids are handled separately in resolvePick(). Reads the live scope each time.
 const pickAllowed = (i) => { const s = pickScopeSet(); return !s || s.has(i); };
 
@@ -2958,12 +3029,14 @@ function resolvePick(baseIdx, cx, cy) {
   return nc.d < bd ? nc.idx : baseIdx;             // whichever is nearer the click
 }
 
-// Delete a layer. Removing a cluster layer also drops its matching point from the
-// Centroids layer (and prunes the centroid's color/coords); if that empties the
-// Centroids layer, it's removed too.
-function removeLayer(ly) {
+// Delete a layer. A cluster and its center go together, both ways: removing a cluster
+// layer drops its point from the Centroids layer (and that layer with its last point),
+// and removing the Centroids layer removes the clusters it belongs to.
+function removeLayer(ly, quiet) {
+  if (!layers.includes(ly)) return;
   if (editingPathLayer === ly) { editingPathLayer = null; setPathDrawArmed(false); }
   if (editCurve === ly) { editCurve = null; setPathDrawArmed(false); }
+  const dead = [];
   if (ly.kind === "cluster" && ly.centroid != null) {
     const cen = layers.find((x) => x.kind === "centroid");
     if (cen) {
@@ -2972,10 +3045,249 @@ function removeLayer(ly) {
       delete indexColor[ly.centroid];
       for (const m of Object.values(centroidVecs)) delete m[ly.centroid];
       if (!cen.indices.length) layers.splice(layers.indexOf(cen), 1);
+      dead.push(ly.centroid);
     }
   }
+  if (ly.kind === "centroid") {
+    for (let i = layers.length - 1; i >= 0; i--) if (layers[i].kind === "cluster") layers.splice(i, 1);
+    dead.push(...ly.indices);
+    indexColor = {}; centroidVecs = {}; clusterQuery = null;
+  }
   layers.splice(layers.indexOf(ly), 1);
-  renderLayers(); refreshFreeCurves(); if (state.colorBy === "layers") applyColor();
+  dropGenerated(dead);
+  if (quiet) return;
+  renderLayers(); refreshFreeCurves(); applyColor();
+}
+function removeLayers(list) {
+  const before = layers.length;
+  for (const ly of list) removeLayer(ly, true);
+  renderLayers(); refreshFreeCurves(); applyColor();
+  const n = before - layers.length;
+  status(`Removed ${n} layer${n === 1 ? "" : "s"}${n > list.length ? " (clusters and their centers go together)" : ""}.`);
+}
+// Centers that no longer exist cannot stay selected, on the morph path, or on screen.
+function dropGenerated(idx) {
+  if (!idx.length) return;
+  const gone = new Set(idx);
+  idx.forEach((i) => centroidSel.delete(i));
+  state.path = state.path.filter((i) => !gone.has(i));
+  if (gone.has(state.current) && L.n > 0) { onSelect(0, {}); return; }
+  syncSelection(); updatePathLabel();
+}
+
+// ---- the selected states and the selected layers ----
+const isSetLayer = (ly) => !!ly.indices && (!ly.kind || ly.kind === "cluster");
+const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
+
+// Add the selected states to a layer; the ones it already holds are not added again.
+function addSelectionTo(ly) {
+  const have = new Set(ly.indices);
+  let added = 0;
+  for (const i of state.selection) if (!have.has(i)) { ly.indices.push(i); added += 1; }
+  const dup = state.selection.length - added;
+  if (added && ly.kind === "cluster") {            // a state sits in one cluster: it moves
+    const moved = new Set(state.selection);
+    for (const o of layers.filter((l) => l.kind === "cluster" && l !== ly)) {
+      const keep = o.indices.filter((i) => !moved.has(i));
+      if (keep.length && keep.length < o.indices.length) { o.indices = keep; recentreCluster(o); }
+    }
+  }
+  if (added) recentreCluster(ly);
+  renderLayers(); if (state.colorBy === "layers") applyColor();
+  status(`Added ${plural(added, "state")} to “${ly.name}”` + (dup ? ` · ${dup.toLocaleString()} already in it, not added again.` : "."));
+}
+
+// Take the selected states out of the selected layers. Nothing leaves the landscape: only
+// the filter does that. A selected center takes its cluster with it, and a layer left
+// with nothing to show is removed.
+function removeSelectionFromLayers() {
+  const sel = checkedLayers(), picked = new Set(state.selection), gone = [], touched = [];
+  if (editingPathLayer || editCurve) { editingPathLayer = null; setPathDrawArmed(false); }
+  let n = 0;
+  for (const ly of sel) {
+    if (!ly.indices || ly.kind === "centroid") continue;
+    const keep = ly.indices.filter((i) => !picked.has(i));
+    if (keep.length === ly.indices.length) continue;
+    n += ly.indices.length - keep.length;
+    ly.indices = keep;
+    if (keep.length < (ly.kind === "path" ? 2 : 1)) gone.push(ly); else touched.push(ly);
+  }
+  const cen = sel.find((l) => l.kind === "centroid");
+  const centers = cen ? [...centroidSel].filter((i) => cen.indices.includes(i)) : [];
+  const emptied = gone.length;
+  if (!n && !centers.length) {
+    status(sel.length ? "None of the selected layers holds these states." : "Select the layer to remove these states from — states never leave the landscape itself.", "warn");
+    return;
+  }
+  for (const c of centers) {
+    const cluster = layers.find((l) => l.kind === "cluster" && l.centroid === c);
+    if (cluster) { gone.push(cluster); continue; }
+    cen.indices.splice(cen.indices.indexOf(c), 1);       // the center of an empty bin: no cluster to take
+    delete indexColor[c];
+    if (!cen.indices.length) gone.push(cen);
+  }
+  dropGenerated(centers);
+  for (const ly of gone) removeLayer(ly, true);
+  touched.forEach(recentreCluster);
+  clearPointSelection();
+  renderLayers(); applyColor();
+  status([
+    n && `${plural(n, "state")} removed from ${sel.length === 1 ? `“${sel[0].name}”` : "the selected layers"} — they stay in the landscape`,
+    centers.length && `${plural(centers.length, "center")} removed with ${centers.length === 1 ? "its cluster" : "their clusters"}`,
+    emptied && `${plural(emptied, "emptied layer")} removed`,
+  ].filter(Boolean).join(" · ") + ".");
+}
+
+// A K-Means centroid is the mean of its cluster, so it follows when the cluster's states
+// are edited: here in every embedding that is loaded, and on the backend, which holds the
+// latent the map is decoded from. The center of a PCA bin is set by the bin and stays.
+const pcaBinned = () => !!clusterQuery && clusterQuery.q.startsWith("pc=");
+function placeCentroid(ly) {
+  const members = ly.indices.filter((i) => i >= 0 && i < L.n);
+  if (!members.length) return;
+  for (const [embed, m] of Object.entries(centroidVecs)) {
+    const coords = embedCoords(embed);
+    if (!coords || !coords.length) continue;
+    const mean = new Float32Array(coords[0].length);
+    for (const i of members) { const row = coords[i]; for (let d = 0; d < mean.length; d++) mean[d] += row[d]; }
+    for (let d = 0; d < mean.length; d++) mean[d] /= members.length;
+    m[ly.centroid] = mean;
+  }
+}
+async function recentreCluster(ly) {
+  if (ly.kind !== "cluster" || ly.centroid == null || pcaBinned() || !layers.includes(ly) || !ly.indices.length) return;
+  ly.edited = true;
+  placeCentroid(ly);
+  syncCentroidOverlay();
+  try {
+    const r = await fetch("./api/centroid", jsonPost({ index: ly.centroid, indices: ly.indices }));
+    if (!r.ok) throw new Error(await errorDetail(r));
+  } catch (err) { status("The centroid's map was not recomputed: " + err.message, "warn"); return; }
+  clearFrameCache();                      // any morph frame through this centroid is stale
+  if (state.current === ly.centroid) { decodedIndex = -1; decode(); }
+  scheduleWarm();
+}
+
+// ---- context menus ----
+function closeMenu() { const m = document.querySelector(".ctx-menu"); if (m) m.remove(); }
+// items: { label, fn, hint?, off?, danger? }, "-" for a rule; falsy entries are skipped.
+function ctxMenu(x, y, items, above) {
+  closeMenu();
+  const m = document.createElement("div"); m.className = "ctx-menu"; m.setAttribute("role", "menu");
+  for (const it of items) {
+    if (!it) continue;
+    if (it === "-") { m.appendChild(document.createElement("hr")); continue; }
+    const b = document.createElement("button"); b.type = "button"; b.setAttribute("role", "menuitem");
+    b.textContent = it.label; b.disabled = !!it.off;
+    if (it.danger) b.className = "danger";
+    if (it.hint) { const h = document.createElement("small"); h.textContent = it.hint; b.appendChild(h); }
+    b.addEventListener("click", () => { closeMenu(); it.fn(); });
+    m.appendChild(b);
+  }
+  m.addEventListener("contextmenu", (e) => e.preventDefault());
+  document.body.appendChild(m);
+  if (above) y -= m.offsetHeight;
+  m.style.left = Math.max(6, Math.min(x, window.innerWidth - m.offsetWidth - 6)) + "px";
+  m.style.top = Math.max(6, Math.min(y, window.innerHeight - m.offsetHeight - 6)) + "px";
+}
+
+function layerMenu(x, y) {
+  const sel = checkedLayers(), n = sel.length;
+  if (!n) return;
+  const ly = n === 1 ? sel[0] : null, what = n > 1 ? `${n} layers` : "layer";
+  const shown = sel.every((l) => l.visible), editing = ly && (editingPathLayer === ly || editCurve === ly);
+  const savable = exportAvailable ? sel.filter((l) => l.kind !== "curve") : [];
+  ctxMenu(x, y, [
+    ly && { label: ly.kind === "curve" ? "Morph along this curve" : ly.kind === "path" ? "Morph along this path" : ly.kind === "centroid" ? "Morph through the centers" : "Morph through this layer",
+      hint: isSetLayer(ly) && ly.indices.length > WALK_MAX ? `a random walk through ${WALK_MAX} of its states` : "", fn: () => playLayerSeries(ly) },
+    ly && (ly.kind === "path" || ly.kind === "curve") && { label: editing ? "Finish editing" : "Edit…", fn: () => (ly.kind === "curve" ? editCurveLayer(ly) : editPathLayer(ly)) },
+    ly && { label: "Rename…", fn: () => renameLayer(ly) },
+    { label: `${shown ? "Hide" : "Show"} ${what}`, fn: () => { sel.forEach((l) => (l.visible = !shown)); renderLayers(); if (state.colorBy === "layers") applyColor(); } },
+    "-",
+    savable.length && { label: `Save ${what} to the project`, hint: `metadata (${$("saveFmt").value}) + average volume`,
+      fn: async () => { for (const l of savable) await saveLayer(l); if (savable.length > 1) status(`Saved ${savable.length} layers to the project.`); } },
+    { label: `Remove ${what}`, danger: true, hint: sel.some((l) => l.kind === "cluster" || l.kind === "centroid") ? "a cluster and its center go together" : "", fn: () => removeLayers(sel) },
+  ]);
+}
+
+function pointsMenu(x, y, above) {
+  const n = state.selection.length, nc = centroidSel.size, sel = checkedLayers();
+  const target = sel.length === 1 && isSetLayer(sel[0]) ? sel[0] : null;
+  const picked = new Set(state.selection);
+  const from = sel.filter((l) => l.indices && l.kind !== "centroid" && l.indices.some((i) => picked.has(i)));
+  const cen = nc ? sel.find((l) => l.kind === "centroid") : null;
+  const can = from.length > 0 || !!cen;
+  ctxMenu(x, y, [
+    { label: `Add ${plural(n, "state")} to a new layer`, off: !n, fn: addLayerFromSelection },
+    { label: target ? `Add to “${target.name}”` : "Add to the current layer", off: !n || !target,
+      hint: target ? "states already in it are skipped" : sel.length > 1 ? "needs exactly one selected layer" : "select one layer first", fn: () => addSelectionTo(target) },
+    { label: from.length === 1 && !cen ? `Remove from “${from[0].name}”` : "Remove from the selected layers", off: !can, danger: true,
+      hint: !can ? "select the layer that holds these states" : cen ? "a removed center takes its cluster with it" : "the states stay in the landscape", fn: removeSelectionFromLayers },
+    "-",
+    { label: "Clear selection", off: !(n + nc), fn: clearPointSelection },
+  ], above);
+}
+
+function setupMenus() {
+  document.addEventListener("pointerdown", (e) => { if (!e.target.closest(".ctx-menu")) closeMenu(); }, true);
+  window.addEventListener("blur", closeMenu);
+  window.addEventListener("resize", closeMenu);
+  $("landWrap").addEventListener("contextmenu", (e) => {
+    if (e.target.closest(".lv-float")) return;        // the controls keep the browser's own menu
+    e.preventDefault();
+    if (landView === "slices") return;
+    focusArea = "points";
+    if (!(state.selection.length + centroidSel.size)) {     // nothing selected: the state under the pointer
+      const r = activeCanvas().getBoundingClientRect();
+      const i = resolvePick(nearestPointTo(e.clientX - r.left, e.clientY - r.top, activeLand().projectedPoints()), e.clientX, e.clientY);
+      if (i >= 0) pickSelect(i, false);
+    }
+    pointsMenu(e.clientX, e.clientY);
+  });
+  // Esc backs out one step: a menu, then the layers that limit picking, then the selection.
+  // Delete acts on the side touched last: the selected states leave the selected layers,
+  // or the selected layers are removed.
+  document.addEventListener("keydown", (e) => {
+    if (e.target.closest && e.target.closest("input, select, textarea, .dlg-ov")) return;
+    if (e.key === "Escape") {
+      if (document.querySelector(".ctx-menu")) closeMenu();
+      else if (checkedLayers().length) selectLayers([]);
+      else if (state.selection.length + centroidSel.size) clearPointSelection();
+      return;
+    }
+    if (e.key !== "Delete" && e.key !== "Backspace") return;
+    if (focusArea === "layers" && checkedLayers().length) { e.preventDefault(); removeLayers(checkedLayers()); }
+    else if (state.selection.length + centroidSel.size) { e.preventDefault(); removeSelectionFromLayers(); }
+  });
+}
+
+// ---- the panel and its tabs ----
+const PANEL_TITLES = { layers: "Layers", cluster: "Cluster", filter: "Filter", display: "Display", export: "Export" };
+let panelTab = "layers";
+const panelOpen = () => !$("lvMain").classList.contains("panel-off");
+function showPanel(tab, open = true) {
+  const was = panelOpen() ? panelTab : null;
+  panelTab = PANEL_TITLES[tab] ? tab : "layers";
+  $("lvMain").classList.toggle("panel-off", !open);
+  $("panelTitle").textContent = PANEL_TITLES[panelTab];
+  for (const b of document.querySelectorAll(".lv-body")) b.classList.toggle("on", b.dataset.panel === panelTab);
+  for (const b of $("tabs").children) b.classList.toggle("on", open && b.dataset.panel === panelTab);
+  const now = open ? panelTab : null;
+  if ((was === "filter") !== (now === "filter")) openOutlierPanel(now === "filter");   // the preview lasts while its tab shows
+  if (was !== now) relayout();
+}
+function setupPanel() {
+  $("tabs").addEventListener("click", (e) => {
+    const b = e.target.closest(".lv-tab");
+    if (b) showPanel(b.dataset.panel, !(panelOpen() && panelTab === b.dataset.panel));   // the open tab closes the panel
+  });
+  $("panelClose").addEventListener("click", () => showPanel(panelTab, false));
+  $("lvMain").classList.add("panel-off");
+  showPanel("layers", window.innerWidth > 1160);   // docked where there is room for it
+  syncDimsSeg();
+}
+function syncDimsSeg() {
+  for (const b of $("dimsSeg").querySelectorAll("[data-dims]")) b.classList.toggle("on", landView !== "slices" && b.dataset.dims === $("dims").value);
 }
 
 const coordOf = (i) => (i >= L.n ? (centroidCoords()[i] ? centroidCoords()[i][state.x] : 0) : (activeCoords() || L.pca)[i][state.x]);
@@ -2992,6 +3304,7 @@ async function ensureCentroidCoords() {
     const m = {};
     d.coords.forEach((v, j) => { if (v) m[clusterQuery.base + j] = v; });   // null = nowhere to put it
     centroidVecs[state.embedding] = m;
+    layers.filter((l) => l.kind === "cluster" && l.edited).forEach(placeCentroid);   // the server answers for the clustering as it was made
   } catch (err) {
     // Leave the map absent rather than falling back to another embedding's coordinates:
     // no marker beats a marker drawn in the wrong units.
@@ -3035,7 +3348,7 @@ async function computeClusters(seeds) {
   if (d.k !== k || seeded) $("clusterK").value = d.k;   // reflect the count actually made
   // drop previous auto-generated cluster/centroid layers (keep manual ones)
   for (let i = layers.length - 1; i >= 0; i--) if (layers[i].kind === "cluster" || layers[i].kind === "centroid") layers.splice(i, 1);
-  indexColor = {}; centroidVecs = {}; clusterQuery = { q, base: d.base };
+  indexColor = {}; centroidVecs = {}; clusterQuery = { q, base: d.base }; centroidSel.clear();
   const groups = Array.from({ length: d.k }, () => []);
   for (let i = 0; i < kLabels.length; i++) { const g = groups[kLabels[i]]; if (g) g.push(i); }
   // Tag each cluster with its centroid's virtual index so deleting the cluster
@@ -3057,6 +3370,7 @@ async function computeClusters(seeds) {
   layers.push({ name: pca ? `PC${pc + 1} bin centers` : "Centroids", color: "#ffffff", indices: cents, visible: true, kind: "centroid" });
   $("colorby").value = "layers"; state.colorBy = "layers"; toggleColorWraps();
   renderLayers(); applyColor();
+  showPanel("layers");
   status(pca
     ? `PC${pc + 1} cut into ${d.k} bins: ${made} bin layers + a centers layer (▶ on it to morph along PC${pc + 1} alone).`
     : `${seeded ? "Seeded KMeans" : "KMeans"} k=${d.k}: ${d.k} cluster layers + a centroid layer (▶ to morph between clusters).`);
@@ -3193,16 +3507,17 @@ function setupSession() {
 
 // Ask for a session name. `submit(name)` resolves to null when it worked, or to the reason
 // it did not (a name already in use is only known to the backend), which is shown in place.
-function askName(title, value, okText, submit) {
+function askName(title, value, okText, submit, label = "Session name") {
   const ov = document.createElement("div"); ov.className = "dlg-ov";
   ov.innerHTML = '<div class="dlg" role="dialog" aria-modal="true"><b></b>'
-    + '<label for="dlgName">Session name</label><input id="dlgName" maxlength="80" autocomplete="off" />'
+    + '<label for="dlgName"></label><input id="dlgName" maxlength="80" autocomplete="off" />'
     + '<div class="dlg-err" aria-live="polite"></div>'
     + '<div class="dlg-foot"><button type="button" class="btn" data-act="cancel">Cancel</button>'
     + '<button type="button" class="btn primary" data-act="ok"></button></div></div>';
   const dlg = ov.firstChild, inp = dlg.querySelector("input"), err = dlg.querySelector(".dlg-err");
   const ok = dlg.querySelector('[data-act="ok"]');
   dlg.querySelector("b").textContent = title;
+  dlg.querySelector("label").textContent = label;
   dlg.setAttribute("aria-label", title);
   ok.textContent = okText; inp.value = value || "";
   const close = () => ov.remove();
@@ -3210,7 +3525,7 @@ function askName(title, value, okText, submit) {
   const commit = async () => {
     if (busy) return;
     const name = inp.value.trim();
-    if (!name) { err.textContent = "Give the session a name."; return; }
+    if (!name) { err.textContent = "Give it a name."; return; }
     busy = true; ok.disabled = true;
     const problem = await submit(name);
     busy = false; ok.disabled = false;
@@ -3274,7 +3589,7 @@ function announceSession() {
 const SESSION_STATE_KEYS = ["embedding", "dims", "x", "y", "z", "colorBy", "k", "densBandwidth", "densIntensity",
   "densMap", "densStyle", "densGamma", "densLevels", "densShade", "densFog", "densCbar", "current", "path",
   "selection", "sigma", "render", "vGamma", "vBright", "fps", "pointAlpha", "pathExpanded", "smooth",
-  "pickRestrict", "zThr", "zK", "zMode"];
+  "zThr", "zK", "zMode"];
 const SESSION_VALUES = ["clusterMethod", "clusterPc", "clusterK", "frames", "light", "color", "slicemap",
   "slicelo", "slicehi", "dpi", "saveFmt"];
 const SESSION_CHECKS = ["slicecross", "transparent"];
@@ -3295,8 +3610,8 @@ function captureSession() {
   for (const id of SESSION_CHECKS) ui[id] = $(id).checked;
   // The background follows the theme unless it was picked by hand; only a picked one is kept.
   ui.bg = $("bg").value.toLowerCase() !== THEME_BG[theme] ? $("bg").value : null;
-  ui.railCollapsed = $("layersRail").classList.contains("collapsed");
-  ui.railWidth = $("layersRail").style.width || null;
+  ui.panel = panelTab; ui.panelOpen = panelOpen();
+  ui.panelWidth = $("sidePanel").style.width || null;
   ui.landFlex = $("landPane").style.flex || null;
   return {
     v: 1,
@@ -3354,7 +3669,6 @@ async function restoreSession(opened) {
     $("densgammaOut").textContent = state.densGamma.toFixed(1);
     set("zthr", state.zThr); set("zk", state.zK);
     for (const el of $("zModes").children) el.setAttribute("aria-pressed", String(el.dataset.zmode === state.zMode));
-    $("pickRestrict").checked = !!state.pickRestrict;
     // controls that are their own state
     for (const id of SESSION_VALUES) set(id, ui[id]);
     for (const id of SESSION_CHECKS) if (ui[id] !== undefined) $(id).checked = !!ui[id];
@@ -3364,8 +3678,9 @@ async function restoreSession(opened) {
     if (ui.bg) { $("bg").value = ui.bg; $("bg").dispatchEvent(new Event("input")); }
     scatter.setPointAlpha(state.pointAlpha);
     applyColormap();
-    if (ui.railCollapsed) { $("layersRail").classList.add("collapsed"); $("layersBtn").classList.remove("active"); }
-    if (ui.railWidth) $("layersRail").style.width = ui.railWidth;
+    // the filter tab is not reopened: showing it starts a neighbour search
+    if (ui.panel) showPanel(ui.panel === "filter" ? "layers" : ui.panel, !!ui.panelOpen);
+    if (ui.panelWidth) $("sidePanel").style.width = ui.panelWidth;
     if (ui.landFlex) $("landPane").style.flex = ui.landFlex;
 
     // 3D goes through the control's own handler, which is what creates the cloud

@@ -483,7 +483,7 @@ export function createCloud(canvas, onSelect) {
 
   // invalidatePick on every camera change: the id buffer is rendered from this camera, so
   // it goes stale the moment the camera moves — but *not* when only the hover changes.
-  const orbit = createOrbit(canvas, () => { invalidatePick(); invalidateSort(); render(); }, (e) => { const i = pick(e.clientX, e.clientY); onSelect(i, { shift: e.shiftKey, cx: e.clientX, cy: e.clientY }); },
+  const orbit = createOrbit(canvas, () => { invalidatePick(); invalidateSort(); render(); }, (e) => { if (e.button) return; const i = pick(e.clientX, e.clientY); onSelect(i, { shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey, cx: e.clientX, cy: e.clientY }); },
     // normalizePoints() scales the largest extent to 1.8; fitRadius 1.41 is the height the
     // old 45°-vertical camera showed at its default distance, so the cloud keeps its framing.
     { probeDepth: centreDepth, modelWidth: 1.8, fitRadius: 1.41 });
