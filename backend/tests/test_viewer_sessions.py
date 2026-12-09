@@ -233,3 +233,29 @@ def test_an_edited_cluster_moves_its_centroid():
         assert np.array_equal(dec.extra[0], other) and (base + 1) not in dec._cache
         assert c.post("/api/centroid", json={"index": 5, "indices": [1, 2]}).status_code == 422
         assert c.post("/api/centroid", json={"index": base, "indices": []}).status_code == 422
+
+
+def test_layer_maps_are_saved_one_by_one_beside_the_sessions():
+    import csv
+    from fastapi.testclient import TestClient
+
+    with tempfile.TemporaryDirectory() as tmp:
+        lat = _latents(n=300)
+        dec, app = _app(tmp, lat)
+        c = TestClient(app)
+        assert c.get("/api/export_info").json()["folder"] == str(Path(tmp) / "3DViewer")
+        base = c.get("/api/kmeans?k=3").json()["base"]
+        for k, i in enumerate([7, 42, base + 1]):
+            r = c.post("/api/save_map", json={"name": "My layer", "index": i, "order": k + 1, "first": k == 0})
+            assert r.status_code == 200, r.text
+        folder = Path(tmp) / "3DViewer" / "My_layer"
+        rows = list(csv.DictReader((folder / "maps.csv").open()))
+        assert [r["file"] for r in rows] == ["My_layer_001_state_000007.mrc", "My_layer_002_state_000042.mrc",
+                                             "My_layer_003_center_02.mrc"]
+        assert all((folder / r["file"]).exists() for r in rows)
+        assert rows[1]["particle_row"] == "42" and rows[2]["state"] == ""
+        assert np.isclose(float(rows[0]["z0"]), lat[7, 0], rtol=1e-4)
+        # a new save replaces the old set
+        c.post("/api/save_map", json={"name": "My layer", "index": 3, "order": 1, "first": True})
+        assert sorted(p.name for p in folder.iterdir()) == ["My_layer_001_state_000003.mrc", "maps.csv"]
+        assert c.post("/api/save_map", json={"name": "x", "index": 10 ** 6}).status_code == 400
