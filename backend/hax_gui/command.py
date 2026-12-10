@@ -27,6 +27,12 @@ def _is_empty(value: Any) -> bool:
     return value is None or (isinstance(value, str) and value.strip() == "")
 
 
+def off_flag(field: dict[str, Any]) -> str | None:
+    """The ``--no-x`` spelling of an on/off pair (argparse BooleanOptionalAction), if any."""
+    flags = field.get("flags") or []
+    return next((f for f in flags if f.startswith("--no-") and "--" + f[5:] in flags), None)
+
+
 def strip_obsolete(program: str, values: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """Drop values whose argument the program no longer has. Returns ``(kept, dropped)``.
 
@@ -80,6 +86,13 @@ def build_command(program: str, values: dict[str, Any], gpu: str | None = None) 
     for name, field in fields.items():
         value = values.get(name)
         ftype = field["type"]
+
+        off = off_flag(field)
+        if off:
+            # on/off pair (--x / --no-x): the flag carries the value itself
+            if not _is_empty(value):
+                argv.append(off if str(value).strip().lower() in ("false", "0", "no", "off") else "--" + off[5:])
+            continue
 
         if ftype == "boolean":
             # The form value is the *destination* value. For store_true the flag

@@ -770,6 +770,7 @@ body.vwin-dragging iframe { pointer-events: none; }
 .ctx-item.danger { color: var(--err); }
 .ctx-item.danger .icon { color: var(--err); }
 .ctx-item.danger:hover { background: color-mix(in srgb, var(--err) 14%, transparent); }
+.ctx-sep { height: 1px; margin: 4px 6px; background: var(--border-2); }
 
 /* ===== custom run names + per-row options menu ===== */
 .row-menu { background: none; border: none; color: var(--faint); padding: 4px; border-radius: 6px; display: inline-flex; align-items: center; margin-left: 8px; flex-shrink: 0; }
@@ -1614,6 +1615,10 @@ body.vwin-dragging iframe { pointer-events: none; }
 .jt-row.sel { background: var(--active-bg); color: var(--text); }
 .jt-row.dim { opacity: .42; }
 .jt-row.sel.dim { opacity: .7; }
+.jt-row.picked { background: color-mix(in srgb, var(--brand-300) 18%, transparent); color: var(--text); box-shadow: inset 2px 0 0 var(--brand-300); }
+.jt-picked { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border: 1px solid var(--border-2); border-radius: 10px; background: none; color: var(--text); font: inherit; font-size: 11px; white-space: nowrap; }
+.jt-picked:hover { background: var(--hover); }
+.jt-picked[hidden] { display: none; }
 .jt-tw { width: 16px; height: 16px; flex-shrink: 0; display: grid; place-items: center; color: var(--faint); border-radius: 4px; }
 .jt-tw .icon { transition: transform .15s; }
 .jt-tw.open .icon { transform: rotate(90deg); }

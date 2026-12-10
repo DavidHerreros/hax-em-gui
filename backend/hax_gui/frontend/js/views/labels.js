@@ -211,6 +211,24 @@ export function openLabelPicker(anchorEl, job, onChange) {
   }, () => onChange && onChange(job));
 }
 
+// Same popover for several jobs: ticked = on all of them; a toggle adds or removes it on every one.
+export function openBulkLabelPicker(anchorEl, jobs, onChange) {
+  const ids = (j) => (j.labels || []).map((l) => l.id);
+  const common = () => ids(jobs[0]).filter((id) => jobs.every((j) => ids(j).includes(id)));
+  openPicker(anchorEl, {
+    selected: common,
+    setSelected: async (next) => {
+      const before = common();
+      const add = next.filter((id) => !before.includes(id));
+      const drop = before.filter((id) => !next.includes(id));
+      for (const j of jobs) {
+        const want = [...new Set([...ids(j).filter((id) => !drop.includes(id)), ...add])];
+        j.labels = (await api.setJobLabels(j.id, want)).labels;
+      }
+    },
+  }, () => onChange && onChange());
+}
+
 // Anchored popover for a workflow node. Labels live on the node (applied to its
 // job when it runs); if the node is already linked to a job — directly
 // (`node.job_id`) or via the run mapping (`jobId`) — the change is also pushed to

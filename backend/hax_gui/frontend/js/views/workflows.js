@@ -523,6 +523,7 @@ export function WorkflowsView() {
   // Empty-canvas drag pans the view; a Shift/Ctrl/Cmd-drag instead draws a marquee
   // to box-select nodes. A plain click without movement clears the selection.
   canvas.addEventListener("pointerdown", (e) => {
+    if (e.button === 2) return;   // right button: the context menu below
     if (e.target === canvas || e.target === nodesLayer || e.target === svg || e.target === sizer || e.target === contentLayer) {
       e.preventDefault();
       if (e.shiftKey || e.ctrlKey || e.metaKey) {
@@ -552,6 +553,13 @@ export function WorkflowsView() {
     if (!id) return;
     e.preventDefault();               // suppress the double-click text selection
     openJobFor(id);
+  });
+  // Right-click a step: its menu acts on the selection, which the step joins (or replaces, if outside it).
+  canvas.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    const id = elementNodeAt(e.clientX, e.clientY);
+    if (id && !selectedSet.has(id)) { selectOnly(id); renderNodes(); renderInspector(); }
+    openContextMenu({ x: e.clientX, y: e.clientY }, id ? stepMenuItems() : canvasMenuItems());
   });
   // The panel is sized in CSS (and shrinks with the canvas on narrow screens), so the
   // backing store has to follow it rather than be set once.
@@ -973,6 +981,69 @@ export function WorkflowsView() {
   function selectOnly(id) { selectedSet.clear(); if (id) selectedSet.add(id); selected = id; }
   function toggleSel(id) { if (selectedSet.has(id)) selectedSet.delete(id); else selectedSet.add(id); selected = selectedSet.has(id) ? id : ([...selectedSet][0] || null); }
 
+  function selectAll() {
+    for (const n of graph.nodes) selectedSet.add(n.id);
+    if (!selected && graph.nodes.length) selected = graph.nodes[0].id;
+    renderNodes(); renderInspector();
+  }
+  // Add everything the selection reads from (up) or feeds (down), transitively.
+  function selectLinked(up) {
+    const queue = [...selectedSet];
+    while (queue.length) {
+      const cur = queue.shift();
+      for (const e of graph.edges) {
+        const [a, b] = up ? [e.to, e.from] : [e.from, e.to];
+        if (a === cur && !selectedSet.has(b)) { selectedSet.add(b); queue.push(b); }
+      }
+    }
+    renderNodes(); renderInspector();
+  }
+
+  // ── right-click menus ──
+  function stepMenuItems() {
+    const ids = [...selectedSet];
+    const one = ids.length === 1;
+    const what = one ? "this step" : `${ids.length} steps`;
+    const running = !!(wf && wf.status === "running");
+    const live = ids.filter((id) => runState && runState[id] && runState[id].job_id && ["running", "queued"].includes(runState[id].status));
+    const items = [{ label: `${running ? "Queue" : "Run"} ${what}`, icon: icon(running ? "plus" : "play", 15), onClick: () => runNodes(ids) }];
+    if (live.length) items.push({ label: live.length === 1 ? "Stop its job" : `Stop ${live.length} jobs`, icon: icon("ban", 15), danger: true, onClick: () => stopSteps(live) });
+    if (one && jobIdOf(ids[0])) items.push({ label: "Open job", icon: icon("arrowRight", 15), onClick: () => openJobFor(ids[0]) });
+    if (one) items.push({ label: "Rename…", icon: icon("pencil", 15), onClick: () => renameStep(ids[0]) });
+    if (ids.some((id) => stepIssues(nodeById(id)).length)) items.push({ label: "Fix parameters…", icon: icon("sliders", 15), onClick: () => openFixParams(ids) });
+    items.push(
+      { sep: true },
+      { label: "Select upstream", icon: icon("arrowLeft", 15), onClick: () => selectLinked(true) },
+      { label: "Select downstream", icon: icon("arrowRight", 15), onClick: () => selectLinked(false) },
+      { sep: true },
+      { label: "Duplicate", icon: icon("copy", 15), onClick: () => duplicateNodes(ids) },
+      { label: "Remove", icon: icon("trash", 15), danger: true, onClick: () => removeNodes(ids) });
+    return items;
+  }
+  function canvasMenuItems() {
+    const items = [];
+    if (graph.nodes.length) items.push({ label: "Select all", icon: icon("check", 15), onClick: selectAll });
+    if (selectedSet.size) items.push({ label: "Clear selection", icon: icon("x", 15), onClick: () => { selectOnly(null); renderNodes(); renderInspector(); } });
+    if (wf && wf.status === "running") items.push({ label: "Stop the run", icon: icon("ban", 15), danger: true, onClick: stopRun });
+    else if (graph.nodes.length) items.push({ label: "Run all", icon: icon("play", 15), onClick: () => runNodes(null) });
+    if (items.length) items.push({ sep: true });
+    return items.concat(viewMenuItems().slice(0, 3));   // Tidy, orientation, centre
+  }
+  async function renameStep(id) {
+    const n = nodeById(id);
+    const name = await promptModal({ title: "Rename step", label: "Step name", value: n.name || "", placeholder: n.program, okText: "Rename" });
+    if (name === null) return;
+    n.name = name.trim();
+    dirty = true, touchHistory(); renderNodes(); renderInspector();
+    commitNodeName(n, n.name);
+  }
+  async function stopSteps(ids) {
+    if (!(await confirmModal({ title: ids.length === 1 ? "Stop this step?" : `Stop ${ids.length} steps?`, danger: true, okText: "Stop",
+        message: "Their jobs are cancelled (intermediate checkpoints are kept); steps waiting on them will not start." }))) return;
+    for (const id of ids) { try { await api.cancelJob(runState[id].job_id); } catch { /* the poll shows what happened */ } }
+    flash(ids.length === 1 ? "Stopping the step…" : `Stopping ${ids.length} steps…`, "busy");
+  }
+
   // ── focus mode ──
   // What the selection is wired to: the selected steps, everything one hop up- or
   // downstream, and the edges between them. Null when focus mode is off or nothing is
@@ -1323,7 +1394,7 @@ export function WorkflowsView() {
     return el ? el.dataset.node : null;
   }
   function startNodeDrag(e, n) {
-    if (e.target.closest(".wf-node-x") || e.target.closest(".wf-node-run")) return;
+    if (e.button === 2 || e.target.closest(".wf-node-x") || e.target.closest(".wf-node-run")) return;
     e.preventDefault();
     if (e.shiftKey || e.ctrlKey || e.metaKey) toggleSel(n.id);
     else if (!selectedSet.has(n.id)) selectOnly(n.id);
@@ -2078,6 +2149,9 @@ export function WorkflowsView() {
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
       e.preventDefault();
       timeTravel(1);
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      selectAll();
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") {
       e.preventDefault();
       duplicateNodes([...selectedSet]);

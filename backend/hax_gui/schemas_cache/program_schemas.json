@@ -2320,11 +2320,11 @@
             "--decode_motion",
             "--no-decode_motion"
           ],
-          "flag": "--no-decode_motion",
+          "flag": "--decode_motion",
           "required": false,
           "help": "Apply the deformation field when decoding. With --no-decode_motion only the occupancy change is decoded (mass transport networks only).",
           "default": true,
-          "type": "string"
+          "type": "boolean"
         },
         {
           "name": "decode_occupancy",
@@ -2332,11 +2332,11 @@
             "--decode_occupancy",
             "--no-decode_occupancy"
           ],
-          "flag": "--no-decode_occupancy",
+          "flag": "--decode_occupancy",
           "required": false,
           "help": "Apply the per-Gaussian occupancy change when decoding. With --no-decode_occupancy only the motion is decoded (mass transport networks only).",
           "default": true,
-          "type": "string"
+          "type": "boolean"
         },
         {
           "name": "export_deformation",
@@ -2344,11 +2344,11 @@
             "--export_deformation",
             "--no-export_deformation"
           ],
-          "flag": "--no-export_deformation",
+          "flag": "--export_deformation",
           "required": false,
           "help": "Also save the per-state deformed point cloud and occupancy under <output_path>/deformation/ (skipped with a warning if the network has no deformation field).",
           "default": true,
-          "type": "string"
+          "type": "boolean"
         },
         {
           "name": "config",

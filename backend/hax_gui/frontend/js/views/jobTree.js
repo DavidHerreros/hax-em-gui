@@ -17,13 +17,16 @@ import { store, getState, subscribe } from "../store.js";
 import { poller } from "../poller.js";
 import { onJobEvent } from "../events.js";
 import { errorBox } from "./ui.js";
-import { jobMenuButton, jobDisplayName, jobsSignature, onJobRenamed } from "./jobs.js";
+import { jobMenuButton, jobMenuItems, jobDisplayName, jobsSignature, onJobRenamed } from "./jobs.js";
 import { makeJobDraggable } from "./inputBinding.js";
 import { attachJobTip, hideJobTip } from "./jobTip.js";
-import { loadLabels } from "./labels.js";
+import { loadLabels, openBulkLabelPicker } from "./labels.js";
 import { navigate, currentPath } from "../router.js";
 import { openContextMenu } from "./contextMenu.js";
 import { createProjectPrompt, projectMenuItems } from "./projectOverview.js";
+import { confirmModal } from "./confirmModal.js";
+import { confirmCascade, downstreamNodes, nodeAsDependent } from "./cascadeModal.js";
+import { toast, toastError } from "../toast.js";
 
 const STATUS_ORDER = ["running", "queued", "pending", "cancelling", "succeeded", "failed", "cancelled", "interrupted", "saved"];
 const STATUS_LABEL = { running: "Running", queued: "Queued", pending: "Starting", cancelling: "Cancelling", succeeded: "Done", failed: "Failed",
@@ -33,6 +36,7 @@ const STATUS_LABEL = { running: "Running", queued: "Queued", pending: "Starting"
 const memo = {
   q: "", status: new Set(), program: new Set(), label: new Set(), stale: false,
   all: false, collapsed: new Set(), scroll: 0,
+  picked: new Set(), anchor: null,    // Ctrl/Shift-click multi-selection, apart from the open run
   jobs: null, jobsKey: null,          // last list + what it was for ("all" | project id)
   projects: null,
 };
@@ -100,11 +104,13 @@ export function jobTree(opts = {}) {
   const scopeThis = h("button", { class: "jt-scope", onclick: () => setScope(false) }, "This project");
   const scopeAll = h("button", { class: "jt-scope", onclick: () => setScope(true) }, "All projects");
   const count = h("span", { class: "jt-count" });
+  const pickLabel = h("span");
+  const pickChip = h("button", { class: "jt-picked", hidden: true, title: "Clear selection (Esc)", onclick: () => clearPicks() }, pickLabel, icon("x", 11));
 
   head.append(
     projWrap,
     h("div", { class: "jt-tools" }, h("label", { class: "jt-search" }, icon("search", 14), search), filterWrap),
-    h("div", { class: "jt-sub" }, scopeThis, scopeAll, h("span", { class: "ml-auto" }), count));
+    h("div", { class: "jt-sub" }, scopeThis, scopeAll, h("span", { class: "ml-auto" }), pickChip, count));
 
   // ── popovers (project switcher / filters) ──
   let pop = null;
@@ -189,6 +195,7 @@ export function jobTree(opts = {}) {
   function setScope(all) {
     if (memo.all === all) return;
     memo.all = all;
+    memo.picked.clear();
     lastSig = null;
     renderHead();
     refresh(true);
@@ -219,6 +226,7 @@ export function jobTree(opts = {}) {
       lastSig = sig;
       jobs = list;
       memo.jobs = list; memo.jobsKey = key;
+      for (const id of memo.picked) if (!list.some((j) => j.id === id)) memo.picked.delete(id);
       renderList();
     } catch (err) {
       lastSig = null;
@@ -259,6 +267,7 @@ export function jobTree(opts = {}) {
     rebuilding = true;
     clear(list);
     try { renderListBody(); } finally { rebuilding = false; }
+    syncPicks();
     restoreScroll();
   }
   function renderListBody() {
@@ -327,7 +336,14 @@ export function jobTree(opts = {}) {
     const p = j.progress;
     const el = h("div", {
       class: "jt-row" + (sel ? " sel" : "") + (ok ? "" : " dim"), "data-id": j.id,
-      onclick: () => cfg.onSelect && cfg.onSelect(j),
+      onclick: (e) => {
+        if (e.ctrlKey || e.metaKey) return togglePick(j);
+        if (e.shiftKey) return pickRange(j);
+        memo.anchor = j.id;
+        if (memo.picked.size) clearPicks();
+        cfg.onSelect && cfg.onSelect(j);
+      },
+      oncontextmenu: (e) => openRowMenu(e, j),
     },
       h("span", { class: "jt-tw" + (nKids ? (open ? " open" : "") : " leaf"),
         onclick: (e) => { e.stopPropagation(); open ? memo.collapsed.add(j.id) : memo.collapsed.delete(j.id); renderList(); } }, icon("chevronRight", 11)),
@@ -344,6 +360,113 @@ export function jobTree(opts = {}) {
   }
 
   list.addEventListener("scroll", () => { if (!rebuilding && list.isConnected) memo.scroll = list.scrollTop; });
+
+  // ── multi-selection + right-click menus ──
+  const jobById = (id) => jobs.find((x) => x.id === id);
+  const openId = () => jobs.find((x) => cfg.isSelected && cfg.isSelected(x))?.id;
+  const shownIds = () => [...list.querySelectorAll(".jt-row")].map((el) => el.dataset.id);
+  const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+  function syncPicks() {
+    for (const el of list.querySelectorAll(".jt-row")) el.classList.toggle("picked", memo.picked.has(el.dataset.id));
+    pickChip.hidden = !memo.picked.size;
+    count.hidden = !!memo.picked.size;
+    pickLabel.textContent = `${memo.picked.size} selected`;
+  }
+  function clearPicks() { memo.picked.clear(); syncPicks(); }
+  function togglePick(j) {
+    if (!memo.picked.size && openId()) memo.picked.add(openId());   // extend from the open run
+    if (memo.picked.has(j.id)) memo.picked.delete(j.id); else memo.picked.add(j.id);
+    memo.anchor = j.id;
+    syncPicks();
+  }
+  function pickRange(j) {
+    const order = shownIds();
+    const to = order.indexOf(j.id);
+    let from = order.indexOf(memo.anchor ?? openId());
+    if (from < 0) from = to;
+    memo.picked = new Set(order.slice(Math.min(from, to), Math.max(from, to) + 1).filter((id) => matches(jobById(id))));
+    memo.picked.add(j.id);
+    syncPicks();
+  }
+  function openRowMenu(e, j) {
+    e.preventDefault(); e.stopPropagation();
+    hideJobTip();
+    const sel = memo.picked.has(j.id) ? jobs.filter((x) => memo.picked.has(x.id)) : [];
+    if (!sel.length && memo.picked.size) clearPicks();
+    openContextMenu({ x: e.clientX, y: e.clientY }, sel.length > 1 ? bulkItems(sel, j) : jobMenuItems(j, { onDeleted: () => refresh(true) }));
+  }
+  list.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    const ids = shownIds().filter((id) => matches(jobById(id)));
+    const items = [];
+    if (ids.length) items.push({ label: `Select all shown (${ids.length})`, icon: icon("check", 15), onClick: () => { memo.picked = new Set(ids); syncPicks(); } });
+    if (memo.picked.size) items.push({ label: "Clear selection", icon: icon("x", 15), onClick: clearPicks });
+    if (items.length) openContextMenu({ x: e.clientX, y: e.clientY }, items);
+  });
+  function onKey(e) {
+    if (e.key === "Escape" && memo.picked.size && root.isConnected && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) clearPicks();
+  }
+  document.addEventListener("keydown", onKey);
+
+  function bulkItems(sel, j) {
+    const idle = sel.filter((x) => !x.active), live = sel.filter((x) => x.active);
+    const pids = new Set(idle.map((x) => x.project_id));
+    const items = [];
+    if (idle.length && pids.size === 1 && idle[0].project_id) {
+      const label = idle.every((x) => x.status === "saved") ? `Run ${plural(idle.length, "draft")}` : `Re-run ${plural(idle.length, "run")}`;
+      items.push({ label, icon: icon("play", 15), onClick: () => rerunPicked(idle) });
+    }
+    if (sel.length === 2) items.push({ label: "Compare these two", icon: icon("grid", 15), onClick: () => navigate(`/compare/${sel[0].id}/${sel[1].id}`) });
+    items.push({ label: "Labels…", icon: icon("bookmark", 15),
+      onClick: () => openBulkLabelPicker(list.querySelector(`.jt-row[data-id="${j.id}"]`) || pickChip, sel, () => refresh(true)) });
+    items.push({ sep: true });
+    if (live.length) items.push({ label: `Stop ${plural(live.length, "active run")}`, icon: icon("ban", 15), danger: true, onClick: () => stopPicked(live) });
+    if (idle.length) items.push({ label: `Delete ${plural(idle.length, "run")}`, icon: icon("trash", 15), danger: true, onClick: () => deletePicked(idle) });
+    items.push({ sep: true }, { label: "Clear selection", icon: icon("x", 15), onClick: clearPicks });
+    return items;
+  }
+  // Through the project's live workflow, so the runs start in dependency order.
+  async function rerunPicked(sel) {
+    try {
+      const wf = await api.workflowFromProject(sel[0].project_id);
+      const state = wf.run_state || {};
+      const want = new Set(sel.map((x) => x.id));
+      const ids = ((wf.graph && wf.graph.nodes) || []).filter((n) => want.has(n.job_id || state[n.id]?.job_id)).map((n) => n.id);
+      if (!ids.length) { toast("These runs are not in the project's workflow.", { kind: "error" }); return; }
+      const down = downstreamNodes(wf.graph, ids).map((n) => nodeAsDependent(n, state));
+      const cascade = await confirmCascade(down.some((d) => d.status) ? down : [], {
+        title: `Re-run ${plural(ids.length, "run")}?`,
+        lead: "Their run folders are rebuilt from scratch — the current outputs and logs are replaced. They start in dependency order.",
+      });
+      if (!cascade) return;
+      await api.runWorkflow(wf.id, ids, cascade);
+      if (ids.length < sel.length) toast(`${sel.length - ids.length} of the selected runs are not in the project's workflow and were skipped.`);
+      clearPicks();
+      p.kick();
+    } catch (err) { toastError(err, "Could not re-run these runs."); }
+  }
+  // Sequential: each delete also rewrites the workflows that hold the job.
+  async function eachJob(sel, call) {
+    let bad = 0;
+    for (const x of sel) { try { await call(x.id); } catch { bad++; } }
+    return bad;
+  }
+  async function stopPicked(sel) {
+    if (!(await confirmModal({ title: `Stop ${plural(sel.length, "run")}?`, danger: true, okText: "Stop",
+        message: "Running jobs are cancelled (intermediate checkpoints are kept); queued ones are taken out of the queue." }))) return;
+    const bad = await eachJob(sel, api.cancelJob);
+    if (bad) toast(`${bad} of ${sel.length} could not be stopped.`, { kind: "error" });
+    p.kick();
+  }
+  async function deletePicked(sel) {
+    if (!(await confirmModal({ title: `Delete ${plural(sel.length, "run")}?`, danger: true, okText: "Delete",
+        message: "These jobs and their run folders — outputs and logs — will be removed.\nThis cannot be undone." }))) return;
+    const bad = await eachJob(sel, api.deleteJob);
+    if (bad) toast(`${bad} of ${sel.length} runs could not be deleted.`, { kind: "error" });
+    clearPicks();
+    if (sel.some((x) => currentPath() === "/jobs/" + x.id)) navigate("/project");
+    refresh(true);
+  }
 
   // ── lifecycle ──
   renderHead();
@@ -369,7 +492,7 @@ export function jobTree(opts = {}) {
   const unsub = subscribe(() => {
     loadProjects();
     const pid = getState().activeProjectId;
-    if (pid !== lastPid) { lastPid = pid; memo.collapsed.clear(); memo.scroll = 0; lastSig = null; renderHead(); p.kick(); }
+    if (pid !== lastPid) { lastPid = pid; memo.collapsed.clear(); memo.picked.clear(); memo.scroll = 0; lastSig = null; renderHead(); p.kick(); }
   });
 
   return {
@@ -383,6 +506,6 @@ export function jobTree(opts = {}) {
     kick: () => p.kick(),
     jobs: () => jobs,
     get stopped() { return stop; },
-    cleanup() { stop = true; p.stop(); offEvents(); unsub(); offRename(); closePop(); hideJobTip(); },
+    cleanup() { stop = true; p.stop(); offEvents(); unsub(); offRename(); closePop(); hideJobTip(); document.removeEventListener("keydown", onKey); },
   };
 }
