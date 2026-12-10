@@ -141,6 +141,11 @@ def field_for_action(action: argparse.Action, group: str | None = None) -> dict[
         # box is UNchecked — the opposite of store_true (see command.py).
         if isinstance(action, argparse._StoreFalseAction):
             field["invert"] = True
+    elif isinstance(action, argparse.BooleanOptionalAction):
+        # --x / --no-x pair: a checkbox; command.py picks the spelling from the value
+        field["type"] = "boolean"
+        field["default"] = bool(action.default)
+        field["flag"] = action.option_strings[0]
     elif action.choices:
         field["type"] = "enum"
         field["choices"] = [_json_safe(c) for c in action.choices]

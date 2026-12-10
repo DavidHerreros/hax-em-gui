@@ -240,19 +240,23 @@ export function jobDisplayName(job) {
 let comparePick = null;   // { id, label }
 
 // Shared "⋮" options menu for a job row (Open / Rename / Delete).
-export function jobMenuButton(job, { onRenamed, onDeleted } = {}) {
-  const btn = h("button", {
+export function jobMenuButton(job, opts = {}) {
+  return h("button", {
     class: "row-menu", title: "Options",
-    onclick: (e) => { e.preventDefault(); e.stopPropagation(); open(e.currentTarget); },
+    onclick: (e) => { e.preventDefault(); e.stopPropagation(); openContextMenu(e.currentTarget, jobMenuItems(job, opts)); },
   }, icon("more", 16));
+}
 
-  function open(anchor) {
+// The same menu's items, also opened by a right-click on the row.
+export function jobMenuItems(job, { onRenamed, onDeleted } = {}) {
+  return build();
+  function build() {
     const items = [];
     if (job.status === "saved") items.push({ label: "Run", icon: icon("play", 15), onClick: run });
     items.push(
       { label: "Open", icon: icon("arrowRight", 15), onClick: () => { location.hash = "#/jobs/" + job.id; } },
       { label: "Rename", icon: icon("pencil", 15), onClick: rename },
-      { label: "Copy to project…", icon: icon("copy", 15), onClick: copyToProject },
+      { label: "Copy to project…", icon: icon("copy", 15), onClick: () => copyJobToProject(job) },
     );
     if (comparePick && comparePick.id !== job.id) {
       items.push({ label: `Compare with ${comparePick.label}`, icon: icon("grid", 15),
@@ -270,9 +274,8 @@ export function jobMenuButton(job, { onRenamed, onDeleted } = {}) {
     if (job.status === "queued") items.push({ label: "Unqueue", icon: icon("ban", 15), danger: true, onClick: cancel });
     else if (job.status === "running" || job.status === "pending") items.push({ label: "Cancel", icon: icon("ban", 15), danger: true, onClick: cancel });
     if (!job.active) items.push({ label: "Delete", icon: icon("trash", 15), danger: true, onClick: del });
-    openContextMenu(anchor, items);
+    return items;
   }
-  const copyToProject = () => copyJobToProject(job);
   async function run() {
     try { await api.startJob(job.id); location.hash = "#/jobs/" + job.id; }
     catch (err) { toastError(err, "Failed to start job."); }
@@ -295,7 +298,6 @@ export function jobMenuButton(job, { onRenamed, onDeleted } = {}) {
         message: "This job and its run folder — outputs and log — will be removed.\nThis cannot be undone." }))) return;
     try { await api.deleteJob(job.id); if (onDeleted) onDeleted(); } catch { /* ignore */ }
   }
-  return btn;
 }
 
 // Display label for a job's device, or null if unspecified.

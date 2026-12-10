@@ -87,3 +87,23 @@ def test_regenerate_keeps_previous_schema_when_introspection_fails(monkeypatch, 
     assert written["programs"]["preprocess_particles"]["fields"] == [{"name": "box"}]  # refreshed
     assert "hetsiren" in result["kept"] and "hetsiren" not in result["errors"]
     assert "brand_new" in result["errors"]                                        # nothing to keep
+
+
+def test_on_off_flags_carry_their_own_value(client):
+    """--x / --no-x (BooleanOptionalAction) never takes a value: "--no-x True" is rejected by argparse."""
+    import argparse
+    from hax_gui.command import build_command
+    from hax_gui.introspect import field_for_action
+
+    parser = argparse.ArgumentParser()
+    action = parser.add_argument("--export_deformation", action=argparse.BooleanOptionalAction, default=True)
+    field = field_for_action(action)
+    assert (field["type"], field["flag"], field["default"]) == ("boolean", "--export_deformation", True)
+
+    base = {"latents_file": "/tmp/z.npy", "reload": "/tmp/net", "output_path": "/tmp/out"}
+    for value, want in ((True, "--export_deformation"), ("True", "--export_deformation"),
+                        (False, "--no-export_deformation"), ("false", "--no-export_deformation")):
+        argv = build_command("decode_states_from_latents", {**base, "export_deformation": value}, gpu=None)
+        assert argv[-1] == want and "True" not in argv
+        assert parser.parse_args(argv[-1:]).export_deformation is (want == "--export_deformation")
+    assert not any("export_deformation" in a for a in build_command("decode_states_from_latents", base, gpu=None))
